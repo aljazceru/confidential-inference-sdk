@@ -155,13 +155,17 @@ unchanged workload:
 
 - TDATTRIBUTES may set only SEPT_VE_DISABLE (bit 28). Debug, supervisor
   protection keys (30), Key Locker (31), performance monitoring (63) and every
-  other bit are refused.
+  other bit are refused. That includes two protection features, ICSSD (16)
+  and LASS (27): a TD that enables either is refused until the allowed set is
+  extended.
 - XFAM may enable any subset of x87, SSE and AVX (bits 0-2), AVX-512 state
   (5-7), PKRU (9) and AMX (17-18). Any other bit is refused.
 
-Both sets are compiled in. They hold for every TDX quote captured from the
-supported providers so far; a provider that legitimately enables another
-feature needs a code change.
+Both sets are compiled in. They were derived from the three TDX quotes in this
+repository: the two upstream dcap-qvl samples and one provider capture (the
+RedPill fixture). No Tinfoil, PPQ or NEAR TDX quote has been checked against
+them, so a provider that legitimately enables another feature, such as CET
+(XFAM 11-12), is refused on every request until the set is extended in code.
 
 ## Verification commands
 
