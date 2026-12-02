@@ -169,7 +169,14 @@ A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
 verified CRL. If KDS is unreachable or returns something that does not verify,
 it keeps using the last verified CRL until that CRL's `nextUpdate`; after that
 there is no revocation information and verification fails closed. A failed
-lookup is not repeated for five minutes.
+lookup is not repeated for five minutes. A held CRL that passes its
+`nextUpdate` is refreshed on the next verification rather than at the next
+hourly refresh.
+
+The fallback never applies to a revocation. When KDS returns an authentic CRL
+that revokes the pinned ASK or ARK, the resolver discards the CRL it held and
+fails closed (`AttestationError::CertificateRevoked` in the attestation
+crate), because the older list is then known to be superseded.
 
 `SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
 check revocation; they remain for callers that verify captured evidence

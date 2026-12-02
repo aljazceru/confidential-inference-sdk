@@ -115,6 +115,10 @@ impl AmdKdsSevSnpVcekResolver {
     /// verified CRL is used until its `nextUpdate`; after that there is no
     /// revocation information and the lookup fails. A failed attempt is not
     /// repeated for [`VCEK_FAILURE_TTL`].
+    ///
+    /// A CRL that verifies and revokes the pinned ASK or ARK is the one
+    /// exception to the fallback: the retained CRL is discarded and the lookup
+    /// fails, because the older list is known to be superseded.
     async fn resolve_crl_at(&self, product: &str, now_epoch_ms: u64) -> Result<Vec<u8>> {
         if product != "Genoa" {
             return Err(ProviderError::Http(format!(
@@ -140,7 +144,12 @@ impl AmdKdsSevSnpVcekResolver {
             } else {
                 CRL_REFRESH_INTERVAL
             };
-            if entry.last_attempt.elapsed() < retry_after {
+            // An entry answers from memory only while it can serve a CRL or
+            // sits inside the failure TTL. A CRL that passed its nextUpdate
+            // with no failure on record is refreshed at once: KDS may already
+            // publish its successor.
+            let answers = entry.last_error.is_some() || usable(entry).is_some();
+            if answers && entry.last_attempt.elapsed() < retry_after {
                 return match (usable(entry), &entry.last_error) {
                     (Some(crl), _) => Ok(crl),
                     (None, Some(message)) => Err(ProviderError::Http(format!(
@@ -153,13 +162,50 @@ impl AmdKdsSevSnpVcekResolver {
             }
         }
         let url = format!("{}/vcek/v1/{}/crl", self.base_url, product);
+        // `Err((error, true))` is an authentic CRL that revokes the pinned
+        // chain; every other failure means no fresh answer was obtained.
         let fetched = match bounded_body(self.client.get(url), MAX_CRL_BYTES, "CRL").await {
-            Ok(crl) => confidential_inference_attestation::verify_genoa_crl_at(&crl, now_epoch_ms)
-                .map(|next_update_ms| (crl, next_update_ms))
-                .map_err(|error| ProviderError::Http(format!("AMD KDS CRL rejected: {error}"))),
-            Err(error) => Err(error),
+            Ok(crl) => {
+                match confidential_inference_attestation::verify_genoa_crl_at(&crl, now_epoch_ms) {
+                    Ok(next_update_ms) => Ok((crl, next_update_ms)),
+                    Err(error) => Err((
+                        ProviderError::Http(format!("AMD KDS CRL rejected: {error}")),
+                        matches!(
+                            error,
+                            confidential_inference_attestation::AttestationError::CertificateRevoked(_)
+                        ),
+                    )),
+                }
+            }
+            Err(error) => Err((error, false)),
         };
-        let previous = cached.and_then(|entry| entry.verified);
+        self.record_crl(product, cached, fetched, now_epoch_ms)
+    }
+
+    /// Store the outcome of one KDS CRL request and decide what the caller
+    /// gets. `snapshot` is the cache entry as it was before the request;
+    /// `Err((_, true))` is an authentic CRL that revokes the pinned chain.
+    fn record_crl(
+        &self,
+        product: &str,
+        snapshot: Option<CrlCacheEntry>,
+        fetched: std::result::Result<(Vec<u8>, u64), (ProviderError, bool)>,
+        now_epoch_ms: u64,
+    ) -> Result<Vec<u8>> {
+        let usable = |entry: &CrlCacheEntry| {
+            entry
+                .verified
+                .as_ref()
+                .filter(|(_, next_update_ms)| now_epoch_ms < *next_update_ms)
+                .map(|(crl, _)| crl.clone())
+        };
+        let mut cache = self
+            .crl_cache
+            .lock()
+            .map_err(|_| ProviderError::Http("CRL cache unavailable".into()))?;
+        // Read the entry again: another lookup may have completed while this
+        // one was waiting on KDS.
+        let current = cache.get(product).cloned();
         let (entry, outcome) = match fetched {
             Ok((crl, next_update_ms)) => (
                 CrlCacheEntry {
@@ -169,9 +215,32 @@ impl AmdKdsSevSnpVcekResolver {
                 },
                 Ok(crl),
             ),
-            Err(error) => {
+            // A revocation is never answered with an older CRL: the retained
+            // one is dropped, so the route fails closed until KDS serves a CRL
+            // that no longer revokes the pinned chain.
+            Err((error, true)) => (
+                CrlCacheEntry {
+                    verified: None,
+                    last_attempt: Instant::now(),
+                    last_error: Some(error.to_string()),
+                },
+                Err(error),
+            ),
+            Err((error, false)) => {
+                let superseded = match (&current, &snapshot) {
+                    (Some(now), Some(before)) => now.last_attempt != before.last_attempt,
+                    (Some(_), None) => true,
+                    (None, _) => false,
+                };
+                // A concurrent lookup stored a result while this one failed.
+                // Its entry stands; this failure must not overwrite it.
+                if superseded {
+                    if let Some(crl) = current.as_ref().and_then(&usable) {
+                        return Ok(crl);
+                    }
+                }
                 let entry = CrlCacheEntry {
-                    verified: previous,
+                    verified: current.and_then(|entry| entry.verified),
                     last_attempt: Instant::now(),
                     last_error: Some(error.to_string()),
                 };
@@ -179,10 +248,7 @@ impl AmdKdsSevSnpVcekResolver {
                 (entry, outcome)
             }
         };
-        self.crl_cache
-            .lock()
-            .map_err(|_| ProviderError::Http("CRL cache unavailable".into()))?
-            .insert(product.to_owned(), entry);
+        cache.insert(product.to_owned(), entry);
         outcome
     }
 }
@@ -393,6 +459,113 @@ mod tests {
             .resolve_crl_at("Genoa", CRL_NEXT_UPDATE_MS)
             .await
             .is_err());
+    }
+
+    fn verified_entry(next_update_ms: u64, last_attempt: Instant) -> CrlCacheEntry {
+        CrlCacheEntry {
+            verified: Some((GENOA_CRL.to_vec(), next_update_ms)),
+            last_attempt,
+            last_error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_revocation_discards_the_retained_crl() {
+        let count = counter();
+        let url = server(GENOA_CRL.to_vec(), Duration::ZERO, count.clone()).await;
+        let resolver = AmdKdsSevSnpVcekResolver::with_base_url(url).unwrap();
+        let retained = verified_entry(CRL_NEXT_UPDATE_MS, Instant::now() - CRL_REFRESH_INTERVAL);
+        resolver
+            .crl_cache
+            .lock()
+            .unwrap()
+            .insert("Genoa".into(), retained.clone());
+        // The refresh returns an authentic CRL that revokes the pinned chain.
+        let revoked = || {
+            Err((
+                ProviderError::Http("AMD KDS CRL rejected: certificate revoked".into()),
+                true,
+            ))
+        };
+        let error = resolver
+            .record_crl("Genoa", Some(retained.clone()), revoked(), CRL_VALID_AT_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("revoked"), "{error}");
+        assert!(resolver.crl_cache.lock().unwrap()["Genoa"]
+            .verified
+            .is_none());
+        // The retained CRL is still inside its own validity period, and is
+        // not served again; KDS is not asked inside the failure TTL either.
+        let error = resolver
+            .resolve_crl_at("Genoa", CRL_VALID_AT_MS)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("failed recently"), "{error}");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A cold client gets the same refusal.
+        let cold = AmdKdsSevSnpVcekResolver::with_base_url("http://127.0.0.1:1").unwrap();
+        assert!(cold
+            .record_crl("Genoa", None, revoked(), CRL_VALID_AT_MS)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_does_not_overwrite_a_concurrent_success() {
+        let resolver = AmdKdsSevSnpVcekResolver::with_base_url("http://127.0.0.1:1").unwrap();
+        let failed = || Err((ProviderError::Http("KDS returned 429".into()), false));
+        // Two cold lookups: the other one stored a CRL while this one failed.
+        resolver.crl_cache.lock().unwrap().insert(
+            "Genoa".into(),
+            verified_entry(CRL_NEXT_UPDATE_MS, Instant::now()),
+        );
+        assert_eq!(
+            resolver
+                .record_crl("Genoa", None, failed(), CRL_VALID_AT_MS)
+                .unwrap(),
+            GENOA_CRL
+        );
+        let entry = resolver.crl_cache.lock().unwrap()["Genoa"].clone();
+        assert!(entry.verified.is_some() && entry.last_error.is_none());
+        // The same holds for a refresh that raced with a successful one.
+        let stale = verified_entry(1, Instant::now() - CRL_REFRESH_INTERVAL);
+        assert!(resolver
+            .record_crl("Genoa", Some(stale), failed(), CRL_VALID_AT_MS)
+            .is_ok());
+        assert!(resolver.crl_cache.lock().unwrap()["Genoa"]
+            .last_error
+            .is_none());
+        // With nothing stored meanwhile the failure is remembered.
+        let cold = AmdKdsSevSnpVcekResolver::with_base_url("http://127.0.0.1:1").unwrap();
+        assert!(cold
+            .record_crl("Genoa", None, failed(), CRL_VALID_AT_MS)
+            .is_err());
+        assert!(cold.crl_cache.lock().unwrap()["Genoa"].last_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_expired_crl_is_refreshed_before_the_hourly_interval() {
+        let count = counter();
+        let url = server(GENOA_CRL.to_vec(), Duration::ZERO, count.clone()).await;
+        let resolver = AmdKdsSevSnpVcekResolver::with_base_url(url).unwrap();
+        // Fetched a moment ago, and its nextUpdate has just passed.
+        resolver.crl_cache.lock().unwrap().insert(
+            "Genoa".into(),
+            CrlCacheEntry {
+                verified: Some((b"superseded".to_vec(), CRL_VALID_AT_MS)),
+                last_attempt: Instant::now(),
+                last_error: None,
+            },
+        );
+        assert_eq!(
+            resolver
+                .resolve_crl_at("Genoa", CRL_VALID_AT_MS)
+                .await
+                .unwrap(),
+            GENOA_CRL
+        );
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

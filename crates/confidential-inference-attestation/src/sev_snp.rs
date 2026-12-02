@@ -657,7 +657,7 @@ fn verify_amd_crl(
         .iter()
         .any(|entry| authority_serials.contains(&entry.serial_number.as_bytes()))
     {
-        return Err(AttestationError::InvalidCertificate(
+        return Err(AttestationError::CertificateRevoked(
             "AMD KDS CRL revokes a certificate in the pinned Genoa chain".into(),
         ));
     }
@@ -1122,9 +1122,10 @@ mod tests {
         // The pinned ASK is serial 0x020002; the CRL revokes 0x020001.
         assert_eq!(ask.tbs_certificate().serial_number().as_bytes(), [2, 0, 2]);
         let revoked: &[u8] = &[2, 0, 1];
-        let error = verify_amd_crl(&crl, &ark, &[revoked], CRL_VALID_AT_MS)
-            .unwrap_err()
-            .to_string();
+        let error = verify_amd_crl(&crl, &ark, &[revoked], CRL_VALID_AT_MS).unwrap_err();
+        // Callers tell a revocation apart from a CRL they could not verify.
+        assert!(matches!(error, AttestationError::CertificateRevoked(_)));
+        let error = error.to_string();
         assert!(error.contains("revokes a certificate"), "{error}");
         let unrelated: &[u8] = &[2, 0, 3];
         assert!(verify_amd_crl(&crl, &ark, &[unrelated], CRL_VALID_AT_MS).is_ok());

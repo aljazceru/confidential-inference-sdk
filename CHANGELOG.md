@@ -41,7 +41,10 @@ JSON check set, and existing test expectations. That is acceptable because
 - `SevSnpVcekResolver` gains a required `resolve_crl` method; custom
   implementations must provide AMD's CRL. `AmdKdsSevSnpVcekResolver` serves a
   verified CRL from memory for an hour, keeps the last verified CRL until its
-  `nextUpdate` when KDS cannot be reached, and fails after that.
+  `nextUpdate` when KDS cannot be reached, and fails after that. A CRL that
+  revokes the pinned ASK or ARK is never answered with the older CRL: the
+  resolver drops the one it held and fails closed. The attestation crate
+  reports that case as the new `AttestationError::CertificateRevoked`.
 - A client with only PPQ routes now installs the AMD KDS resolver by default,
   because PPQ bundles carry their own VCEK but not AMD's CRL.
 - New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
