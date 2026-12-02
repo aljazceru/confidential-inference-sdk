@@ -106,11 +106,9 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
             overrides.join(", ")
         )));
     }
-    match &document {
-        Value::Mapping(mapping) if mapping.contains_key(Value::String("containers".into())) => {
-            Ok(())
-        }
-        _ => Err(blocked("deployment config has no containers section")),
+    match field(&document, "containers")? {
+        Some(_) => Ok(()),
+        None => Err(blocked("deployment config has no containers section")),
     }
 }
 
@@ -391,8 +389,8 @@ fn collect_variable_blocks<'a>(value: &'a Value, found: &mut Vec<&'a Value>) {
 ///
 /// Accepted shapes are a sequence of one-key maps (`- KEY: value`), of
 /// `name`/`value` pairs, or of `KEY=value` / `KEY` strings, and a plain
-/// mapping. A YAML merge key could inherit a variable from an anchor this
-/// scan never names, so it is refused along with every other shape.
+/// mapping. Every other shape is refused. (Merge keys never reach this
+/// point: a document that uses one is refused before its blocks are read.)
 fn variable_names(block: &Value, names: &mut Vec<String>) -> Result<()> {
     match block {
         Value::Null => Ok(()),
@@ -447,7 +445,6 @@ fn sequence_entry_name(entry: &serde_yaml::Mapping) -> Result<String> {
 
 fn variable_key(key: &Value) -> Result<String> {
     match key.as_str() {
-        Some("<<") => Err(blocked("deployment config env uses a YAML merge key (<<)")),
         Some(name) if !name.is_empty() => Ok(name.to_owned()),
         _ => Err(blocked(
             "deployment config env key is not a non-empty string",
