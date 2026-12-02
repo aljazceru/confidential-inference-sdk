@@ -1,6 +1,6 @@
 {
   "schema": "confidential-inference.dcap-qvl-audit.v1",
-  "review_date": "2026-11-03",
+  "review_date": "2026-12-02",
   "scope": "Upstream dcap-qvl dependency, review policy, lockfile, and TDX/DCAP evidence used by the SDK.",
   "upstream_sync_policy": {
     "path": "docs/dcap-qvl-upstream-sync.md",
@@ -39,7 +39,7 @@
   "audited_files": [
     {
       "path": "docs/dcap-qvl-upstream-sync.md",
-      "sha256": "cf10d707fed60ccc0556f7eee926d71fe7a815ee04250ff255552f0793293c6f",
+      "sha256": "1d0e875c8b79f1986f491020959aeddb69338f170a1b24d3d43a9b08b22b4123",
       "reason": "Checked-in upstream review and production release policy."
     },
     {
@@ -74,7 +74,7 @@
     },
     {
       "path": "Cargo.lock",
-      "sha256": "43a9de11a6b44fbe64482707b74f82554ba65b3b40f7628e4c1b813e529f420e",
+      "sha256": "8b2491e37b7949cd8e08c4b2a422f266b39e0d4797b03c7cfd62f925f05b5377",
       "reason": "Exact upstream dependency resolution used by release verification."
     }
   ],
