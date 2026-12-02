@@ -103,6 +103,29 @@ Canonical object keys are ordered by raw UTF-16 code units, matching JCS and
 ECMAScript. Floats and integers outside the cross-language JSON safe-integer
 range remain rejected.
 
+## SEV-SNP platform TCB
+
+The SEV-SNP verifier refuses a platform whose reported or current TCB is below
+the minimum AMD published in AMD-SB-3019 (severity High). Microcode patch
+levels differ per CPU variant, so the minimum is selected by the CPUID family,
+model and stepping the report carries (report v3+):
+
+| Variant | CPUID model / stepping | SNP SPL | Microcode |
+| --- | --- | --- | --- |
+| Genoa B1 | `0x11` / 1 | `0x17` | `0x54` |
+| Genoa-X B2 | `0x11` / 2 | `0x17` | `0x4F` |
+| Bergamo/Siena A2 | `0xA0` / 2 | `0x17` | `0x19` |
+
+A v3+ report naming any other variant is refused: no minimum is guessed. A v2
+report carries no CPUID, so only the SNP SPL, which is the same for every
+variant above, is enforced for it. These checks are in addition to the
+existing bootloader, launch-TCB and firmware-version minimums.
+
+Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two
+patch levels per variant, and later bulletins (AMD-SB-3037, -3038, -3054,
+-3058, -3059) publish higher SNP SPLs. The table is compiled in, so adopting a
+new bulletin needs a release.
+
 ## Verification commands
 
 The focused adversarial tests live beside each primitive. The release-level

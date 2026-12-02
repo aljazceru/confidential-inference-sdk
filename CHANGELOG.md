@@ -10,6 +10,17 @@ These changes break the public API, the FFI client configuration, the verdict
 JSON check set, and existing test expectations. That is acceptable because
 `0.1.0` has never been tagged or published and there are no downstream users.
 
+#### SEV-SNP platforms below AMD-SB-3019 are refused
+
+- The SEV-SNP verifier now reads the CPUID family, model and stepping from
+  report v3+ and refuses a reported or current TCB below the AMD-SB-3019
+  minimum for that CPU variant (Genoa B1: SNP `0x17`, microcode `0x54`;
+  Genoa-X B2: `0x17`/`0x4F`; Bergamo/Siena A2: `0x17`/`0x19`). The previous
+  single floor (SNP `14`, microcode `72`) admitted Genoa hosts the bulletin
+  rates as vulnerable. A v3+ report naming a variant without a published
+  minimum is refused instead of being given a guessed one; a v2 report, which
+  carries no CPUID, must still meet the variant-independent SNP minimum.
+
 #### Dependency integration
 
 - Upgrade DCAP QVL to `0.7.0` in the SDK and fuzz workspace. Handle TDX 1.5ex
