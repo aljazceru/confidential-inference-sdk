@@ -24,13 +24,19 @@ JSON check set, and existing test expectations. That is acceptable because
 
 - `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
   reads the deployment configuration in the signed predicate. It requires the
-  configuration to be the one the measured kernel command line names
-  (`tinfoil-config-hash`), and refuses a release that sets `INIT_CONFIG_URL`
-  or `DEBUG` in any `env` or `secrets` block, that declares variables in a
-  shape the guard cannot interpret (multi-key entries, YAML merge keys), or
-  that has no `containers` section. The router admits model enclaves from its
+  configuration to be the one the predicate's kernel command line names
+  (`tinfoil-config-hash`; a release without that argument cannot be pinned)
+  and to be at most 1 MiB, and refuses a release that sets `INIT_CONFIG_URL`
+  or `DEBUG` in any `env` or `secrets` block, that sets a container's
+  `command`, `entrypoint` or `cvm_admin`, that declares variables in a shape
+  the guard cannot interpret (multi-key entries, YAML merge keys), or that
+  has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+- This is a pin-time check of the signed release only. The SDK does not
+  compare the configuration hash with a quote's `host_data` or
+  `mr_config_id`, so it does not show that a running enclave was launched
+  with the signed configuration.
 
 #### Dependency integration
 

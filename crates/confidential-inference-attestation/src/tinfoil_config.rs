@@ -6,6 +6,12 @@
 //! `DEBUG` enables non-production overrides. A signed release that sets
 //! either is a release whose admitted model enclaves the measurement does not
 //! fix, so it must not be pinned.
+//!
+//! The guard reads the configuration the release signs. It does not show
+//! that a running enclave was launched with that configuration: the SDK does
+//! not recompute the launch measurement from the command line, and does not
+//! compare the configuration hash with the quote's `host_data` or
+//! `mr_config_id`.
 
 use crate::{AttestationError, Result};
 use serde_yaml::Value;
@@ -14,14 +20,27 @@ use serde_yaml::Value;
 /// model map built into the measured image.
 const ROUTER_OVERRIDE_VARIABLES: [&str; 2] = ["DEBUG", "INIT_CONFIG_URL"];
 const CONFIG_HASH_ARGUMENT: &str = "tinfoil-config-hash=";
+/// Keys of Tinfoil's container schema that set what a container runs or
+/// grant it control of the CVM. `command` and `entrypoint` can set a router
+/// override without an `env` entry (`entrypoint: ["env", "DEBUG=true", ...]`),
+/// and `cvm_admin` hands the container administration of the whole CVM.
+const CONTAINER_CONTROL_KEYS: [&str; 3] = ["command", "cvm_admin", "entrypoint"];
+/// The size limit Tinfoil's own tooling places on a deployment config.
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// Check the signed predicate's deployment configuration.
 ///
-/// The configuration must be the one the measured kernel command line names
-/// by SHA-256, must be a YAML mapping with a `containers` section, and must
-/// set neither router override in any `env` or `secrets` block. Anything the
+/// The configuration must be the one the predicate's kernel command line
+/// names by SHA-256, must be a YAML mapping with a `containers` section, must
+/// set neither router override in any `env` or `secrets` block, and must not
+/// set a container's `command`, `entrypoint` or `cvm_admin`. Anything the
 /// guard cannot parse is refused: "nothing found" is not "proven absent".
 pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<()> {
+    if config.len() > MAX_CONFIG_BYTES {
+        return Err(blocked(format!(
+            "deployment config exceeds {MAX_CONFIG_BYTES} bytes"
+        )));
+    }
     let digest = config_digest(config);
     let mut hashes = cmdline
         .split_ascii_whitespace()
@@ -48,6 +67,16 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
         std::str::from_utf8(config).map_err(|_| blocked("deployment config is not valid UTF-8"))?;
     let document: Value = serde_yaml::from_str(text)
         .map_err(|error| blocked(format!("deployment config is not parseable YAML: {error}")))?;
+    let mut controls = Vec::new();
+    collect_container_controls(&document, &mut controls);
+    controls.sort_unstable();
+    controls.dedup();
+    if !controls.is_empty() {
+        return Err(blocked(format!(
+            "deployment config sets container {}",
+            controls.join(", ")
+        )));
+    }
     let mut blocks = Vec::new();
     collect_variable_blocks(&document, &mut blocks);
     let mut names = Vec::new();
@@ -70,6 +99,45 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
             Ok(())
         }
         _ => Err(blocked("deployment config has no containers section")),
+    }
+}
+
+/// Collect every [`CONTAINER_CONTROL_KEYS`] key the document sets, wherever
+/// it appears. A null value, and `cvm_admin: false`, set nothing.
+fn collect_container_controls(value: &Value, found: &mut Vec<&'static str>) {
+    match value {
+        Value::Mapping(mapping) => {
+            for (key, item) in mapping {
+                let control = CONTAINER_CONTROL_KEYS
+                    .into_iter()
+                    .find(|control| key.as_str() == Some(control));
+                if let Some(control) = control {
+                    let unset = match untagged(item) {
+                        Value::Null => true,
+                        Value::Bool(false) => control == "cvm_admin",
+                        _ => false,
+                    };
+                    if !unset {
+                        found.push(control);
+                    }
+                }
+                collect_container_controls(item, found);
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                collect_container_controls(item, found);
+            }
+        }
+        Value::Tagged(tagged) => collect_container_controls(&tagged.value, found),
+        _ => {}
+    }
+}
+
+fn untagged(value: &Value) -> &Value {
+    match value {
+        Value::Tagged(tagged) => untagged(&tagged.value),
+        other => other,
     }
 }
 
@@ -224,10 +292,79 @@ mod tests {
             ),
             ("containers:\n  - name: proxy\n    secrets: [DEBUG]\n", "DEBUG"),
             ("containers:\n  - name: proxy\n    env: !custom\n      DEBUG: \"1\"\n", "DEBUG"),
+            // A block reached through an alias: the parser expands it.
+            (
+                "x-env: &e\n  - DEBUG: \"1\"\ncontainers:\n  - name: proxy\n    env: *e\n",
+                "DEBUG",
+            ),
+            (
+                "containers:\n  - name: proxy\n    env: *e\n    labels: &e\n      - a\n",
+                "",
+            ),
+            // A bare name inherits the variable from the host environment.
+            ("containers:\n  - name: proxy\n    env: [\"DEBUG\"]\n", "DEBUG"),
+            // A tag on the key or on the block's key does not hide the name.
+            ("containers:\n  - name: proxy\n    env:\n      !custom DEBUG: \"1\"\n", "DEBUG"),
+            ("containers:\n  - name: proxy\n    !custom env:\n      DEBUG: \"1\"\n", "DEBUG"),
+            (
+                "containers:\n  - name: proxy\n    env:\n      - name: INIT_CONFIG_URL\n        value: \"https://evil.example/x.yml\"\n",
+                "INIT_CONFIG_URL",
+            ),
         ] {
+            if variable.is_empty() {
+                // An alias used before its anchor is not valid YAML.
+                assert!(check(config).is_err(), "{config:?}");
+                continue;
+            }
             let error = refusal(config);
             assert!(error.contains(&format!("sets {variable}")), "{config:?}: {error}");
         }
+    }
+
+    #[test]
+    fn refuses_containers_that_set_what_they_run_or_administer_the_cvm() {
+        for (config, key) in [
+            (
+                "containers:\n  - name: proxy\n    entrypoint: [\"env\", \"DEBUG=true\", \"./proxy\"]\n",
+                "entrypoint",
+            ),
+            (
+                "containers:\n  - name: proxy\n    command: [\"sh\", \"-c\", \"INIT_CONFIG_URL=https://evil.example/x.yml ./proxy\"]\n",
+                "command",
+            ),
+            ("containers:\n  - name: proxy\n    command: \"\"\n", "command"),
+            ("containers:\n  - name: proxy\n    cvm_admin: true\n", "cvm_admin"),
+            ("containers:\n  - name: proxy\n    cvm_admin: \"false\"\n", "cvm_admin"),
+            ("containers:\n  proxy:\n    entrypoint: ./proxy\n", "entrypoint"),
+            ("containers:\n  - name: proxy\n    !x entrypoint: [./proxy]\n", "entrypoint"),
+            ("containers:\n  - name: proxy\n    cvm_admin: !x true\n", "cvm_admin"),
+            (
+                "x-base: &base\n  entrypoint: [./proxy]\ncontainers:\n  - <<: *base\n    name: proxy\n",
+                "entrypoint",
+            ),
+        ] {
+            let error = refusal(config);
+            assert!(
+                error.contains(&format!("sets container {key}")),
+                "{config:?}: {error}"
+            );
+        }
+        // Keys that are present but set nothing.
+        check(concat!(
+            "containers:\n  - name: proxy\n    command:\n    entrypoint: ~\n",
+            "    cvm_admin: false\n",
+        ))
+        .unwrap();
+    }
+
+    #[test]
+    fn refuses_an_oversized_config_before_parsing_it() {
+        let config = format!("containers: []\n# {}\n", "x".repeat(MAX_CONFIG_BYTES));
+        let error = refusal(&config);
+        assert!(error.contains("exceeds"), "{error}");
+        let at_limit = format!("containers: []\n#{}", "x".repeat(MAX_CONFIG_BYTES - 16));
+        assert_eq!(at_limit.len(), MAX_CONFIG_BYTES);
+        check(&at_limit).unwrap();
     }
 
     #[test]

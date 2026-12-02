@@ -135,9 +135,14 @@ non-production overrides.
 
 `verify_tinfoil_sigstore_bundle` therefore refuses a signed release unless:
 
-- the predicate carries a `config` whose SHA-256 equals the single
-  `tinfoil-config-hash=` argument of the predicate's measured `cmdline`;
+- the predicate carries a `config` of at most 1 MiB whose SHA-256 equals the
+  single `tinfoil-config-hash=` argument of the predicate's `cmdline`. A
+  release whose command line has no such argument cannot be pinned;
 - the configuration parses as a YAML mapping with a `containers` section;
+- nothing in it sets `command`, `entrypoint` or `cvm_admin` (a null value, or
+  `cvm_admin: false`, sets nothing). The first two can set either variable
+  without an `env` entry, and `cvm_admin` grants a container administration
+  of the whole CVM;
 - no `env` or `secrets` block anywhere in it names `INIT_CONFIG_URL` or
   `DEBUG`;
 - every such block is a list of `KEY: value` maps, `name`/`value` pairs or
@@ -147,6 +152,17 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+
+What the guard establishes is limited to the release as signed. The SDK takes
+the `cmdline` from the signed predicate and does not recompute the launch
+measurement from it. It also does not check that a running enclave was given
+this configuration: the pinned measurement string contains neither the SNP
+report's `host_data` nor the TDX quote's `mr_config_id`, and the request path
+compares neither with the configuration hash. Where a Tinfoil guest takes its
+configuration from one of those host-set fields, a host can run the pinned
+image with a different configuration, and this guard does not detect it.
+Binding the configuration per request (recording its SHA-256 at pin time and
+comparing it with `host_data` / `mr_config_id`) is not implemented.
 
 ## Verification commands
 
