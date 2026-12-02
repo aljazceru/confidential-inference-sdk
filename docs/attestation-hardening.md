@@ -175,8 +175,18 @@ hourly refresh.
 
 The fallback never applies to a revocation. When KDS returns an authentic CRL
 that revokes the pinned ASK or ARK, the resolver discards the CRL it held and
-fails closed (`AttestationError::CertificateRevoked` in the attestation
-crate), because the older list is then known to be superseded.
+fails closed, because the older list is then known to be superseded. The
+revocation is reported whether or not the list is inside its validity window,
+and it does not expire: the resolver stops asking KDS and refuses every later
+lookup, since no later list can make a pinned certificate trustworthy again.
+The attestation crate reports it as `AttestationError::CertificateRevoked`;
+through the resolver it reaches the SDK as a non-retryable
+`ProviderError::Adapter` whose message names the revocation, not as a
+distinct status.
+
+A verified CRL does not replace one with a later `thisUpdate`: if KDS answers
+with an older list than the resolver already holds, the newer one stays in
+use and the answer counts as a failed attempt.
 
 `SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
 check revocation; they remain for callers that verify captured evidence

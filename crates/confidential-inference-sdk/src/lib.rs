@@ -8524,6 +8524,25 @@ mod tests {
 
         set_tinfoil_routes(&mut registry, RouteLifecycle::VerificationOnly);
         assert_eq!(LiveCollateralNeeds::for_registry(&registry), none);
+
+        // A PPQ route carries its own VCEK but still needs AMD's CRL, so a
+        // PPQ-only client gets the KDS resolver too.
+        let route = registry
+            .models
+            .values_mut()
+            .flat_map(|model| model.routes.iter_mut())
+            .next()
+            .unwrap();
+        route.provider = "ppq".into();
+        route.evidence_family = "ppq_ehbp".into();
+        route.route_status = RouteLifecycle::Active;
+        assert_eq!(
+            LiveCollateralNeeds::for_registry(&registry),
+            LiveCollateralNeeds {
+                tdx: true,
+                snp_vcek: true,
+            }
+        );
     }
 
     #[test]

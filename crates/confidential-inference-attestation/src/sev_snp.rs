@@ -599,6 +599,18 @@ fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
 /// issued by the ARK, so it covers the ASK that signs every VCEK; AMD
 /// publishes no per-VCEK revocation list.
 pub fn verify_genoa_crl_at(crl_der: &[u8], now_epoch_ms: u64) -> Result<u64> {
+    verify_genoa_crl_window_at(crl_der, now_epoch_ms).map(|(_, next_update_ms)| next_update_ms)
+}
+
+/// [`verify_genoa_crl_at`], returning `(thisUpdate, nextUpdate)` in Unix
+/// milliseconds. `thisUpdate` orders two CRLs: a cache must not replace a
+/// list with one issued earlier.
+///
+/// A CRL that revokes the pinned ASK or ARK is reported as
+/// [`AttestationError::CertificateRevoked`] whether or not it is inside its
+/// validity window: a signed revocation does not stop being true when the
+/// list that carries it is early or stale.
+pub fn verify_genoa_crl_window_at(crl_der: &[u8], now_epoch_ms: u64) -> Result<(u64, u64)> {
     let (ask, ark, ark_der) = pinned_genoa_authorities()?;
     if crate::sha256_digest(&ark_der) != format!("sha256:{GENOA_ARK_SHA256}") {
         return Err(AttestationError::InvalidCertificate(
@@ -620,7 +632,7 @@ fn verify_amd_crl(
     ark: &x509_cert::Certificate,
     authority_serials: &[&[u8]],
     now_epoch_ms: u64,
-) -> Result<u64> {
+) -> Result<(u64, u64)> {
     let tbs = &crl.tbs_cert_list;
     if &tbs.issuer != ark.tbs_certificate().subject() {
         return Err(AttestationError::InvalidCertificate(
@@ -641,6 +653,17 @@ fn verify_amd_crl(
     verify_rsa_pss_signature(ark, &tbs_der, signature).map_err(|_| {
         AttestationError::InvalidCertificate("AMD KDS CRL signature is invalid".into())
     })?;
+    // Before the validity window: an authentic revocation holds even when
+    // this verifier's clock puts the list outside its window.
+    let revoked = tbs.revoked_certificates.as_deref().unwrap_or_default();
+    if revoked
+        .iter()
+        .any(|entry| authority_serials.contains(&entry.serial_number.as_bytes()))
+    {
+        return Err(AttestationError::CertificateRevoked(
+            "AMD KDS CRL revokes a certificate in the pinned Genoa chain".into(),
+        ));
+    }
     let millis =
         |time: &x509_cert::time::Time| time.to_unix_duration().as_secs().saturating_mul(1_000);
     let this_update_ms = millis(&tbs.this_update);
@@ -652,16 +675,7 @@ fn verify_amd_crl(
             "AMD KDS CRL is outside its validity period".into(),
         ));
     }
-    let revoked = tbs.revoked_certificates.as_deref().unwrap_or_default();
-    if revoked
-        .iter()
-        .any(|entry| authority_serials.contains(&entry.serial_number.as_bytes()))
-    {
-        return Err(AttestationError::CertificateRevoked(
-            "AMD KDS CRL revokes a certificate in the pinned Genoa chain".into(),
-        ));
-    }
-    Ok(next_update_ms)
+    Ok((this_update_ms, next_update_ms))
 }
 
 fn verify_genoa_chain_certs(
@@ -1113,6 +1127,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("not issued by the pinned"), "{error}");
+        let tbs_der = crl.tbs_cert_list.to_der().unwrap();
+        let signature = crl.signature.as_bytes().unwrap();
+        assert!(verify_rsa_pss_signature(&ark, &tbs_der, signature).is_ok());
+        assert!(verify_rsa_pss_signature(&ask, &tbs_der, signature).is_err());
     }
 
     #[test]
@@ -1127,6 +1145,13 @@ mod tests {
         assert!(matches!(error, AttestationError::CertificateRevoked(_)));
         let error = error.to_string();
         assert!(error.contains("revokes a certificate"), "{error}");
+        // A revocation is reported as one even outside the list's window.
+        for now_ms in [1, CRL_NEXT_UPDATE_MS] {
+            assert!(matches!(
+                verify_amd_crl(&crl, &ark, &[revoked], now_ms).unwrap_err(),
+                AttestationError::CertificateRevoked(_)
+            ));
+        }
         let unrelated: &[u8] = &[2, 0, 3];
         assert!(verify_amd_crl(&crl, &ark, &[unrelated], CRL_VALID_AT_MS).is_ok());
     }
