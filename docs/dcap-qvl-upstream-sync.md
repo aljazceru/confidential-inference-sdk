@@ -108,6 +108,25 @@ applied: `cargo update -p url` 2.5.8 → 2.5.9 (companion transitive
 moved). `Cargo.lock` hash refreshed in this manifest accordingly; no Cargo.toml
 version floor was affected.
 
+### 2026-12-02 — RUSTSEC-2026-0620: curve25519-dalek AVX-512 scalar mul (vulnerability, patched)
+
+Trigger: RustSec advisory affecting the resolved dependency graph.
+
+`curve25519-dalek` 1.1.0–5.0.0 can return invalid points from scalar
+multiplication on attacker-chosen Edwards/Ristretto inputs when the AVX-512
+IFMA backend is active (x86_64 builds with
+`target_feature=+avx512ifma,+avx512vl` or `-C target-cpu=native`) — upstream
+issue #934, crypto-failure class. The SDK reaches `curve25519-dalek` via
+`x25519-dalek` 3.0.0 in `confidential-inference-providers` (and the fuzz
+workspace). Safe upgrade available and applied: `cargo update -p
+curve25519-dalek` 5.0.0 → 5.1.0 in `Cargo.lock` and `fuzz/Cargo.lock`
+(no other packages moved in either workspace). 5.1.0 also adds
+`CompressedEdwardsY::{decompress_rfc8032, decompress_nist_full}` and
+`EdwardsPoint::vartime_triple_scalar_mul_basepoint`; none are called by our
+dependency graph, and `x25519-dalek` 3.0.0's 5.x requirement resolved
+unchanged. `Cargo.lock` hash refreshed in this manifest accordingly; no
+Cargo.toml version floor was affected.
+
 ## Triggers
 
 Run this review before each production release and whenever:
