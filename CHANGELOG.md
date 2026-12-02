@@ -230,7 +230,8 @@ Chutes.
   history and the coordinator CA certificates; the manifest's SNP reference
   values (measurement, `MinimumTCB`, `GuestPolicy`, `PlatformInfo`, mitigation
   vector, VMPL 0, `AllowedChipIDs`) to hold; the report's reserved policy,
-  platform and TCB bits to be well formed; every served policy to hash to a
+  platform and TCB bits to be well formed and the TCB to meet the AMD-SB-3019
+  minimum; every served policy to hash to a
   `Policies` key of a manifest in the attested history; and `host_data` to be
   the active manifest's coordinator-role policy. It performs no network
   requests.

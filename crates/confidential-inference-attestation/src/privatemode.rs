@@ -11,9 +11,9 @@
 
 use crate::sev_snp::{
     ensure_vcek_validity, hex, le_u32, tcb_at_least, validate_report_version,
-    verify_amd_vcek_extensions, verify_genoa_certificate_chain, verify_report_reserved_fields,
-    verify_report_signature, CHIP_ID, GENOA_ARK_DER_B64, GENOA_ASK_DER_B64, MEASUREMENT,
-    REPORTED_TCB, REPORT_DATA, REPORT_LEN,
+    verify_amd_bulletin_tcb, verify_amd_vcek_extensions, verify_genoa_certificate_chain,
+    verify_report_reserved_fields, verify_report_signature, CHIP_ID, GENOA_ARK_DER_B64,
+    GENOA_ASK_DER_B64, MEASUREMENT, REPORTED_TCB, REPORT_DATA, REPORT_LEN,
 };
 use crate::{AttestationError, Result};
 use base64::Engine;
@@ -599,6 +599,9 @@ fn verify_hardware(attestation: &ParsedAttestation, now_epoch_ms: u64) -> Result
     ensure_genoa_cpuid(report, report_version)?;
     ensure_baseline_guest_policy(le_u64(report, POLICY_OFFSET))?;
     ensure_well_formed_report(report)?;
+    // The AMD-SB-3019 floor applies whatever MinimumTCB the provider's
+    // manifest declares, as it does for Tinfoil.
+    verify_amd_bulletin_tcb(report, &report[REPORTED_TCB], &report[CURRENT_TCB])?;
 
     let (vcek_not_before_ms, vcek_not_after_ms) =
         crate::certificate_validity_epoch_millis(&attestation.vcek_der)?;
@@ -1745,6 +1748,29 @@ mod tests {
             },
             "committed firmware version is ahead",
         );
+    }
+
+    #[test]
+    fn amd_bulletin_tcb_floor_applies_regardless_of_the_manifest() {
+        // The capture is a Genoa B1 host above the floor (SNP 0x17,
+        // microcode 0x54).
+        let report = captured_attestation().report;
+        let check = |report: &[u8]| {
+            verify_amd_bulletin_tcb(report, &report[REPORTED_TCB], &report[CURRENT_TCB])
+        };
+        assert!(check(&report).is_ok());
+        assert!(report[REPORTED_TCB][6] >= 0x17 && report[REPORTED_TCB][7] >= 0x54);
+        for (tcb, index, value) in [
+            (REPORTED_TCB, 6, 0x16),
+            (REPORTED_TCB, 7, 0x53),
+            (CURRENT_TCB, 6, 0x16),
+            (CURRENT_TCB, 7, 0x53),
+        ] {
+            let mut below = report.clone();
+            below[tcb.start + index] = value;
+            let error = check(&below).unwrap_err().to_string();
+            assert!(error.contains("AMD-SB-3019"), "{error}");
+        }
     }
 
     #[test]

@@ -382,7 +382,11 @@ const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
 /// per-variant minimum; a variant without a published minimum is rejected, not
 /// given a guessed one. Report v2 carries no CPUID, so only the SNP firmware
 /// SPL — identical across the variants — can be enforced for it.
-fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8]) -> Result<()> {
+pub(crate) fn verify_amd_bulletin_tcb(
+    report: &[u8],
+    reported_tcb: &[u8],
+    current_tcb: &[u8],
+) -> Result<()> {
     let version = le_u32(report, 0)?;
     let (variant, snp, microcode) = if version >= 3 {
         let (family, model, stepping) = (report[392], report[393], report[394]);

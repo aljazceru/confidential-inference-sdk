@@ -169,6 +169,9 @@ pinned. Verification fails unless:
   mitigation vectors cover `MinimumMitigationVector`;
 - the guest policy allows neither debug nor a migration agent, whatever the
   manifest says;
+- the reported and current TCB meet the AMD-SB-3019 minimum for the CPU
+  variant (see "SEV-SNP platform TCB"), whatever `MinimumTCB` the manifest
+  declares;
 - the report is well formed: guest-policy bit 17 set and bits 26 and up clear,
   platform-info bits 8 and up clear, reserved TCB bytes zero, and committed
   firmware not ahead of current firmware;
@@ -190,7 +193,10 @@ the verified attestation. Its image check reads the policies of the active
 manifest only and requires every one of them to be in the attestation; a
 document that omits one is refused, because the images of that pod could not
 be checked. `verify_privatemode_contrast_active_evidence` still
-trusts a caller-supplied `coordinator_attestation_verified` flag.
+trusts a caller-supplied `coordinator_attestation_verified` flag. The image check covers the container
+images each policy names in its CRI image-name annotations. It does not cover
+the pause image, which Privatemode's policies let the guest pull by tag
+(`image_guest_pull` sources and `pause_container_image` carry no digest).
 
 ## Verification commands
 

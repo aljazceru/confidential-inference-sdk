@@ -162,7 +162,15 @@ pub fn verify_privatemode_contrast_active_evidence(
 /// committed to, and the workload image references are read from policy
 /// documents that hash to that manifest's `Policies` keys, so neither can be
 /// substituted by the caller. Every policy the active manifest names must be
-/// in the attestation; one that was not served fails the evaluation. The model path comparison is still between two
+/// in the attestation; one that was not served fails the evaluation.
+///
+/// The image check covers the container images a policy names in its CRI
+/// `io.kubernetes.cri.image-name` annotations. It does not cover images a
+/// policy lets the guest pull by other means: Privatemode's policies name
+/// the pause image in `image_guest_pull` storage sources and
+/// `pause_container_image` by tag, without a digest, and that reference is
+/// not examined. "Images verified" therefore means every workload container
+/// image is digest-pinned, not every image the policy admits. The model path comparison is still between two
 /// caller-supplied values: the attestation proves the deployment, not which
 /// model a local proxy session reaches.
 pub fn verify_privatemode_contrast_attested_evidence(
@@ -482,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn attested_evidence_is_evaluated_from_the_verified_attestation() {
+    fn attested_evidence_requires_every_active_policy_and_checks_their_images() {
         let attestation = verified_attestation();
         // The checked-in capture carries one of the manifest's nine policies
         // (see fixtures/README.md), so the image check cannot cover the
@@ -496,8 +504,10 @@ mod tests {
         .to_string();
         assert!(error.contains("of the active manifest"), "{error}");
 
-        // With every active policy present the evaluation runs. Here the
-        // active set is narrowed to the policy the capture does carry.
+        // With every active policy present the evaluation runs. The capture
+        // cannot show that through the public function, so the success path
+        // is exercised on the private evaluation with the active set narrowed
+        // to the policy the capture does carry.
         let coordinator: std::collections::BTreeSet<String> =
             [attestation.coordinator_policy_sha256().to_owned()].into();
         let evaluate = |active: &std::collections::BTreeSet<String>,
