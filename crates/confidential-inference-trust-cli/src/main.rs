@@ -734,6 +734,7 @@ fn tinfoil_profile_matches(
         && first.attested_model == second.attested_model
         && first.workload_image_digest == second.workload_image_digest
         && first.model_artifacts == second.model_artifacts
+        && first.snp_platform_info == second.snp_platform_info
         && first_spki.eq_ignore_ascii_case(second_spki)
 }
 
@@ -1090,6 +1091,14 @@ mod tinfoil_pin_tests {
             "abcd"
         ));
         assert!(!tinfoil_profile_matches(&first, &first, "abcd", "efgh"));
+        let mut different_platform = first.clone();
+        different_platform.snp_platform_info = Some(1);
+        assert!(!tinfoil_profile_matches(
+            &first,
+            &different_platform,
+            "abcd",
+            "abcd"
+        ));
     }
 
     #[test]

@@ -1152,6 +1152,10 @@ pub struct RouteReference {
     pub channel_binding_kind: ChannelBindingKind,
     pub trust_tier: TrustTier,
     pub accepted_cpu_tees: Vec<CpuTeeKind>,
+    /// Expected SNP report PLATFORM_INFO pinned from the verified capture
+    /// (`None` = no expectation; TDX routes never set it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_snp_platform_info: Option<u64>,
     pub e2ee_public_key_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_signing_key_digest: Option<String>,

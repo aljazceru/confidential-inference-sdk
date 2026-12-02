@@ -174,6 +174,7 @@ pub(crate) async fn pin(
         route_references.insert(
             route.route_id.clone(),
             RouteReference {
+                accepted_snp_platform_info: None,
                 canonical_model: canonical_model.clone(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),

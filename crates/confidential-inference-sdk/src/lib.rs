@@ -6335,6 +6335,7 @@ mod tests {
         routes.insert(
             route.route_id.clone(),
             RouteReference {
+                accepted_snp_platform_info: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -6631,6 +6632,7 @@ mod tests {
         routes.insert(
             route.route_id.clone(),
             RouteReference {
+                accepted_snp_platform_info: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -6879,6 +6881,7 @@ mod tests {
         routes.insert(
             route.route_id.clone(),
             RouteReference {
+                accepted_snp_platform_info: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),

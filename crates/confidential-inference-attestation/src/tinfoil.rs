@@ -92,6 +92,12 @@ pub struct VerifiedTinfoilQuote {
     pub workload_image_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_artifacts: Vec<ArtifactDigest>,
+    /// SNP report PLATFORM_INFO observed at verification (`None` on TDX).
+    /// Platform configuration varies across a provider's fleet; the expected
+    /// profile is pinned in reference values (upstream issue #67), never
+    /// hardcoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snp_platform_info: Option<u64>,
 }
 
 impl VerifiedTinfoilQuote {
@@ -115,6 +121,7 @@ impl VerifiedTinfoilQuote {
             attested_model: None,
             workload_image_digest: None,
             model_artifacts: Vec::new(),
+            snp_platform_info: None,
         }
     }
 }
