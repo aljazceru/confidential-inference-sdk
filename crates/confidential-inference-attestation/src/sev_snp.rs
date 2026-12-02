@@ -337,8 +337,10 @@ const AMD_CPUID_FAMILY_ZEN4: u8 = 0x19;
 /// only bulletin value that does not depend on the CPU variant.
 const AMD_SB_3019_SNP_SPL: u8 = 0x17;
 /// AMD-SB-3019 (severity High) minimums for the variants the pinned Genoa
-/// ARK/ASK chain covers. Microcode patch levels are per variant, so a report
-/// must name its CPUID for the microcode minimum to apply.
+/// ARK/ASK chain covers. Microcode patch levels are per variant: a v3+ report
+/// selects its entry by CPUID, and a v2 report, which carries no CPUID, is
+/// held to the highest SNP and microcode values of any entry. Adding or
+/// raising an entry therefore moves the v2 floor too.
 const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
     AmdBulletinTcbMinimum {
         variant: "Genoa B1",
@@ -390,12 +392,20 @@ fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8
             })?;
         (minimum.variant, minimum.snp, minimum.microcode)
     } else {
-        let microcode = AMD_SB_3019_MINIMUMS
-            .iter()
-            .map(|minimum| minimum.microcode)
-            .max()
-            .unwrap_or(u8::MAX);
-        ("a CPUID-less report", AMD_SB_3019_SNP_SPL, microcode)
+        // The highest minimum of any variant, for both fields. A table with
+        // no entries has no floor to offer, so nothing passes.
+        let highest = |field: fn(&AmdBulletinTcbMinimum) -> u8| {
+            AMD_SB_3019_MINIMUMS
+                .iter()
+                .map(field)
+                .max()
+                .ok_or_else(|| invalid("no AMD-published TCB minimum is configured"))
+        };
+        (
+            "a CPUID-less report",
+            highest(|minimum| minimum.snp)?,
+            highest(|minimum| minimum.microcode)?,
+        )
     };
     for (label, tcb) in [("reported", reported_tcb), ("current", current_tcb)] {
         if tcb[6] < snp || tcb[7] < microcode {
@@ -734,6 +744,22 @@ mod tests {
         // level satisfies Genoa-X B2, whose minimum is lower.
         assert!(verify_report_policy(&report_v3(0x11, 1, 0x17, 0x53)).is_err());
         assert!(verify_report_policy(&report_v3(0x11, 2, 0x17, 0x53)).is_ok());
+    }
+
+    #[test]
+    fn bergamo_siena_microcode_minimum_is_its_own() {
+        // The Tinfoil microcode floor (72) is above Bergamo/Siena's bulletin
+        // level (0x19), so that boundary is only reachable on the bulletin
+        // check itself.
+        let check = |microcode: u8| {
+            let report = report_v3(0xA0, 2, 0x17, microcode);
+            verify_amd_bulletin_tcb(&report, &report[REPORTED_TCB], &report[56..64])
+        };
+        assert!(check(0x19).is_ok());
+        assert!(check(0x18).is_err());
+        // The same level is far below Genoa B1's minimum.
+        let genoa = report_v3(0x11, 1, 0x17, 0x19);
+        assert!(verify_amd_bulletin_tcb(&genoa, &genoa[REPORTED_TCB], &genoa[56..64]).is_err());
     }
 
     #[test]
