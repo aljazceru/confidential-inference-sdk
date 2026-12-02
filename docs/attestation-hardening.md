@@ -117,8 +117,12 @@ model and stepping the report carries (report v3+):
 | Bergamo/Siena A2 | `0xA0` / 2 | `0x17` | `0x19` |
 
 A v3+ report naming any other variant is refused: no minimum is guessed. A v2
-report carries no CPUID, so only the SNP SPL, which is the same for every
-variant above, is enforced for it. These checks are in addition to the
+report carries no CPUID, so its variant is unknown. It must meet the SNP SPL,
+which is the same for every variant above, and the highest microcode minimum
+in the table (`0x54`), the only level that satisfies the bulletin whichever
+variant produced the report. A Genoa-X host that reports v2 with microcode
+between `0x4F` and `0x53` is therefore refused although it meets its own
+minimum. These checks are in addition to the
 existing bootloader, launch-TCB and firmware-version minimums.
 
 Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two

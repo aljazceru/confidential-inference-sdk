@@ -367,8 +367,10 @@ const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
 ///
 /// Report v3+ carries the CPUID family, model and stepping, which select the
 /// per-variant minimum; a variant without a published minimum is rejected, not
-/// given a guessed one. Report v2 carries no CPUID, so only the SNP firmware
-/// SPL — identical across the variants — can be enforced for it.
+/// given a guessed one. Report v2 carries no CPUID, so its variant is unknown:
+/// it must meet the SNP firmware SPL, which is identical across the variants,
+/// and the highest microcode minimum of any variant, the only level that
+/// satisfies the bulletin whichever variant produced the report.
 fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8]) -> Result<()> {
     let version = le_u32(report, 0)?;
     let (variant, snp, microcode) = if version >= 3 {
@@ -386,12 +388,17 @@ fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8
                      stepping={stepping}, which has no AMD-published TCB minimum configured"
                 ))
             })?;
-        (minimum.variant, minimum.snp, Some(minimum.microcode))
+        (minimum.variant, minimum.snp, minimum.microcode)
     } else {
-        ("CPUID-less report", AMD_SB_3019_SNP_SPL, None)
+        let microcode = AMD_SB_3019_MINIMUMS
+            .iter()
+            .map(|minimum| minimum.microcode)
+            .max()
+            .unwrap_or(u8::MAX);
+        ("a CPUID-less report", AMD_SB_3019_SNP_SPL, microcode)
     };
     for (label, tcb) in [("reported", reported_tcb), ("current", current_tcb)] {
-        if tcb[6] < snp || microcode.is_some_and(|microcode| tcb[7] < microcode) {
+        if tcb[6] < snp || tcb[7] < microcode {
             return Err(invalid(format!(
                 "SEV-SNP {label} TCB is below the AMD-SB-3019 minimum for {variant} \
                  (snp={:#04x} microcode={:#04x})",
@@ -671,7 +678,7 @@ mod tests {
         report[..4].copy_from_slice(&2_u32.to_le_bytes());
         report[8..16].copy_from_slice(&((1_u64 << 16) | (1_u64 << 17)).to_le_bytes());
         report[64..72].copy_from_slice(&3_u64.to_le_bytes());
-        let tcb = 7_u64 | (0x17_u64 << 48) | (72_u64 << 56);
+        let tcb = 7_u64 | (0x17_u64 << 48) | (0x54_u64 << 56);
         report[56..64].copy_from_slice(&tcb.to_le_bytes());
         report[384..392].copy_from_slice(&tcb.to_le_bytes());
         report[480..488].copy_from_slice(&tcb.to_le_bytes());
@@ -753,14 +760,30 @@ mod tests {
     }
 
     #[test]
-    fn cpuid_less_report_enforces_the_variant_independent_snp_minimum() {
-        let mut report = compliant_report();
-        assert!(verify_report_policy(&report).is_ok());
+    fn cpuid_less_report_must_meet_the_highest_variant_minimum() {
+        let compliant = compliant_report();
+        assert_eq!(le_u32(&compliant, 0).unwrap(), 2);
+        assert!(verify_report_policy(&compliant).is_ok());
+        // Below the SNP SPL every variant shares.
+        let mut report = compliant;
         for offset in [56, 384, 480, 496] {
             report[offset + 6] = 0x16;
         }
         let error = verify_report_policy(&report).unwrap_err().to_string();
         assert!(error.contains("AMD-SB-3019"), "{error}");
+        // A v2 report does not say which variant it is, so the Genoa-X
+        // microcode level (0x4F) is not enough: Genoa B1 needs 0x54.
+        for microcode in [0x48, 0x4F, 0x53] {
+            let mut report = compliant;
+            for offset in [56, 384, 480, 496] {
+                report[offset + 7] = microcode;
+            }
+            let error = verify_report_policy(&report).unwrap_err().to_string();
+            assert!(
+                error.contains("AMD-SB-3019 minimum for a CPUID-less report"),
+                "{microcode:#x}: {error}"
+            );
+        }
     }
 
     #[test]
