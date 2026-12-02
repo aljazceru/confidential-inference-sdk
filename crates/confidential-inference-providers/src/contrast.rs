@@ -1,3 +1,4 @@
+use confidential_inference_attestation::VerifiedPrivatemodeAttestation;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -21,6 +22,11 @@ pub struct PrivatemodeContrastImageSummary {
 pub struct PrivatemodeContrastActiveEvidence {
     pub manifest_bytes: Vec<u8>,
     pub initdata_texts: Vec<String>,
+    /// The caller's own statement that some other component verified the
+    /// Coordinator. Nothing here checks it, and `initdata_texts` are not bound
+    /// to the manifest. Prefer
+    /// [`verify_privatemode_contrast_attested_evidence`], which takes an
+    /// attestation this SDK verified.
     pub coordinator_attestation_verified: bool,
     pub local_proxy_model_path: Option<String>,
     pub expected_model_path: Option<String>,
@@ -136,6 +142,54 @@ pub fn verify_privatemode_contrast_active_evidence(
         "Privatemode Contrast local proxy model path was not confirmed",
     )?;
 
+    if local_proxy_model_path != expected_model_path {
+        return Err(ProviderError::Compatibility(
+            "Privatemode Contrast local proxy model path mismatch".into(),
+        ));
+    }
+
+    Ok(PrivatemodeContrastActiveVerification {
+        manifest,
+        images,
+        model_path: local_proxy_model_path.to_owned(),
+    })
+}
+
+/// Evaluate a Privatemode deployment from a Coordinator attestation this SDK
+/// verified, instead of from caller-asserted evidence.
+///
+/// The manifest is the one the attestation pinned and the SEV-SNP report
+/// committed to, and the workload image references are read from policy
+/// documents that hash to that manifest's `Policies` keys, so neither can be
+/// substituted by the caller. The model path comparison is still between two
+/// caller-supplied values: the attestation proves the deployment, not which
+/// model a local proxy session reaches.
+pub fn verify_privatemode_contrast_attested_evidence(
+    attestation: &VerifiedPrivatemodeAttestation,
+    local_proxy_model_path: Option<&str>,
+    expected_model_path: Option<&str>,
+) -> Result<PrivatemodeContrastActiveVerification> {
+    let manifest = summarize_privatemode_contrast_manifest_bytes(attestation.manifest())?;
+    require_privatemode_contrast_manifest_active(&manifest)?;
+
+    let policies = attestation
+        .policies()
+        .values()
+        .map(|policy| String::from_utf8_lossy(policy))
+        .collect::<Vec<_>>();
+    let images = summarize_privatemode_contrast_initdata_texts(
+        policies.iter().map(|policy| policy.as_ref()),
+    );
+    require_privatemode_contrast_images_verified(&images)?;
+
+    let expected_model_path = required_model_path(
+        expected_model_path,
+        "Privatemode Contrast expected model path was not configured",
+    )?;
+    let local_proxy_model_path = required_model_path(
+        local_proxy_model_path,
+        "Privatemode Contrast local proxy model path was not confirmed",
+    )?;
     if local_proxy_model_path != expected_model_path {
         return Err(ProviderError::Compatibility(
             "Privatemode Contrast local proxy model path mismatch".into(),
@@ -369,6 +423,63 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The real Coordinator attestation under fixtures/evidence/privatemode,
+    // verified at its capture time.
+    fn verified_attestation() -> VerifiedPrivatemodeAttestation {
+        use base64::Engine;
+        let document =
+            include_bytes!("../../../fixtures/evidence/privatemode/attestation-document.json");
+        let request: Value = serde_json::from_slice(include_bytes!(
+            "../../../fixtures/evidence/privatemode/attest-request.json"
+        ))
+        .unwrap();
+        let nonce = base64::engine::general_purpose::STANDARD
+            .decode(request["Nonce"].as_str().unwrap())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(document).unwrap();
+        let manifest = base64::engine::general_purpose::STANDARD
+            .decode(parsed["manifests"][0].as_str().unwrap())
+            .unwrap();
+        confidential_inference_attestation::verify_privatemode_attestation_at(
+            &confidential_inference_attestation::PrivatemodeAttestationRequest {
+                attestation_document: document,
+                nonce: &nonce,
+                expected_manifest_sha256: &sha256_hex(&manifest),
+            },
+            1_789_717_200_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn attested_evidence_is_evaluated_from_the_verified_attestation() {
+        let attestation = verified_attestation();
+        let verified = verify_privatemode_contrast_attested_evidence(
+            &attestation,
+            Some("/v1/models/a"),
+            Some("/v1/models/a"),
+        )
+        .unwrap();
+        assert_eq!(
+            verified.manifest.manifest_sha256,
+            attestation.manifest_sha256()
+        );
+        assert_eq!(verified.images.images_verified, Some(true));
+        assert!(!verified.images.image_refs.is_empty());
+        assert_eq!(verified.model_path, "/v1/models/a");
+
+        for (local, expected) in [
+            (Some("/v1/models/a"), Some("/v1/models/b")),
+            (None, Some("/v1/models/a")),
+            (Some("/v1/models/a"), None),
+        ] {
+            assert!(
+                verify_privatemode_contrast_attested_evidence(&attestation, local, expected)
+                    .is_err()
+            );
+        }
+    }
     use serde::Deserialize;
 
     const MODEL_PATH: &str = "privatemode/models/llama-3.1-8b";

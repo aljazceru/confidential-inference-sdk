@@ -147,6 +147,43 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## Privatemode Coordinator attestation
+
+`verify_privatemode_attestation` verifies the Contrast attestation document
+Privatemode returns from `POST /privatemode/v1/attest`. The caller supplies the
+decoded document, the 32-byte nonce it sent, and the SHA-256 of the manifest it
+pinned. Verification fails unless:
+
+- `attestation_type` is the raw SEV-SNP OID; TDX documents are refused;
+- the embedded ARK and ASK are byte-identical to the pinned Genoa
+  certificates, the VCEK chains to them and is within its validity period, the
+  report signature verifies, and the VCEK's chip id and TCB match the report;
+- the last manifest in the document is the pinned one;
+- `report_data` is `SHA-256(nonce ‖ transition digest ‖ SHA-256(root_ca) ‖
+  SHA-256(mesh_ca))`, zero-padded, over the document's manifest history and CA
+  certificates;
+- one Genoa entry of the manifest's SNP reference values holds in full: the
+  launch measurement equals `TrustedMeasurement`, the chip id is in
+  `AllowedChipIDs` (an empty list fails), launch and reported TCB meet
+  `MinimumTCB`, `GuestPolicy` and `PlatformInfo` agree, VMPL is 0, and the
+  mitigation vectors cover `MinimumMitigationVector`;
+- the guest policy allows neither debug nor a migration agent, whatever the
+  manifest says;
+- every served policy document hashes to a key of the manifest's `Policies`,
+  and the report's `host_data` is the policy the manifest gives the
+  `coordinator` role. All Contrast pods share one launch measurement, so this
+  is what distinguishes the Coordinator from a workload pod.
+
+Limits: the verifier makes no network requests and does not fetch the
+attestation; it does not check AMD's CRL; it accepts only an exact measurement
+match, not Contrast's multi-vCPU launch-digest variants; and it does not
+verify the `/privatemode/v1/secret` channel, whose key exchange happens in
+Privatemode's closed-source client. A verified attestation proves the
+deployment, not that a given proxy session reaches it.
+
+`verify_privatemode_contrast_attested_evidence` evaluates a deployment from
+the verified attestation. `verify_privatemode_contrast_active_evidence` still
+trusts a caller-supplied `coordinator_attestation_verified` flag.
 
 ## Verification commands
 

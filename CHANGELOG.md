@@ -221,6 +221,22 @@ Chutes.
 
 ### Added
 
+- Privatemode Coordinator attestation verifier
+  (`verify_privatemode_attestation[_at]`). It takes the Contrast attestation
+  document, the verifier's nonce and a pinned manifest digest, and requires:
+  a raw SEV-SNP document whose embedded ARK and ASK are the pinned Genoa
+  certificates and whose report signature and VCEK bindings verify; the active
+  manifest to be the pinned one; `report_data` to bind the nonce, the manifest
+  history and the coordinator CA certificates; the manifest's SNP reference
+  values (measurement, `MinimumTCB`, `GuestPolicy`, `PlatformInfo`, mitigation
+  vector, VMPL 0, `AllowedChipIDs`) to hold; every served policy to hash to a
+  manifest `Policies` key; and `host_data` to be the manifest's
+  coordinator-role policy. It performs no network requests.
+- `verify_privatemode_contrast_attested_evidence` evaluates a Privatemode
+  deployment from that verified attestation. The existing
+  `verify_privatemode_contrast_active_evidence` still accepts a caller-supplied
+  `coordinator_attestation_verified` flag and unbound initdata texts.
+
 - Tinfoil streaming: `TinfoilHttpProvider::chat_stream` streams over the
   client pinned to the verified leaf SPKI and re-checks the observed peer
   before yielding a chunk; `pin tinfoil` signs streamable routes. Request
