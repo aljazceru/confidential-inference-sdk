@@ -608,7 +608,7 @@ mod tests {
         let padded = format!("01{compose}{}1", "0".repeat(29));
         assert!(check_dstack_mr_config_id(&padded, &compose).is_err());
         // Unset, V2 (keccak over the key provider) and V3 (host document)
-        // cannot be recomputed here and are left to the measurement pin.
+        // are not recomputed here and are left to the measurement pin.
         assert!(check_dstack_mr_config_id(&"0".repeat(96), &compose).is_ok());
         for version in ["02", "03"] {
             let value = format!("{version}{}{}", "ef".repeat(32), "0".repeat(30));

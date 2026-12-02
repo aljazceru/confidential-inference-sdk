@@ -48,8 +48,13 @@ JSON check set, and existing test expectations. That is acceptable because
   default layout to carry `0x01 ‖ compose-hash` (zero-padded) for the compose
   hash replayed from the RTMR3 event log, so the two measurements of the app
   definition must agree. dstack's `0x02` and `0x03` layouts and an unset
-  MRCONFIGID are accepted without that comparison; any other layout is
-  refused.
+  MRCONFIGID are accepted without that comparison; any other layout, and a
+  `0x02` or `0x03` value with non-zero padding after its digest, is refused.
+- A Compose file whose merged anchor itself contains a merge key is refused,
+  because the nested merge is not resolved.
+- `WorkloadImage::is_digest_pinned` now also rejects an all-zero digest and a
+  `$` in the repository, so signed reference values carrying either fail
+  validation as an unpinned workload image.
 
 #### Dependency integration
 

@@ -65,7 +65,8 @@ service, a service without an image, duplicate service identities, invalid or
 all-zero digests, image references containing `$` (Compose would interpolate
 them), and non-canonical ordering. `include` and `extends` are refused because
 they take service definitions from outside the measured document. YAML merge
-keys are applied before that check and a Compose file carrying any YAML tag is
+keys are applied before that check, and a Compose file carrying any YAML tag,
+or a merge key nested inside a merged anchor (which is not resolved), is
 refused, because Compose would otherwise see an `include` or `extends` that a
 plain key lookup does not.
 
