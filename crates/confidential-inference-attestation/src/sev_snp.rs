@@ -311,6 +311,7 @@ fn verify_report_policy(report: &[u8]) -> Result<u64> {
             ));
         }
     }
+    verify_amd_bulletin_tcb(report, reported_tcb, current_tcb)?;
     if report[490] < 1 || (report[490] == 1 && report[489] < 55) || report[488] < 21 {
         return Err(invalid("SEV-SNP firmware version is below 1.55 build 21"));
     }
@@ -320,6 +321,85 @@ fn verify_report_policy(report: &[u8]) -> Result<u64> {
         ));
     }
     Ok(platform)
+}
+
+/// AMD-published minimum TCB for one CPU variant on the Genoa trust chain.
+struct AmdBulletinTcbMinimum {
+    variant: &'static str,
+    model: u8,
+    stepping: u8,
+    snp: u8,
+    microcode: u8,
+}
+
+const AMD_CPUID_FAMILY_ZEN4: u8 = 0x19;
+/// The SNP firmware SPL AMD-SB-3019 requires on every variant below; it is the
+/// only bulletin value that does not depend on the CPU variant.
+const AMD_SB_3019_SNP_SPL: u8 = 0x17;
+/// AMD-SB-3019 (severity High) minimums for the variants the pinned Genoa
+/// ARK/ASK chain covers. Microcode patch levels are per variant, so a report
+/// must name its CPUID for the microcode minimum to apply.
+const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
+    AmdBulletinTcbMinimum {
+        variant: "Genoa B1",
+        model: 0x11,
+        stepping: 1,
+        snp: AMD_SB_3019_SNP_SPL,
+        microcode: 0x54,
+    },
+    AmdBulletinTcbMinimum {
+        variant: "Genoa-X B2",
+        model: 0x11,
+        stepping: 2,
+        snp: AMD_SB_3019_SNP_SPL,
+        microcode: 0x4F,
+    },
+    AmdBulletinTcbMinimum {
+        variant: "Bergamo/Siena A2",
+        model: 0xA0,
+        stepping: 2,
+        snp: AMD_SB_3019_SNP_SPL,
+        microcode: 0x19,
+    },
+];
+
+/// Reject a platform whose reported or current TCB is below AMD-SB-3019.
+///
+/// Report v3+ carries the CPUID family, model and stepping, which select the
+/// per-variant minimum; a variant without a published minimum is rejected, not
+/// given a guessed one. Report v2 carries no CPUID, so only the SNP firmware
+/// SPL — identical across the variants — can be enforced for it.
+fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8]) -> Result<()> {
+    let version = le_u32(report, 0)?;
+    let (variant, snp, microcode) = if version >= 3 {
+        let (family, model, stepping) = (report[392], report[393], report[394]);
+        let minimum = AMD_SB_3019_MINIMUMS
+            .iter()
+            .find(|minimum| {
+                family == AMD_CPUID_FAMILY_ZEN4
+                    && minimum.model == model
+                    && minimum.stepping == stepping
+            })
+            .ok_or_else(|| {
+                invalid(format!(
+                    "SEV-SNP report names CPUID family={family:#04x} model={model:#04x} \
+                     stepping={stepping}, which has no AMD-published TCB minimum configured"
+                ))
+            })?;
+        (minimum.variant, minimum.snp, Some(minimum.microcode))
+    } else {
+        ("CPUID-less report", AMD_SB_3019_SNP_SPL, None)
+    };
+    for (label, tcb) in [("reported", reported_tcb), ("current", current_tcb)] {
+        if tcb[6] < snp || microcode.is_some_and(|microcode| tcb[7] < microcode) {
+            return Err(invalid(format!(
+                "SEV-SNP {label} TCB is below the AMD-SB-3019 minimum for {variant} \
+                 (snp={:#04x} microcode={:#04x})",
+                tcb[6], tcb[7]
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn tcb_at_least(candidate: &[u8], minimum: &[u8]) -> bool {
@@ -591,7 +671,7 @@ mod tests {
         report[..4].copy_from_slice(&2_u32.to_le_bytes());
         report[8..16].copy_from_slice(&((1_u64 << 16) | (1_u64 << 17)).to_le_bytes());
         report[64..72].copy_from_slice(&3_u64.to_le_bytes());
-        let tcb = 7_u64 | (14_u64 << 48) | (72_u64 << 56);
+        let tcb = 7_u64 | (0x17_u64 << 48) | (72_u64 << 56);
         report[56..64].copy_from_slice(&tcb.to_le_bytes());
         report[384..392].copy_from_slice(&tcb.to_le_bytes());
         report[480..488].copy_from_slice(&tcb.to_le_bytes());
@@ -626,6 +706,63 @@ mod tests {
         report[..4].copy_from_slice(&6_u32.to_le_bytes());
         assert!(validate_report_version(&report).is_err());
     }
+    fn report_v3(model: u8, stepping: u8, snp: u8, microcode: u8) -> [u8; REPORT_LEN] {
+        let mut report = compliant_report();
+        report[..4].copy_from_slice(&3_u32.to_le_bytes());
+        report[392..395].copy_from_slice(&[0x19, model, stepping]);
+        for offset in [56, 384, 480, 496] {
+            report[offset + 6] = snp;
+            report[offset + 7] = microcode;
+        }
+        report
+    }
+
+    #[test]
+    fn enforces_amd_sb_3019_minimum_per_cpu_variant() {
+        for (model, stepping, microcode) in [(0x11, 1, 0x54), (0x11, 2, 0x4F), (0xA0, 2, 0x4F)] {
+            assert!(verify_report_policy(&report_v3(model, stepping, 0x17, microcode)).is_ok());
+            assert!(verify_report_policy(&report_v3(model, stepping, 0x16, microcode)).is_err());
+        }
+        // Genoa B1 microcode 0x53 is one patch below the bulletin; the same
+        // level satisfies Genoa-X B2, whose minimum is lower.
+        assert!(verify_report_policy(&report_v3(0x11, 1, 0x17, 0x53)).is_err());
+        assert!(verify_report_policy(&report_v3(0x11, 2, 0x17, 0x53)).is_ok());
+    }
+
+    #[test]
+    fn bulletin_minimum_applies_to_reported_and_current_tcb() {
+        // CURRENT_TCB may exceed REPORTED_TCB, so each is checked on its own.
+        let mut report = report_v3(0x11, 1, 0x17, 0x60);
+        report[384 + 7] = 0x53;
+        let error = verify_report_policy(&report).unwrap_err().to_string();
+        assert!(
+            error.contains("reported TCB is below the AMD-SB-3019"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_cpu_variants_without_a_published_minimum() {
+        // Unknown stepping, unknown model, and a non-Zen 4 family.
+        for cpuid in [[0x19, 0x11, 0], [0x19, 0x21, 2], [0x1A, 0x02, 1]] {
+            let mut report = report_v3(0x11, 1, 0xFF, 0xFF);
+            report[392..395].copy_from_slice(&cpuid);
+            let error = verify_report_policy(&report).unwrap_err().to_string();
+            assert!(error.contains("no AMD-published TCB minimum"), "{error}");
+        }
+    }
+
+    #[test]
+    fn cpuid_less_report_enforces_the_variant_independent_snp_minimum() {
+        let mut report = compliant_report();
+        assert!(verify_report_policy(&report).is_ok());
+        for offset in [56, 384, 480, 496] {
+            report[offset + 6] = 0x16;
+        }
+        let error = verify_report_policy(&report).unwrap_err().to_string();
+        assert!(error.contains("AMD-SB-3019"), "{error}");
+    }
+
     #[test]
     fn rejects_report_tcb_and_firmware_inconsistency() {
         let mut report = compliant_report();
