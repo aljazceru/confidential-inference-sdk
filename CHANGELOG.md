@@ -31,6 +31,13 @@ JSON check set, and existing test expectations. That is acceptable because
   that has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+#### TDX quotes with unexpected TD attributes or XFAM bits are refused
+
+- The TDX verifier now refuses a quote whose TDATTRIBUTES set any bit other
+  than SEPT_VE_DISABLE, or whose XFAM enables a feature outside x87, SSE, AVX,
+  AVX-512, PKRU and AMX. The DCAP verifier already rejects debug, but accepted
+  supervisor protection keys, Key Locker and performance monitoring and did
+  not constrain XFAM; neither field is part of the pinned measurement.
 
 #### Dependency integration
 

@@ -147,6 +147,21 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## TDX TD attributes and XFAM
+
+After DCAP verification the TDX verifier checks two report fields that are not
+part of the pinned measurement, so a host cannot change them under an
+unchanged workload:
+
+- TDATTRIBUTES may set only SEPT_VE_DISABLE (bit 28). Debug, supervisor
+  protection keys (30), Key Locker (31), performance monitoring (63) and every
+  other bit are refused.
+- XFAM may enable any subset of x87, SSE and AVX (bits 0-2), AVX-512 state
+  (5-7), PKRU (9) and AMX (17-18). Any other bit is refused.
+
+Both sets are compiled in. They hold for every TDX quote captured from the
+supported providers so far; a provider that legitimately enables another
+feature needs a code change.
 
 ## Verification commands
 

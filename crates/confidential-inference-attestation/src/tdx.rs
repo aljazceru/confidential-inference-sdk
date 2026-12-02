@@ -377,6 +377,7 @@ impl TinfoilQuoteVerifier for DcapTdxTinfoilQuoteVerifier {
             AttestationError::InvalidEvidence(format!("TDX quote parse failed: {err}"))
         })?;
         let report = tdx_report(&quote)?;
+        verify_td_features(&report.td_attributes, &report.xfam)?;
         tracing::info!(
             tee_measurement = %format!(
                 "tdx:mr_td:{}:rtmr0:{}:rtmr1:{}:rtmr2:{}:rtmr3:{}",
@@ -411,6 +412,40 @@ impl TinfoilQuoteVerifier for DcapTdxTinfoilQuoteVerifier {
             expires_at_epoch_ms,
         })
     }
+}
+
+/// TDATTRIBUTES bits a verified TD may set, in report byte order: only
+/// SEPT_VE_DISABLE (bit 28), which the DCAP verifier already requires.
+const TD_ATTRIBUTES_ALLOWED: [u8; 8] = [0, 0, 0, 0x10, 0, 0, 0, 0];
+/// XFAM bits a verified TD may enable, in report byte order: x87, SSE and AVX
+/// (bits 0-2), AVX-512 state (5-7), PKRU (9) and AMX (17-18). A TD may enable
+/// any subset.
+const XFAM_ALLOWED: [u8; 8] = [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0];
+
+/// Refuse a TD whose attributes or extended features fall outside the
+/// allowed sets.
+///
+/// The DCAP verifier rejects debug and requires SEPT_VE_DISABLE, but it
+/// accepts a TD with supervisor protection keys, Key Locker or performance
+/// monitoring enabled and does not constrain XFAM. Neither field is part of
+/// the pinned measurement, so a host could otherwise switch such a feature on
+/// for an unchanged workload.
+fn verify_td_features(td_attributes: &[u8; 8], xfam: &[u8; 8]) -> Result<()> {
+    for (name, actual, allowed) in [
+        ("TDATTRIBUTES", td_attributes, &TD_ATTRIBUTES_ALLOWED),
+        ("XFAM", xfam, &XFAM_ALLOWED),
+    ] {
+        for (index, (actual, allowed)) in actual.iter().zip(allowed).enumerate() {
+            let outside = actual & !allowed;
+            if outside != 0 {
+                return Err(AttestationError::InvalidEvidence(format!(
+                    "TDX quote sets {name} bit {}, which is not allowed",
+                    index * 8 + outside.trailing_zeros() as usize
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_tcb_status(verified: &dcap_qvl::verify::VerifiedReport) -> Result<()> {
@@ -566,6 +601,40 @@ mod tests {
     enum DcapCollateralNestedJsonField {
         TcbInfo,
         QeIdentity,
+    }
+
+    #[test]
+    fn td_features_outside_the_allowed_sets_are_refused() {
+        // The values every captured provider quote carries.
+        let attributes = [0, 0, 0, 0x10, 0, 0, 0, 0];
+        for xfam in [
+            [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0],
+            [0x07, 0x02, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+        ] {
+            verify_td_features(&attributes, &xfam).unwrap();
+        }
+        verify_td_features(&[0; 8], &[0; 8]).unwrap();
+
+        // PKS (30), Key Locker (31) and PERFMON (63); debug (0) for completeness.
+        for bit in [0_usize, 30, 31, 63] {
+            let mut bad = attributes;
+            bad[bit / 8] |= 1 << (bit % 8);
+            let error = verify_td_features(&bad, &[0; 8]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("TDATTRIBUTES bit {bit},")),
+                "{error}"
+            );
+        }
+        // Processor trace (8), CET (11, 12), and a high reserved bit.
+        for bit in [3_usize, 4, 8, 11, 12, 16, 19, 62] {
+            let mut bad = [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0];
+            bad[bit / 8] |= 1 << (bit % 8);
+            let error = verify_td_features(&attributes, &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("XFAM bit {bit},")), "{error}");
+        }
     }
 
     #[test]
