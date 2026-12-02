@@ -298,6 +298,63 @@ use zeroize::Zeroizing;
 
 const DEFAULT_REMOTE_REGISTRY_TIMEOUT: Duration = Duration::from_secs(10);
 const NRAS_JWT_VERIFIER_TTL: Duration = Duration::from_secs(3600);
+/// NRAS rotates its signing key. When evidence names a key the cached JWKS
+/// lacks, the JWKS is fetched again, but not more often than this: the key
+/// id comes from unverified evidence and must not drive a request per call.
+const NRAS_JWKS_REFETCH_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a cached NRAS verifier can be used for evidence whose tokens name
+/// `key_ids`: it is within its TTL, and it either holds every named key or
+/// was fetched too recently to be worth fetching again.
+fn cached_nras_verifier_is_usable(
+    age: Duration,
+    verifier: &confidential_inference_attestation::NvidiaNrasJwtVerifier,
+    key_ids: &[String],
+) -> bool {
+    age < NRAS_JWT_VERIFIER_TTL
+        && (age < NRAS_JWKS_REFETCH_INTERVAL || key_ids.iter().all(|kid| verifier.has_key(kid)))
+}
+
+/// The `kid` of every NRAS token found in raw provider evidence, wherever
+/// the provider's schema nests it. Unverified; used only to decide whether a
+/// cached JWKS is stale.
+fn nras_key_ids_in_evidence(raw_evidence: &[u8]) -> Vec<String> {
+    fn walk(value: &serde_json::Value, key_ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (name, value) in fields {
+                    match (name.as_str(), value) {
+                        ("nras_token", serde_json::Value::String(token)) => {
+                            key_ids.extend(confidential_inference_attestation::nras_token_key_id(
+                                token,
+                            ));
+                        }
+                        ("nras_gpu_tokens", serde_json::Value::Object(tokens)) => {
+                            key_ids.extend(
+                                tokens
+                                    .values()
+                                    .filter_map(|token| token.as_str())
+                                    .filter_map(
+                                        confidential_inference_attestation::nras_token_key_id,
+                                    ),
+                            );
+                        }
+                        _ => walk(value, key_ids),
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|item| walk(item, key_ids)),
+            _ => {}
+        }
+    }
+    let mut key_ids = Vec::new();
+    if let Ok(evidence) = serde_json::from_slice(raw_evidence) {
+        walk(&evidence, &mut key_ids);
+    }
+    key_ids.sort();
+    key_ids.dedup();
+    key_ids
+}
 const MAX_REMOTE_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_CLOCK_JUMP_REVALIDATION_THRESHOLD_MS: u64 = 60_000;
 #[cfg(test)]
@@ -1150,7 +1207,12 @@ struct ClientInner {
     api_keys: BTreeMap<String, ClientApiKey>,
     verdict_cache: Mutex<BTreeMap<VerificationCacheKey, CachedVerdict>>,
     in_flight_verifications: Mutex<BTreeMap<VerificationCacheKey, Arc<VerificationFlightState>>>,
-    nras_jwt_verifier: Mutex<Option<(Instant, Arc<dyn GpuAttestationVerifier>)>>,
+    nras_jwt_verifier: Mutex<
+        Option<(
+            Instant,
+            Arc<confidential_inference_attestation::NvidiaNrasJwtVerifier>,
+        )>,
+    >,
 }
 
 /// Caller-owned provider preference order for canonical models. When a model
@@ -2659,15 +2721,17 @@ impl ConfidentialInference {
             return Ok(self.inner.gpu_attestation_verifier.clone());
         }
 
+        let key_ids = nras_key_ids_in_evidence(raw_evidence);
         if let Ok(cache) = self.inner.nras_jwt_verifier.lock() {
             if let Some((fetched_at, verifier)) = cache.as_ref() {
-                if fetched_at.elapsed() < NRAS_JWT_VERIFIER_TTL {
+                if cached_nras_verifier_is_usable(fetched_at.elapsed(), verifier, &key_ids) {
                     return Ok(verifier.clone());
                 }
             }
         }
-        // JWKS are fetched at most once per TTL instead of per verification.
-        let verifier: Arc<dyn GpuAttestationVerifier> = Arc::new(
+        // JWKS are fetched at most once per TTL instead of per verification,
+        // and once more when the evidence names a key the cached set lacks.
+        let verifier = Arc::new(
             NvidiaNrasRemoteClient::with_default_http()?
                 .fetch_jwt_verifier()
                 .await?,
@@ -8469,6 +8533,51 @@ mod tests {
         install_default_credential_adapters(&registry, &api_keys, &mut adapters).unwrap();
 
         assert!(adapters.contains_key("tinfoil"));
+    }
+
+    #[test]
+    fn cached_nras_jwks_is_refetched_for_an_unknown_signing_key() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let verifier = confidential_inference_attestation::NvidiaNrasJwtVerifier::from_jwks_json(
+            r#"{"keys":[{"kid":"current","kty":"EC"}]}"#,
+        )
+        .unwrap();
+        let token = |kid: &str| {
+            format!(
+                "{}.e30.c2ln",
+                URL_SAFE_NO_PAD.encode(format!(r#"{{"alg":"ES384","kid":"{kid}"}}"#))
+            )
+        };
+        // Tokens are found wherever a provider's schema nests them.
+        let evidence = |overall: &str, gpu: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema": "x",
+                "model": { "gpu": { "nras_token": token(overall),
+                    "nras_gpu_tokens": { "GPU-0": token(gpu), "GPU-1": token(gpu) } } },
+                "other": [{ "nras_token": 7 }]
+            }))
+            .unwrap()
+        };
+        let known = nras_key_ids_in_evidence(&evidence("current", "current"));
+        assert_eq!(known, ["current"]);
+        let rotated = nras_key_ids_in_evidence(&evidence("current", "next"));
+        assert_eq!(rotated, ["current", "next"]);
+        assert!(nras_key_ids_in_evidence(b"not json").is_empty());
+
+        let (fresh, settled) = (Duration::from_secs(5), Duration::from_secs(600));
+        // Every named key is cached: used for the whole TTL.
+        assert!(cached_nras_verifier_is_usable(settled, &verifier, &known));
+        assert!(!cached_nras_verifier_is_usable(
+            NRAS_JWT_VERIFIER_TTL,
+            &verifier,
+            &known
+        ));
+        // A key the cached JWKS lacks: fetch again, but not within a minute
+        // of the last fetch, since the key id is unverified input.
+        assert!(!cached_nras_verifier_is_usable(
+            settled, &verifier, &rotated
+        ));
+        assert!(cached_nras_verifier_is_usable(fresh, &verifier, &rotated));
     }
 
     #[test]

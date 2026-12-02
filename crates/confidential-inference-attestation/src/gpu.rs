@@ -158,11 +158,20 @@ impl NvidiaNrasJwtVerifier {
         })
     }
 
-    /// Verify the overall NRAS token only.
+    /// Whether the JWKS this verifier holds has a key named `kid`.
+    ///
+    /// NRAS rotates its signing key; a caller that caches a verifier can use
+    /// this to tell a token signed by a newer key from one that is invalid.
+    pub fn has_key(&self, kid: &str) -> bool {
+        select_jwk(&self.jwks, kid).is_ok()
+    }
+
+    /// Verify the overall NRAS token only. This is not GPU attestation.
     ///
     /// The overall token carries NRAS's aggregate result. It does not by
     /// itself show secure boot, debug status or certificate revocation for
-    /// any GPU; use [`Self::verify_detached_tokens`] to appraise those.
+    /// any GPU, and a token that names no GPU at all passes; use
+    /// [`Self::verify_detached_tokens`] to appraise the GPUs.
     pub fn verify_token(&self, token: &str, expected_nonce: &str) -> Result<VerifiedNvidiaNrasJwt> {
         self.verify_overall(token, expected_nonce, unix_now_secs()?)
             .map(|(verified, _)| verified)
@@ -249,6 +258,19 @@ impl GpuAttestationVerifier for NvidiaNrasJwtVerifier {
     }
 }
 
+/// The `kid` a compact NRAS JWT names in its header, without verifying it.
+pub fn nras_token_key_id(token: &str) -> Option<String> {
+    let header = base64url_decode(token.split('.').next()?, "JWT header").ok()?;
+    let header: Value = serde_json::from_slice(&header).ok()?;
+    header
+        .get("kid")
+        .and_then(Value::as_str)
+        .filter(|kid| !kid.is_empty())
+        .map(str::to_owned)
+}
+
+/// Verify an overall NRAS token against a JWKS. This is not GPU attestation:
+/// see [`NvidiaNrasJwtVerifier::verify_token`].
 pub fn verify_nvidia_nras_jwt_with_jwks_json(
     token: &str,
     jwks_json: &str,
@@ -564,10 +586,18 @@ fn string_claim<'a>(claims: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or_else(|| AttestationError::InvalidEvidence(format!("NRAS JWT missing {name} claim")))
 }
 
+/// How far ahead of the verifier's clock a token's `nbf` or `iat` may lie.
+///
+/// NRAS stamps both with the second it issued the token, and the SDK verifies
+/// it within the same second or two, so a verifier clock that runs slightly
+/// behind would otherwise refuse every token. The token is bound to a fresh
+/// nonce, so the tolerance does not make one reusable. Expiry gets none.
+const NRAS_FUTURE_SKEW_SECS: u64 = 60;
+
 /// Validate `exp` (required), `nbf` and `iat` against `now_secs`.
 ///
 /// A token without an expiry would live forever. `nbf` and `iat` are checked
-/// when present, and neither may fall after the expiry.
+/// when present, with [`NRAS_FUTURE_SKEW_SECS`] of tolerance.
 fn validate_time_claims(claims: &Value, now_secs: u64) -> Result<()> {
     let time_claim = |name: &str| -> Result<Option<u64>> {
         match claims.get(name) {
@@ -583,7 +613,7 @@ fn validate_time_claims(claims: &Value, now_secs: u64) -> Result<()> {
         .ok_or_else(|| AttestationError::InvalidEvidence("NRAS JWT missing exp claim".into()))?;
     for name in ["nbf", "iat"] {
         if let Some(claim) = time_claim(name)? {
-            if claim > now_secs || claim > exp {
+            if claim > now_secs.saturating_add(NRAS_FUTURE_SKEW_SECS) {
                 return Err(AttestationError::InvalidEvidence(format!(
                     "NRAS JWT {name} claim is not valid at current time"
                 )));
@@ -854,8 +884,8 @@ mod tests {
                 "exp claim",
                 Box::new(|c| drop(c.as_object_mut().unwrap().remove("exp"))),
             ),
-            ("iat claim", Box::new(|c| c["iat"] = json!(NOW + 1))),
-            ("nbf claim", Box::new(|c| c["nbf"] = json!(NOW + 1))),
+            ("iat claim", Box::new(|c| c["iat"] = json!(NOW + 61))),
+            ("nbf claim", Box::new(|c| c["nbf"] = json!(NOW + 61))),
         ];
         for name in REQUIRED_GPU_CLAIMS {
             cases.push((name, Box::new(move |c| c[name] = json!(false))));
@@ -1018,16 +1048,32 @@ mod tests {
         let verifier = NvidiaNrasJwtVerifier::from_jwks_json(&signer.jwks.to_string()).unwrap();
         let token = signer.sign(&overall_claims(&BTreeMap::new()));
         assert!(verifier.verify_overall(&token, &nonce(), NOW).is_ok());
-        assert!(verifier.verify_overall(&token, &nonce(), NOW - 61).is_err());
+        // The token's iat and nbf are NOW - 60. A verifier clock up to
+        // NRAS_FUTURE_SKEW_SECS behind the issuer still accepts it.
+        let issued = NOW - 60;
+        assert!(verifier
+            .verify_overall(&token, &nonce(), issued - NRAS_FUTURE_SKEW_SECS)
+            .is_ok());
+        assert!(verifier
+            .verify_overall(&token, &nonce(), issued - NRAS_FUTURE_SKEW_SECS - 1)
+            .is_err());
+        // Expiry has no tolerance.
+        assert!(verifier
+            .verify_overall(&token, &nonce(), NOW + 3599)
+            .is_ok());
         assert!(verifier
             .verify_overall(&token, &nonce(), NOW + 3600)
             .is_err());
-        let mut inverted = overall_claims(&BTreeMap::new());
-        inverted["iat"] = json!(NOW + 7200);
-        let token = signer.sign(&inverted);
-        assert!(verifier
-            .verify_overall(&token, &nonce(), NOW + 7300)
-            .is_err());
+        for name in ["iat", "nbf"] {
+            let mut future = overall_claims(&BTreeMap::new());
+            future[name] = json!(NOW + NRAS_FUTURE_SKEW_SECS + 1);
+            let token = signer.sign(&future);
+            assert!(verifier.verify_overall(&token, &nonce(), NOW).is_err());
+        }
+        assert!(verifier.has_key("nras-test-key"));
+        assert!(!verifier.has_key("another-key"));
+        assert_eq!(nras_token_key_id(&token).as_deref(), Some("nras-test-key"));
+        assert_eq!(nras_token_key_id("not-a-jwt"), None);
     }
 
     // A live NRAS v4 detached EAT for eight GPUs with the NVIDIA JWKS key that

@@ -45,7 +45,7 @@ pub use evidence::{
     TinfoilLiveCaptureEvidence, TinfoilTlsEvidence, WorkloadImage,
 };
 pub use gpu::{
-    verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
+    nras_token_key_id, verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
     GpuAttestationVerifier, NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier,
     VerifiedGpuAttestation, VerifiedNvidiaGpu, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION,
     NVIDIA_NRAS_ISSUER,
