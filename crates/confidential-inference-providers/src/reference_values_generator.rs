@@ -89,6 +89,7 @@ pub fn generate_chutes_live_reference_values(
     routes.insert(
         input.route.route_id.clone(),
         RouteReference {
+            accepted_snp_platform_info: None,
             canonical_model: input.canonical_model,
             provider_model: input.route.provider_model,
             evidence_family: input.route.evidence_family,
@@ -147,6 +148,7 @@ pub fn generate_app_e2ee_reference_values(
     routes.insert(
         input.route.route_id.clone(),
         RouteReference {
+            accepted_snp_platform_info: None,
             canonical_model: canonical_model.to_owned(),
             provider_model: input.route.provider_model.clone(),
             evidence_family: input.route.evidence_family.clone(),
@@ -287,6 +289,7 @@ pub fn generate_tinfoil_live_reference_values(
             channel_binding_kind: input.route.channel_binding_kind.clone(),
             trust_tier: input.route.trust_tier.clone(),
             accepted_cpu_tees: vec![input.verified_quote.hardware.cpu.clone()],
+            accepted_snp_platform_info: input.verified_quote.snp_platform_info,
             e2ee_public_key_digest: NOT_APPLICABLE_KEY_DIGEST.into(),
             response_signing_key_digest: None,
             tls_spki_sha256: Some(format!("sha256:{spki_sha256}")),
@@ -835,6 +838,24 @@ mod tests {
     }
 
     #[test]
+    fn tinfoil_snp_reference_values_pin_platform_info() {
+        let mut input = input();
+        input.verified_quote.attestation_format =
+            confidential_inference_attestation::TINFOIL_SEV_SNP_GUEST_V2_FORMAT.into();
+        input.verified_quote.hardware.cpu = CpuTeeKind::SevSnp;
+        input.verified_quote.tee_measurement = "sev-snp:measurement:router-measurement".into();
+        input.verified_quote.attested_model = None;
+        input.verified_quote.workload_image_digest = None;
+        input.verified_quote.model_artifacts.clear();
+        input.verified_quote.snp_platform_info = Some(0x26);
+
+        let payload = generate_tinfoil_live_reference_values(input).unwrap();
+        let route = &payload.providers["tinfoil-live"].routes[ROUTE_ID];
+
+        assert_eq!(route.accepted_snp_platform_info, Some(0x26));
+    }
+
+    #[test]
     fn tinfoil_live_reference_values_reject_model_mismatch() {
         let mut input = input();
         input.verified_quote.attested_model = Some("wrong-model".into());
@@ -1050,6 +1071,7 @@ mod tests {
             attested_model: Some("llama-3.3-70b".into()),
             workload_image_digest: Some("sha256:workload".into()),
             model_artifacts: Vec::new(),
+            snp_platform_info: None,
         };
         quote.model_artifacts.push(ArtifactDigest {
             kind: "weights".into(),

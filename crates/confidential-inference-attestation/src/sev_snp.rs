@@ -166,7 +166,7 @@ pub fn verify_tinfoil_quote_with_vcek_at(
         .map_err(|_| invalid("SEV-SNP report signature is invalid"))?;
 
     verify_amd_vcek_extensions(&cert, &report[CHIP_ID], &report[REPORTED_TCB])?;
-    verify_report_policy(report)?;
+    let platform_info = verify_report_policy(report)?;
 
     let report_data_hex = hex(&report[REPORT_DATA]);
     let spki_sha256 = crate::certificate_spki_sha256_hex(request.live_tls_leaf_certificate_der)?;
@@ -193,7 +193,7 @@ pub fn verify_tinfoil_quote_with_vcek_at(
     let (vcek_not_before_ms, expires_at_epoch_ms) =
         crate::certificate_validity_epoch_millis(vcek_der)?;
     ensure_vcek_validity(vcek_not_before_ms, expires_at_epoch_ms, now_epoch_ms)?;
-    Ok(VerifiedTinfoilQuote::from_verified_quote(
+    let mut quote = VerifiedTinfoilQuote::from_verified_quote(
         TinfoilAttestationFormat::SevSnpGuestV2,
         EvidenceHardware {
             cpu: CpuTeeKind::SevSnp,
@@ -206,7 +206,9 @@ pub fn verify_tinfoil_quote_with_vcek_at(
         format_utc_timestamp_millis(now_epoch_ms),
         format_utc_timestamp_millis(expires_at_epoch_ms),
         expires_at_epoch_ms,
-    ))
+    );
+    quote.snp_platform_info = Some(platform_info);
+    Ok(quote)
 }
 fn ensure_vcek_validity(not_before_ms: u64, not_after_ms: u64, now_ms: u64) -> Result<()> {
     if now_ms < not_before_ms || now_ms >= not_after_ms {
@@ -265,7 +267,7 @@ fn verify_report_reserved_fields(report: &[u8], version: u32) -> Result<()> {
     }
     Ok(())
 }
-fn verify_report_policy(report: &[u8]) -> Result<()> {
+fn verify_report_policy(report: &[u8]) -> Result<u64> {
     let policy = u64::from_le_bytes(report[8..16].try_into().unwrap());
     if policy & (1 << 16) == 0
         || policy & (1 << 17) == 0
@@ -278,15 +280,12 @@ fn verify_report_policy(report: &[u8]) -> Result<()> {
             "SEV-SNP guest policy does not meet Tinfoil requirements",
         ));
     }
+    // SMT/TSME are platform-generation facts that vary across a provider's
+    // fleet; the expected platform profile is pinned in reference values and
+    // matched there (see `snp_platform_info`), not hardcoded here.
     let platform = u64::from_le_bytes(report[64..72].try_into().unwrap());
-    if platform & 1 == 0
-        || platform & (1 << 1) == 0
-        || platform & (3 << 6) != 0
-        || platform >> 8 != 0
-    {
-        return Err(invalid(
-            "SEV-SNP platform must have SMT and TSME enabled with reserved/TIO bits clear",
-        ));
+    if platform & (3 << 6) != 0 || platform >> 8 != 0 {
+        return Err(invalid("SEV-SNP platform has reserved or TIO bits set"));
     }
     let reported_tcb = &report[REPORTED_TCB];
     let current_tcb = &report[56..64];
@@ -320,7 +319,7 @@ fn verify_report_policy(report: &[u8]) -> Result<()> {
             "SEV-SNP current firmware differs from committed firmware",
         ));
     }
-    Ok(())
+    Ok(platform)
 }
 
 fn tcb_at_least(candidate: &[u8], minimum: &[u8]) -> bool {
@@ -606,7 +605,7 @@ mod tests {
 
     #[test]
     fn accepts_minimum_supported_report_policy() {
-        assert!(verify_report_policy(&compliant_report()).is_ok());
+        assert_eq!(verify_report_policy(&compliant_report()).unwrap(), 3);
     }
     #[test]
     fn accepts_report_v3_cpuid_fields_and_rejects_unknown_versions() {
@@ -722,9 +721,17 @@ mod tests {
         let mut report = compliant_report();
         report[8..16].copy_from_slice(&0_u64.to_le_bytes());
         assert!(verify_report_policy(&report).is_err());
-        let mut report = compliant_report();
-        report[64..72].copy_from_slice(&1_u64.to_le_bytes());
-        assert!(verify_report_policy(&report).is_err());
+    }
+
+    #[test]
+    fn platform_configuration_is_reported_not_enforced() {
+        // SMT/TSME vary across platform generations and are pinned in the
+        // reference values instead of hardcoded (upstream issue #67).
+        for platform in [0x26_u64, 1, 0, 3] {
+            let mut report = compliant_report();
+            report[64..72].copy_from_slice(&platform.to_le_bytes());
+            assert_eq!(verify_report_policy(&report).unwrap(), platform);
+        }
     }
 
     #[test]

@@ -2060,6 +2060,7 @@ struct VerifiedTinfoilTlsEvidence {
     expires_at_epoch_ms: u64,
     evidence_digest: String,
     cpu_quote_verified: bool,
+    snp_platform_info: Option<u64>,
 }
 
 impl VerifiedTinfoilTlsEvidence {
@@ -2081,6 +2082,7 @@ impl VerifiedTinfoilTlsEvidence {
             expires_at_epoch_ms: evidence.expires_at_epoch_ms,
             evidence_digest,
             cpu_quote_verified: false,
+            snp_platform_info: None,
         })
     }
 
@@ -2133,6 +2135,7 @@ impl VerifiedTinfoilTlsEvidence {
             expires_at_epoch_ms: verified_quote.expires_at_epoch_ms,
             evidence_digest,
             cpu_quote_verified: true,
+            snp_platform_info: verified_quote.snp_platform_info,
         })
     }
 }
@@ -2261,6 +2264,16 @@ fn verify_tinfoil_verified_evidence(
             ok
         }
     };
+
+    if let Some(expected) = route_reference.accepted_snp_platform_info {
+        push_check(
+            &mut checks,
+            &mut errors,
+            "snp_platform_info",
+            evidence.snp_platform_info == Some(expected),
+            "SEV-SNP platform info does not match the pinned reference values",
+        );
+    }
 
     checks.insert("gpu_tee".into(), CheckResult::NotApplicable);
     checks.insert("e2ee_key_binding".into(), CheckResult::NotApplicable);
@@ -3686,6 +3699,7 @@ mod tests {
         let mut providers = BTreeMap::new();
         let route = tinfoil_route();
         let route_reference = RouteReference {
+            accepted_snp_platform_info: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -3763,6 +3777,7 @@ mod tests {
         let mut providers = BTreeMap::new();
         let route = dstack_route();
         let route_reference = RouteReference {
+            accepted_snp_platform_info: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -3851,6 +3866,7 @@ mod tests {
         let mut providers = BTreeMap::new();
         let route = chutes_route();
         let route_reference = RouteReference {
+            accepted_snp_platform_info: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -4549,6 +4565,7 @@ mod tests {
                 routes: BTreeMap::from([(
                     route.route_id.clone(),
                     RouteReference {
+                        accepted_snp_platform_info: None,
                         canonical_model: route.canonical_model.clone(),
                         provider_model: route.provider_model.clone(),
                         evidence_family: route.evidence_family.clone(),
@@ -4711,6 +4728,7 @@ mod tests {
                 routes: BTreeMap::from([(
                     route.route_id.clone(),
                     RouteReference {
+                        accepted_snp_platform_info: None,
                         canonical_model: route.canonical_model.clone(),
                         provider_model: route.provider_model.clone(),
                         evidence_family: route.evidence_family.clone(),
@@ -4880,6 +4898,86 @@ mod tests {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(bytes).unwrap();
         base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap())
+    }
+
+    fn live_tinfoil_capture_request() -> VerificationRequest {
+        let mut request = request_with_tinfoil_evidence(
+            tinfoil_evidence(format!(
+                "{}{}",
+                crate::tls::TEST_SPKI_SHA256,
+                "00".repeat(32)
+            )),
+            Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
+        );
+        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request
+    }
+
+    fn static_verifier_with_platform(snp_platform_info: Option<u64>) -> StaticTinfoilQuoteVerifier {
+        let mut quote = verified_tinfoil_quote(format!(
+            "{}{}",
+            crate::tls::TEST_SPKI_SHA256,
+            "00".repeat(32)
+        ));
+        quote.snp_platform_info = snp_platform_info;
+        StaticTinfoilQuoteVerifier { quote }
+    }
+
+    #[test]
+    fn live_tinfoil_capture_without_pinned_platform_has_no_platform_check() {
+        let request = live_tinfoil_capture_request();
+        let verifier = static_verifier_with_platform(Some(0x26));
+
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(request, &verifier).unwrap();
+
+        assert_eq!(verdict.check("snp_platform_info"), None);
+        assert_eq!(verdict.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn live_tinfoil_capture_enforces_pinned_snp_platform_info() {
+        let mut request = live_tinfoil_capture_request();
+        let verifier = static_verifier_with_platform(Some(0x26));
+        let route_reference = request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap();
+        route_reference.accepted_snp_platform_info = Some(0x26);
+
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(request, &verifier).unwrap();
+
+        assert_eq!(
+            verdict.check("snp_platform_info"),
+            Some(&CheckResult::Verified)
+        );
+        assert_eq!(verdict.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn live_tinfoil_capture_fails_on_snp_platform_info_mismatch() {
+        let mut request = live_tinfoil_capture_request();
+        let verifier = static_verifier_with_platform(Some(0x26));
+        let route_reference = request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap();
+        route_reference.accepted_snp_platform_info = Some(0x27);
+
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(request, &verifier).unwrap();
+
+        assert_eq!(
+            verdict.check("snp_platform_info"),
+            Some(&CheckResult::Failed)
+        );
+        assert_eq!(verdict.status, VerificationStatus::Failed);
     }
 
     #[test]

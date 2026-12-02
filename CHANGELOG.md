@@ -185,6 +185,18 @@ Chutes.
 - `AttestationVerdict::validate_status_summary` rejects `verified` verdicts
   that contain a required `not_supported` or `unknown` check.
 
+#### Tinfoil SEV-SNP platform expectations are pinned, not hardcoded
+
+- `verify_report_policy` no longer requires PLATFORM_INFO SMT/TSME bits to be
+  set: they are platform-generation facts that vary across a provider's fleet
+  (Tinfoil's own reference verifier declares them per instance in its policy
+  data). Reserved/TIO bits remain enforced structurally. The verified report's
+  PLATFORM_INFO is exposed as `VerifiedTinfoilQuote::snp_platform_info`, pinned
+  into `RouteReference::accepted_snp_platform_info` by the live reference-values
+  generator, and matched at verification time as the `snp_platform_info` check
+  (present only when a value is pinned). `pin tinfoil`'s two-capture consistency
+  check also compares the platform profile. See issue #67.
+
 ### Added
 
 - Tinfoil streaming: `TinfoilHttpProvider::chat_stream` streams over the
