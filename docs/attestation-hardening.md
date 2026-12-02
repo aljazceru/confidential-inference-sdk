@@ -171,7 +171,8 @@ pinned. Verification fails unless:
   manifest says;
 - the reported and current TCB meet the AMD-SB-3019 minimum for the CPU
   variant (see "SEV-SNP platform TCB"), whatever `MinimumTCB` the manifest
-  declares;
+  declares. A report naming a CPU variant outside that table is refused; only
+  one of the chips in Privatemode's allowlist (a Genoa B1) has been observed;
 - the report is well formed: guest-policy bit 17 set and bits 26 and up clear,
   platform-info bits 8 and up clear, reserved TCB bytes zero, and committed
   firmware not ahead of current firmware;

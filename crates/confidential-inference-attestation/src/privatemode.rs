@@ -1751,9 +1751,11 @@ mod tests {
     }
 
     #[test]
-    fn amd_bulletin_tcb_floor_applies_regardless_of_the_manifest() {
+    fn amd_bulletin_tcb_floor_rejects_the_capture_lowered_below_it() {
         // The capture is a Genoa B1 host above the floor (SNP 0x17,
-        // microcode 0x54).
+        // microcode 0x54). A signed report below the floor cannot be made,
+        // so the call in `verify_hardware` is covered by inspection only;
+        // this exercises the check on the capture's report bytes.
         let report = captured_attestation().report;
         let check = |report: &[u8]| {
             verify_amd_bulletin_tcb(report, &report[REPORTED_TCB], &report[CURRENT_TCB])
