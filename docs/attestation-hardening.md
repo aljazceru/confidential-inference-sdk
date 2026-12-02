@@ -64,13 +64,23 @@ itself a Compose file directly. Every service image must be pinned as
 service, a service without an image, duplicate service identities, invalid or
 all-zero digests, image references containing `$` (Compose would interpolate
 them), and non-canonical ordering. `include` and `extends` are refused because
-they take service definitions from outside the measured document.
+they take service definitions from outside the measured document. YAML merge
+keys are applied before that check and a Compose file carrying any YAML tag is
+refused, because Compose would otherwise see an `include` or `extends` that a
+plain key lookup does not.
 
 `pin redpill` applies the same parser to the gateway and model composes and
 refuses the pin when either lacks a Compose file, declares no services, or
-leaves any image unpinned. The RedPill ACI verifier additionally requires each
-quote's MRCONFIGID to be `0x01 ‖ sha256(app_compose)`, zero-padded to 48 bytes,
-for the compose hash replayed from the RTMR3 event log.
+leaves any image unpinned.
+
+The RedPill ACI verifier additionally compares each quote's MRCONFIGID with
+the compose hash replayed from the RTMR3 event log when the quote uses
+dstack's default layout, `0x01 ‖ sha256(app_compose)` zero-padded to 48 bytes.
+dstack's other layouts are not recomputed: `0x02` (keccak over the compose
+hash, app id and key provider), `0x03` (the hash of a host-supplied
+`mr_config` document, which ACI evidence does not carry) and an unset, all-zero
+value. For those the value is fixed only by the pinned TEE measurement, and the
+compose hash only by the RTMR3 replay. Any other first byte is refused.
 
 The canonical `workload_images` set is carried in normalized evidence and
 signed reference values. Verification re-parses the quote-bound compose

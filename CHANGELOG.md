@@ -37,14 +37,19 @@ JSON check set, and existing test expectations. That is acceptable because
   `app_compose` manifest embeds as `docker_compose_file`. It previously looked
   only for a root `services` key, so a real dstack manifest yielded no images.
   Compose files that use `include`, services that use `extends`, image
-  references containing `$`, and all-zero digests are refused.
+  references containing `$`, and all-zero digests are refused. YAML merge
+  keys are applied first and Compose files carrying a YAML tag are refused,
+  so neither can hide `include` or `extends`.
 - `pin redpill` refuses a gateway or model compose whose embedded Compose file
   is missing, declares no services, or does not pin every service image by
   SHA-256 digest. A pinned compose hash fixes the running code only when the
   images it names are themselves fixed.
-- The RedPill ACI verifier requires each quote's MRCONFIGID to equal
-  `0x01 ‖ compose-hash` (zero-padded) for the compose hash replayed from the
-  RTMR3 event log, so the two measurements of the app definition must agree.
+- The RedPill ACI verifier requires a quote whose MRCONFIGID uses dstack's
+  default layout to carry `0x01 ‖ compose-hash` (zero-padded) for the compose
+  hash replayed from the RTMR3 event log, so the two measurements of the app
+  definition must agree. dstack's `0x02` and `0x03` layouts and an unset
+  MRCONFIGID are accepted without that comparison; any other layout is
+  refused.
 
 #### Dependency integration
 

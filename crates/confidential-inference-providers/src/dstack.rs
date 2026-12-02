@@ -598,6 +598,27 @@ mod tests {
                 format!("services:\n  worker:\n    image: {PINNED}\n    extends:\n      service: base\n"),
                 "uses extends",
             ),
+            // The same keys arriving through a YAML merge key or behind a tag.
+            (
+                format!("x-more: &more\n  include:\n    - /var/tmp/extra.yml\n<<: *more\nservices:\n  worker:\n    image: {PINNED}\n"),
+                "uses include",
+            ),
+            (
+                format!("x-base: &base\n  extends:\n    service: base\nservices:\n  worker:\n    <<: *base\n    image: {PINNED}\n"),
+                "uses extends",
+            ),
+            (
+                format!("!x include:\n  - /var/tmp/extra.yml\nservices:\n  worker:\n    image: {PINNED}\n"),
+                "YAML tag",
+            ),
+            (
+                format!("services:\n  worker:\n    image: {PINNED}\n    !x extends:\n      service: base\n"),
+                "YAML tag",
+            ),
+            (
+                format!("services:\n  worker: !override\n    image: {PINNED}\n"),
+                "YAML tag",
+            ),
             ("volumes: {}\n".to_owned(), "no services section"),
             ("just a string".to_owned(), "no services section"),
         ] {
@@ -606,6 +627,24 @@ mod tests {
                 .to_string();
             assert!(error.contains(needle), "{compose:?}: {error}");
         }
+        // A document that is itself a Compose file gets the same treatment.
+        let merged = format!(
+            "x-more: &more\n  include:\n    - extra.yml\n<<: *more\nservices:\n  worker:\n    image: {PINNED}\n"
+        );
+        let error = parse_dstack_workload_images(&merged)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uses include"), "{error}");
+        // A merge key that brings in nothing forbidden still parses.
+        let harmless = format!(
+            "x-env: &env\n  restart: always\nservices:\n  worker:\n    <<: *env\n    image: {PINNED}\n"
+        );
+        assert_eq!(
+            parse_dstack_workload_images(&app_compose(&harmless))
+                .unwrap()
+                .len(),
+            1
+        );
         let not_a_string = r#"{"docker_compose_file": {"services": {}}}"#;
         assert!(parse_dstack_workload_images(not_a_string).is_err());
     }

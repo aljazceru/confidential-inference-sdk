@@ -155,10 +155,42 @@ pub fn redpill_aci_quote_bytes(capture: &RedpillAciLiveEvidence) -> Result<(Vec<
     ))
 }
 
-/// The MRCONFIGID dstack sets for an app: `0x01 ‖ sha256(app_compose)`,
-/// zero-padded to 48 bytes, as lowercase hex.
-fn dstack_mr_config_id(compose_hash_hex: &str) -> String {
-    format!("01{compose_hash_hex}{}", "0".repeat(30))
+/// Check a quote's MRCONFIGID against the compose hash replayed from RTMR3.
+///
+/// dstack (`dstack-types/src/mr_config.rs`) writes one of several layouts,
+/// told apart by the first byte:
+///
+/// - all zero: the host does not set MRCONFIGID (`use_mrconfigid` off);
+/// - `0x01 ‖ sha256(app_compose)`, zero-padded: the default for a TDX app;
+/// - `0x02 ‖ keccak256(compose-hash ‖ app-id ‖ key-provider kind ‖
+///   key-provider id)`: an app that sets `key_provider_id` on an older VMM;
+/// - `0x03 ‖ sha256("dstack-mr-config-v3:" ‖ 0 ‖ document)`: a host-supplied
+///   `mr_config` document, used when an app pins a key provider or app epoch.
+///
+/// Only the V1 layout can be recomputed from ACI evidence, so only V1 is
+/// compared. The other known layouts are accepted as they are: the value is
+/// part of the pinned TEE measurement, and the compose hash itself is bound
+/// through the RTMR3 replay. An unknown layout is refused.
+fn check_dstack_mr_config_id(mr_config_id: &str, compose_hash_hex: &str) -> Result<()> {
+    let mr_config_id = mr_config_id.to_ascii_lowercase();
+    if mr_config_id.len() != 96 || !mr_config_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("quote MRCONFIGID is not 48 bytes of hex"));
+    }
+    match &mr_config_id[..2] {
+        "01" => {
+            if mr_config_id != format!("01{compose_hash_hex}{}", "0".repeat(30)) {
+                return Err(invalid(
+                    "quote MRCONFIGID does not bind the replayed compose-hash",
+                ));
+            }
+            Ok(())
+        }
+        "02" | "03" => Ok(()),
+        "00" if mr_config_id.bytes().all(|b| b == b'0') => Ok(()),
+        version => Err(invalid(&format!(
+            "quote MRCONFIGID has unsupported dstack layout version 0x{version}"
+        ))),
+    }
 }
 
 pub fn redpill_aci_tee_measurement(
@@ -235,21 +267,15 @@ pub fn verify_redpill_aci_capture(
     {
         return Err(invalid("app compose does not match replayed compose-hash"));
     }
-    // dstack also writes the compose hash into MRCONFIGID, a quote field set
-    // at TD build time. Require it to agree with the event-log replay, so the
-    // two independent measurements of the app definition cannot diverge.
+    // dstack's default layout also writes the compose hash into MRCONFIGID, a
+    // quote field set at TD build time. Where that layout is used, require it
+    // to agree with the event-log replay, so the two measurements of the app
+    // definition cannot diverge.
     for (quote, compose_hash) in [
         (&gateway, &gateway_compose_hash),
         (&model_quote, &model_compose_hash),
     ] {
-        if !quote
-            .mr_config_id
-            .eq_ignore_ascii_case(&dstack_mr_config_id(compose_hash))
-        {
-            return Err(invalid(
-                "quote MRCONFIGID does not bind the replayed compose-hash",
-            ));
-        }
+        check_dstack_mr_config_id(&quote.mr_config_id, compose_hash)?;
     }
     if field(report, "/api_version")? != "aci/1" || field(report, "/attestation/tee_type")? != "tdx"
     {
@@ -562,6 +588,43 @@ mod tests {
         });
         let error = check(&model, false, false).unwrap_err().to_string();
         assert!(error.contains("MRCONFIGID"), "{error}");
+    }
+
+    #[test]
+    fn mr_config_id_layouts_other_than_v1_are_not_compared() {
+        let compose = "ab".repeat(32);
+        let v1 = format!("01{compose}{}", "0".repeat(30));
+        assert!(check_dstack_mr_config_id(&v1, &compose).is_ok());
+        assert!(check_dstack_mr_config_id(&v1.to_uppercase(), &compose).is_ok());
+        // V1 with a different hash, or with non-zero padding.
+        let other = format!("01{}{}", "cd".repeat(32), "0".repeat(30));
+        assert!(check_dstack_mr_config_id(&other, &compose).is_err());
+        let padded = format!("01{compose}{}1", "0".repeat(29));
+        assert!(check_dstack_mr_config_id(&padded, &compose).is_err());
+        // Unset, V2 (keccak over the key provider) and V3 (host document)
+        // cannot be recomputed here and are left to the measurement pin.
+        assert!(check_dstack_mr_config_id(&"0".repeat(96), &compose).is_ok());
+        for version in ["02", "03"] {
+            let value = format!("{version}{}{}", "ef".repeat(32), "0".repeat(30));
+            assert!(check_dstack_mr_config_id(&value, &compose).is_ok());
+        }
+        // Anything else is not a layout dstack writes.
+        for value in [
+            format!("04{compose}{}", "0".repeat(30)),
+            format!("00{compose}{}", "0".repeat(30)),
+            format!("ff{}", "0".repeat(94)),
+            "01".to_owned(),
+            format!("zz{}", "0".repeat(94)),
+        ] {
+            let error = check_dstack_mr_config_id(&value, &compose)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("MRCONFIGID"), "{value}: {error}");
+        }
+        let error = check_dstack_mr_config_id(&format!("04{}", "0".repeat(94)), &compose)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version 0x04"), "{error}");
     }
 
     #[test]

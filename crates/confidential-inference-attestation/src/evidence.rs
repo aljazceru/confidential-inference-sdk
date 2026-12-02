@@ -45,7 +45,8 @@ impl WorkloadImage {
 ///
 /// Compose features that pull service definitions from outside the measured
 /// document (`include`, `extends`) are refused: the manifest would not be
-/// complete.
+/// complete. YAML merge keys are applied first and tagged documents are
+/// refused, so neither can carry those keys past the check.
 pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadImage>> {
     let document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
         AttestationError::InvalidEvidence(format!("dstack app_compose is not valid YAML: {error}"))
@@ -59,12 +60,13 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
                     "dstack app_compose docker_compose_file is not a string".into(),
                 )
             })?;
-            let compose: serde_yaml::Value =
+            let mut compose: serde_yaml::Value =
                 serde_yaml::from_str(compose_file).map_err(|error| {
                     AttestationError::InvalidEvidence(format!(
                         "dstack docker_compose_file is not valid YAML: {error}"
                     ))
                 })?;
+            resolve_compose_yaml(&mut compose)?;
             let services = compose
                 .as_mapping()
                 .filter(|compose| compose.contains_key("services"))
@@ -75,7 +77,12 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
                 })?;
             collect_compose_service_images(services, &mut raw_images)?;
         } else if root.contains_key("services") {
-            collect_compose_service_images(root, &mut raw_images)?;
+            let mut compose = document.clone();
+            resolve_compose_yaml(&mut compose)?;
+            let compose = compose.as_mapping().ok_or_else(|| {
+                AttestationError::InvalidEvidence("dstack compose is not a mapping".into())
+            })?;
+            collect_compose_service_images(compose, &mut raw_images)?;
         } else {
             collect_dstack_image_fields(&document, "root", &mut raw_images)?;
         }
@@ -97,6 +104,43 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
         ));
     }
     Ok(images)
+}
+
+/// Bring a Compose document to the form Compose itself evaluates.
+///
+/// Compose resolves YAML merge keys (`<<: *anchor`) and ignores tags it does
+/// not know, so `include` or `extends` can reach it through either without
+/// appearing as a plain key here. Merge keys are therefore applied before the
+/// document is inspected, and a document carrying any YAML tag is refused.
+fn resolve_compose_yaml(compose: &mut serde_yaml::Value) -> Result<()> {
+    fn has_tag(value: &serde_yaml::Value) -> bool {
+        match value {
+            serde_yaml::Value::Tagged(_) => true,
+            serde_yaml::Value::Mapping(mapping) => mapping
+                .iter()
+                .any(|(key, value)| has_tag(key) || has_tag(value)),
+            serde_yaml::Value::Sequence(sequence) => sequence.iter().any(has_tag),
+            _ => false,
+        }
+    }
+    if has_tag(compose) {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose uses a YAML tag, so its keys cannot be read unambiguously".into(),
+        ));
+    }
+    compose.apply_merge().map_err(|error| {
+        AttestationError::InvalidEvidence(format!(
+            "dstack compose has an invalid YAML merge key: {error}"
+        ))
+    })?;
+    // A merge key can itself introduce tagged content only through an alias,
+    // which the first scan already saw; scan again so that stays true.
+    if has_tag(compose) {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose uses a YAML tag, so its keys cannot be read unambiguously".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Collect `(service, image)` for every service of a Compose document.
