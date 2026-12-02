@@ -155,6 +155,12 @@ pub fn redpill_aci_quote_bytes(capture: &RedpillAciLiveEvidence) -> Result<(Vec<
     ))
 }
 
+/// The MRCONFIGID dstack sets for an app: `0x01 ‖ sha256(app_compose)`,
+/// zero-padded to 48 bytes, as lowercase hex.
+fn dstack_mr_config_id(compose_hash_hex: &str) -> String {
+    format!("01{compose_hash_hex}{}", "0".repeat(30))
+}
+
 pub fn redpill_aci_tee_measurement(
     provider_model: &str,
     gateway: &VerifiedTdxQuote,
@@ -228,6 +234,22 @@ pub fn verify_redpill_aci_capture(
             != format!("sha256:{gateway_compose_hash}")
     {
         return Err(invalid("app compose does not match replayed compose-hash"));
+    }
+    // dstack also writes the compose hash into MRCONFIGID, a quote field set
+    // at TD build time. Require it to agree with the event-log replay, so the
+    // two independent measurements of the app definition cannot diverge.
+    for (quote, compose_hash) in [
+        (&gateway, &gateway_compose_hash),
+        (&model_quote, &model_compose_hash),
+    ] {
+        if !quote
+            .mr_config_id
+            .eq_ignore_ascii_case(&dstack_mr_config_id(compose_hash))
+        {
+            return Err(invalid(
+                "quote MRCONFIGID does not bind the replayed compose-hash",
+            ));
+        }
     }
     if field(report, "/api_version")? != "aci/1" || field(report, "/attestation/tee_type")? != "tdx"
     {
@@ -421,7 +443,7 @@ mod tests {
             Ok(VerifiedTdxQuote {
                 tee_measurement: "test".into(),
                 mr_td: "td".into(),
-                mr_config_id: "config".into(),
+                mr_config_id: bytes[232..280].iter().map(|b| format!("{b:02x}")).collect(),
                 rtmr0: "0".into(),
                 rtmr1: "1".into(),
                 rtmr2: "2".into(),
@@ -514,6 +536,53 @@ mod tests {
         changed.gateway_report["attestation"]["evidence"]["quote"] = quote.into();
         changed
     }
+    #[test]
+    fn quote_mr_config_id_must_bind_the_replayed_compose_hash() {
+        let capture = fixture();
+        assert!(check(&capture, false, false).is_ok());
+
+        // MRCONFIGID occupies quote bytes 232..280: a 0x01 tag, the compose
+        // hash, then zero padding. Change one hash nibble on each side.
+        let mut gateway = capture.clone();
+        let mut quote = gateway.gateway_report["attestation"]["evidence"]["quote"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let flipped = if &quote[466..467] == "0" { "1" } else { "0" };
+        quote.replace_range(466..467, flipped);
+        gateway.gateway_report["attestation"]["evidence"]["quote"] = quote.into();
+        let error = check(&gateway, false, false).unwrap_err().to_string();
+        assert!(error.contains("MRCONFIGID"), "{error}");
+
+        let model = model_capture_with_evidence(&capture, |evidence| {
+            let mut quote = evidence["intel_quote"].as_str().unwrap().to_owned();
+            let flipped = if &quote[466..467] == "0" { "1" } else { "0" };
+            quote.replace_range(466..467, flipped);
+            evidence["intel_quote"] = quote.into();
+        });
+        let error = check(&model, false, false).unwrap_err().to_string();
+        assert!(error.contains("MRCONFIGID"), "{error}");
+    }
+
+    #[test]
+    fn captured_composes_pin_every_service_image() {
+        let capture = fixture();
+        let gateway = field(&capture.gateway_report, "/attestation/evidence/app_compose").unwrap();
+        let images = crate::parse_dstack_workload_images(gateway).unwrap();
+        assert_eq!(images.len(), 5);
+        assert!(images.iter().all(crate::WorkloadImage::is_digest_pinned));
+
+        // The model compose assigns images through YAML anchors.
+        let tcb_info: Value = match &model_evidence(&capture)["info"]["tcb_info"] {
+            Value::String(encoded) => serde_json::from_str(encoded).unwrap(),
+            value => value.clone(),
+        };
+        let images =
+            crate::parse_dstack_workload_images(tcb_info["app_compose"].as_str().unwrap()).unwrap();
+        assert_eq!(images.len(), 9);
+        assert!(images.iter().all(crate::WorkloadImage::is_digest_pinned));
+    }
+
     fn model_evidence(capture: &RedpillAciLiveEvidence) -> Value {
         let encoded = field(&capture.session, "/evidence/data")
             .unwrap()

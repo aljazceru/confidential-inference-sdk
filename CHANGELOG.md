@@ -31,6 +31,20 @@ JSON check set, and existing test expectations. That is acceptable because
   that has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+#### dstack compose images and MRCONFIGID are checked
+
+- `parse_dstack_workload_images` now reads the Compose file a dstack
+  `app_compose` manifest embeds as `docker_compose_file`. It previously looked
+  only for a root `services` key, so a real dstack manifest yielded no images.
+  Compose files that use `include`, services that use `extends`, image
+  references containing `$`, and all-zero digests are refused.
+- `pin redpill` refuses a gateway or model compose whose embedded Compose file
+  is missing, declares no services, or does not pin every service image by
+  SHA-256 digest. A pinned compose hash fixes the running code only when the
+  images it names are themselves fixed.
+- The RedPill ACI verifier requires each quote's MRCONFIGID to equal
+  `0x01 ‖ compose-hash` (zero-padded) for the compose hash replayed from the
+  RTMR3 event log, so the two measurements of the app definition must agree.
 
 #### Dependency integration
 

@@ -35,9 +35,17 @@ impl WorkloadImage {
 }
 
 /// Parses every image in a dstack compose document into a canonical, complete
-/// digest-pinned workload manifest. Compose service definitions are treated as
-/// authoritative; legacy flat documents are walked recursively for `image`
+/// digest-pinned workload manifest.
+///
+/// A dstack `app_compose` manifest carries the Docker Compose file as the
+/// string field `docker_compose_file`; that file is parsed and is
+/// authoritative. A document that is itself a Compose file (root `services`)
+/// is read directly. Legacy flat documents are walked recursively for `image`
 /// fields so older provider responses remain verifiable.
+///
+/// Compose features that pull service definitions from outside the measured
+/// document (`include`, `extends`) are refused: the manifest would not be
+/// complete.
 pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadImage>> {
     let document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
         AttestationError::InvalidEvidence(format!("dstack app_compose is not valid YAML: {error}"))
@@ -45,38 +53,29 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
     let mut raw_images = Vec::new();
 
     if let serde_yaml::Value::Mapping(root) = &document {
-        let services_key = serde_yaml::Value::String("services".into());
-        if let Some(services) = root.get(&services_key) {
-            let services = services.as_mapping().ok_or_else(|| {
+        if let Some(compose_file) = root.get("docker_compose_file") {
+            let compose_file = compose_file.as_str().ok_or_else(|| {
                 AttestationError::InvalidEvidence(
-                    "dstack app_compose services is not a mapping".into(),
+                    "dstack app_compose docker_compose_file is not a string".into(),
                 )
             })?;
-            for (service, config) in services {
-                let service = service
-                    .as_str()
-                    .filter(|name| !name.trim().is_empty())
-                    .ok_or_else(|| {
-                        AttestationError::InvalidEvidence(
-                            "dstack compose has an invalid service name".into(),
-                        )
-                    })?;
-                let config = config.as_mapping().ok_or_else(|| {
+            let compose: serde_yaml::Value =
+                serde_yaml::from_str(compose_file).map_err(|error| {
                     AttestationError::InvalidEvidence(format!(
-                        "dstack compose service {service} is not a mapping"
+                        "dstack docker_compose_file is not valid YAML: {error}"
                     ))
                 })?;
-                let image_key = serde_yaml::Value::String("image".into());
-                let image = config
-                    .get(&image_key)
-                    .and_then(serde_yaml::Value::as_str)
-                    .ok_or_else(|| {
-                        AttestationError::InvalidEvidence(format!(
-                            "dstack compose service {service} has no digest-pinned image"
-                        ))
-                    })?;
-                raw_images.push((service.to_owned(), image.to_owned()));
-            }
+            let services = compose
+                .as_mapping()
+                .filter(|compose| compose.contains_key("services"))
+                .ok_or_else(|| {
+                    AttestationError::InvalidEvidence(
+                        "dstack docker_compose_file has no services section".into(),
+                    )
+                })?;
+            collect_compose_service_images(services, &mut raw_images)?;
+        } else if root.contains_key("services") {
+            collect_compose_service_images(root, &mut raw_images)?;
         } else {
             collect_dstack_image_fields(&document, "root", &mut raw_images)?;
         }
@@ -98,6 +97,55 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
         ));
     }
     Ok(images)
+}
+
+/// Collect `(service, image)` for every service of a Compose document.
+fn collect_compose_service_images(
+    compose: &serde_yaml::Mapping,
+    images: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if compose.contains_key("include") {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose uses include, so its services are not all in the measured document"
+                .into(),
+        ));
+    }
+    let services = compose
+        .get("services")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or_else(|| {
+            AttestationError::InvalidEvidence("dstack app_compose services is not a mapping".into())
+        })?;
+    for (service, config) in services {
+        let service = service
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                AttestationError::InvalidEvidence(
+                    "dstack compose has an invalid service name".into(),
+                )
+            })?;
+        let config = config.as_mapping().ok_or_else(|| {
+            AttestationError::InvalidEvidence(format!(
+                "dstack compose service {service} is not a mapping"
+            ))
+        })?;
+        if config.contains_key("extends") {
+            return Err(AttestationError::InvalidEvidence(format!(
+                "dstack compose service {service} uses extends, so its image is not fixed by the measured document"
+            )));
+        }
+        let image = config
+            .get("image")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| {
+                AttestationError::InvalidEvidence(format!(
+                    "dstack compose service {service} has no digest-pinned image"
+                ))
+            })?;
+        images.push((service.to_owned(), image.to_owned()));
+    }
+    Ok(())
 }
 
 fn collect_dstack_image_fields(
@@ -139,7 +187,9 @@ fn parse_digest_pinned_image(service: String, reference: &str) -> Result<Workloa
         ))
     })?;
     if repository.trim().is_empty()
+        || repository.contains('$')
         || digest_hex.len() != 64
+        || digest_hex.bytes().all(|byte| byte == b'0')
         || !digest_hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))

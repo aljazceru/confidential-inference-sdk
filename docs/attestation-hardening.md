@@ -56,10 +56,21 @@ Provider response booleans and absent fields never become verified facts:
 
 ## Complete workload image manifests
 
-dstack compose documents are parsed as YAML (JSON is a YAML subset). Every
-service image must be pinned as `repository@sha256:<64 lowercase hex>`. The
-parser rejects an unpinned sibling service, a service without an image,
-duplicate service identities, invalid digests, and non-canonical ordering.
+dstack compose documents are parsed as YAML (JSON is a YAML subset). A dstack
+`app_compose` manifest embeds its Compose file as the string field
+`docker_compose_file`; the parser reads that file, and reads a document that is
+itself a Compose file directly. Every service image must be pinned as
+`repository@sha256:<64 lowercase hex>`. The parser rejects an unpinned sibling
+service, a service without an image, duplicate service identities, invalid or
+all-zero digests, image references containing `$` (Compose would interpolate
+them), and non-canonical ordering. `include` and `extends` are refused because
+they take service definitions from outside the measured document.
+
+`pin redpill` applies the same parser to the gateway and model composes and
+refuses the pin when either lacks a Compose file, declares no services, or
+leaves any image unpinned. The RedPill ACI verifier additionally requires each
+quote's MRCONFIGID to be `0x01 ‖ sha256(app_compose)`, zero-padded to 48 bytes,
+for the compose hash replayed from the RTMR3 event log.
 
 The canonical `workload_images` set is carried in normalized evidence and
 signed reference values. Verification re-parses the quote-bound compose
