@@ -161,6 +161,14 @@ PPQ caches its bundle, so the first fetch can predate a router key rotation:
 on a mismatch the adapter fetches the bundle once more and then fails. The
 `domain` must be a bare DNS name.
 
+The handshake is made only after the bundle has been authenticated as far as
+that is possible offline. A SEV-SNP bundle carries its VCEK, so the adapter
+first verifies the report against the pinned AMD roots and checks that
+`report_data` binds the enclave certificate the `domain` was matched against;
+a bundle that fails is refused without any connection to the host it names.
+A TDX bundle needs Intel collateral and is authenticated only afterwards, so
+for TDX the handshake still precedes quote verification.
+
 This is a liveness check at evidence time, enforced by the adapter. It is not
 a per-request challenge: PPQ freshness stays bounded by the session evidence,
 and request confidentiality still rests on HPKE encryption to the quote-bound

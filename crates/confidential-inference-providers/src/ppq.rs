@@ -3,7 +3,8 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use confidential_inference_attestation::{
-    parse_ppq_ehbp_evidence, sha256_digest, PpqEhbpLiveEvidence,
+    parse_ppq_ehbp_evidence, sha256_digest, verify_ppq_ehbp_quote, ParsedPpqEvidence,
+    PpqEhbpLiveEvidence, SevSnpTinfoilQuoteVerifier, TinfoilAttestationFormat,
 };
 use confidential_inference_openai::ChatCompletionResponse;
 use zeroize::Zeroizing;
@@ -121,6 +122,63 @@ fn router_probe_url(domain: &str) -> Result<String> {
     Ok(format!("https://{domain}/.well-known/tinfoil-attestation"))
 }
 
+/// Authenticate a bundle as far as that is possible without the network,
+/// before anything it names is contacted.
+///
+/// A SEV-SNP bundle carries its own VCEK, so its report is verified here
+/// against the pinned AMD roots together with the binding of the enclave
+/// certificate (whose names the bundle's `domain` was matched against) into
+/// `report_data`. The route's pinned measurement is not known to the adapter
+/// and is checked afterwards with the rest of the evidence. A TDX quote needs
+/// Intel collateral and is authenticated only in that later step.
+fn authenticate_bundle(capture: &PpqEhbpLiveEvidence, parsed: &ParsedPpqEvidence) -> Result<()> {
+    match parsed.format {
+        TinfoilAttestationFormat::SevSnpGuestV2 => verify_ppq_ehbp_quote(
+            capture,
+            parsed,
+            &SevSnpTinfoilQuoteVerifier::new(parsed.vcek.clone()),
+        )
+        .map(|_| ())
+        .map_err(|error| ProviderError::Adapter(format!("PPQ bundle did not verify: {error}"))),
+        TinfoilAttestationFormat::TdxGuestV2 => Ok(()),
+    }
+}
+
+/// Fetch bundles until one attests the key the router is serving.
+///
+/// Each bundle is authenticated before the router named in it is probed, so
+/// an unauthenticated bundle cannot direct a connection.
+async fn bundle_served_by_router<Fetch, FetchFuture, Probe, ProbeFuture>(
+    mut fetch: Fetch,
+    authenticate: impl Fn(&PpqEhbpLiveEvidence, &ParsedPpqEvidence) -> Result<()>,
+    probe: Probe,
+) -> Result<(PpqEhbpLiveEvidence, ParsedPpqEvidence)>
+where
+    Fetch: FnMut() -> FetchFuture,
+    FetchFuture: std::future::Future<Output = Result<PpqEhbpLiveEvidence>>,
+    Probe: Fn(String) -> ProbeFuture,
+    ProbeFuture: std::future::Future<Output = Result<String>>,
+{
+    let mut attempt = 1;
+    loop {
+        let capture = fetch().await?;
+        let parsed = parse_ppq_ehbp_evidence(&capture)
+            .map_err(|error| ProviderError::Adapter(error.to_string()))?;
+        authenticate(&capture, &parsed)?;
+        let live_spki = probe(parsed.domain.clone()).await?;
+        if same_spki(&parsed.spki, &live_spki) {
+            return Ok((capture, parsed));
+        }
+        if attempt == ROUTER_KEY_ATTEMPTS {
+            return Err(ProviderError::Adapter(format!(
+                "PPQ bundle attests an enclave key that {} is not serving",
+                parsed.domain
+            )));
+        }
+        attempt += 1;
+    }
+}
+
 fn same_spki(left: &str, right: &str) -> bool {
     let bare = |value: &str| value.trim_start_matches("sha256:").to_ascii_lowercase();
     let (left, right) = (bare(left), bare(right));
@@ -158,23 +216,12 @@ impl ProviderAdapter for PpqPrivateHttpProvider {
         // The bundle carries no verifier nonce, so nothing in it shows that
         // its enclave is still the one in service. Require the key it attests
         // to be the key the router presents right now.
-        let mut attempt = 1;
-        let (capture, parsed) = loop {
-            let capture = self.fetch_bundle(route, request).await?;
-            let parsed = parse_ppq_ehbp_evidence(&capture)
-                .map_err(|error| ProviderError::Adapter(error.to_string()))?;
-            let live_spki = self.router_spki_sha256(&parsed.domain).await?;
-            if same_spki(&parsed.spki, &live_spki) {
-                break (capture, parsed);
-            }
-            if attempt == ROUTER_KEY_ATTEMPTS {
-                return Err(ProviderError::Adapter(format!(
-                    "PPQ bundle attests an enclave key that {} is not serving",
-                    parsed.domain
-                )));
-            }
-            attempt += 1;
-        };
+        let (capture, parsed) = bundle_served_by_router(
+            || self.fetch_bundle(route, request),
+            authenticate_bundle,
+            |domain| async move { self.router_spki_sha256(&domain).await },
+        )
+        .await?;
         let raw = serde_json::to_vec(&capture)?;
         self.state
             .lock()
@@ -316,6 +363,93 @@ mod tests {
         assert!(!same_spki("", ""));
         assert!(!same_spki("sha256:", "sha256:"));
         assert!(!same_spki(&spki[..62], &spki[..62]));
+    }
+
+    fn test_capture() -> PpqEhbpLiveEvidence {
+        PpqEhbpLiveEvidence {
+            schema: PpqEhbpLiveEvidence::SCHEMA.into(),
+            provider: "ppq".into(),
+            route_id: "ppq-test".into(),
+            evidence_family: "ppq_ehbp".into(),
+            requested_model: "private/test".into(),
+            policy_digest: "sha256:test".into(),
+            evidence_endpoint: "https://api.ppq.ai/private/attestation".into(),
+            raw_bundle_base64: STANDARD.encode(include_bytes!(
+                "../../confidential-inference-attestation/src/ppq_test_bundle.json"
+            )),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_bundle_is_refetched_once_and_then_refused() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let spki = parse_ppq_ehbp_evidence(&test_capture()).unwrap().spki;
+        let run = |served: Vec<String>| {
+            let spki = spki.clone();
+            async move {
+                let (fetches, probes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+                let outcome = bundle_served_by_router(
+                    || {
+                        fetches.fetch_add(1, Ordering::SeqCst);
+                        async { Ok(test_capture()) }
+                    },
+                    |_, _| Ok(()),
+                    |_| {
+                        let answer = served[probes.fetch_add(1, Ordering::SeqCst)].clone();
+                        async move { Ok(answer) }
+                    },
+                )
+                .await
+                .map(|(_, parsed)| assert_eq!(parsed.spki, spki));
+                (outcome, fetches.into_inner(), probes.into_inner())
+            }
+        };
+        let other = "ab".repeat(32);
+        // The router serves the attested key: one fetch, one handshake.
+        let (outcome, fetches, probes) = run(vec![spki.clone()]).await;
+        assert!(outcome.is_ok());
+        assert_eq!((fetches, probes), (1, 1));
+        // The first bundle predates a rotation; the second fetch agrees.
+        let (outcome, fetches, probes) = run(vec![other.clone(), spki.clone()]).await;
+        assert!(outcome.is_ok());
+        assert_eq!((fetches, probes), (2, 2));
+        // Two mismatches are not a race: refused, with no third attempt.
+        let (outcome, fetches, probes) = run(vec![other.clone(), other]).await;
+        let error = outcome.unwrap_err().to_string();
+        assert!(error.contains("is not serving"), "{error}");
+        assert_eq!((fetches, probes), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn a_bundle_that_does_not_verify_is_never_probed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let probes = AtomicUsize::new(0);
+        // A captured bundle whose VCEK no longer chains to AMD's roots. Its
+        // domain still matches the enclave certificate, so it parses.
+        let mut bundle: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../confidential-inference-attestation/src/ppq_test_bundle.json"
+        ))
+        .unwrap();
+        let mut vcek = STANDARD.decode(bundle["vcek"].as_str().unwrap()).unwrap();
+        let last = vcek.len() - 1;
+        vcek[last] ^= 1;
+        bundle["vcek"] = STANDARD.encode(vcek).into();
+        let mut tampered = test_capture();
+        tampered.raw_bundle_base64 = STANDARD.encode(serde_json::to_vec(&bundle).unwrap());
+        assert!(parse_ppq_ehbp_evidence(&tampered).is_ok());
+        let error = bundle_served_by_router(
+            || async { Ok(tampered.clone()) },
+            authenticate_bundle,
+            |_| {
+                probes.fetch_add(1, Ordering::SeqCst);
+                async { Ok("ab".repeat(32)) }
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("PPQ bundle did not verify"), "{error}");
+        assert_eq!(probes.into_inner(), 0);
     }
 
     /// Network: fetches PPQ's public bundle and handshakes with its router.

@@ -39,7 +39,9 @@ JSON check set, and existing test expectations. That is acceptable because
   certificate. PPQ's bundle has no verifier nonce, so a bundle for a retired
   enclave with a still-pinned measurement was previously accepted. On a
   mismatch the bundle is fetched once more, to allow for a rotation between
-  PPQ's cached bundle and the handshake, and then refused.
+  PPQ's cached bundle and the handshake, and then refused. A SEV-SNP bundle
+  is verified against the pinned AMD roots before the handshake, so a bundle
+  that does not verify cannot make the SDK connect to the host it names.
 - The bundle's `domain` must be a bare DNS name; anything that could carry a
   port, path or credentials into the probe URL is refused.
 
