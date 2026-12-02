@@ -80,7 +80,10 @@ dstack's other layouts are not recomputed: `0x02` (keccak over the compose
 hash, app id and key provider), `0x03` (the hash of a host-supplied
 `mr_config` document, which ACI evidence does not carry) and an unset, all-zero
 value. For those the value is fixed only by the pinned TEE measurement, and the
-compose hash only by the RTMR3 replay. Any other first byte is refused.
+compose hash only by the RTMR3 replay. Any other first byte, and a `0x02` or
+`0x03` value with non-zero padding, is refused. The host sets MRCONFIGID, so
+this comparison catches an inconsistent V1 deployment; it is not what binds
+the app definition.
 
 The canonical `workload_images` set is carried in normalized evidence and
 signed reference values. Verification re-parses the quote-bound compose

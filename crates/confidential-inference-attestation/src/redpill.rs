@@ -167,10 +167,13 @@ pub fn redpill_aci_quote_bytes(capture: &RedpillAciLiveEvidence) -> Result<(Vec<
 /// - `0x03 ‖ sha256("dstack-mr-config-v3:" ‖ 0 ‖ document)`: a host-supplied
 ///   `mr_config` document, used when an app pins a key provider or app epoch.
 ///
-/// Only the V1 layout can be recomputed from ACI evidence, so only V1 is
-/// compared. The other known layouts are accepted as they are: the value is
-/// part of the pinned TEE measurement, and the compose hash itself is bound
-/// through the RTMR3 replay. An unknown layout is refused.
+/// Only V1 is compared with the replayed compose hash. V2 is not recomputed
+/// (it needs keccak, which this crate does not carry) and V3 cannot be: its
+/// document is not in ACI evidence. Both are accepted when well formed, a
+/// 32-byte digest followed by zero padding. The host sets MRCONFIGID, so this
+/// is a consistency check on honest V1 deployments, not a binding: the value
+/// is fixed by the pinned TEE measurement, and the compose hash by the RTMR3
+/// replay. An unknown layout is refused.
 fn check_dstack_mr_config_id(mr_config_id: &str, compose_hash_hex: &str) -> Result<()> {
     let mr_config_id = mr_config_id.to_ascii_lowercase();
     if mr_config_id.len() != 96 || !mr_config_id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -185,7 +188,10 @@ fn check_dstack_mr_config_id(mr_config_id: &str, compose_hash_hex: &str) -> Resu
             }
             Ok(())
         }
-        "02" | "03" => Ok(()),
+        "02" | "03" if mr_config_id[66..].bytes().all(|b| b == b'0') => Ok(()),
+        "02" | "03" => Err(invalid(
+            "quote MRCONFIGID has non-zero padding after its digest",
+        )),
         "00" if mr_config_id.bytes().all(|b| b == b'0') => Ok(()),
         version => Err(invalid(&format!(
             "quote MRCONFIGID has unsupported dstack layout version 0x{version}"
@@ -607,6 +613,9 @@ mod tests {
         for version in ["02", "03"] {
             let value = format!("{version}{}{}", "ef".repeat(32), "0".repeat(30));
             assert!(check_dstack_mr_config_id(&value, &compose).is_ok());
+            // Every dstack layout is a 32-byte digest and zero padding.
+            let unpadded = format!("{version}{}", "ef".repeat(47));
+            assert!(check_dstack_mr_config_id(&unpadded, &compose).is_err());
         }
         // Anything else is not a layout dstack writes.
         for value in [

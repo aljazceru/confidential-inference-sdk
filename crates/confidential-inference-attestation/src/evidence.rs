@@ -21,16 +21,24 @@ pub struct WorkloadImage {
 }
 
 impl WorkloadImage {
+    /// Whether the image is fixed by a SHA-256 digest: a lowercase 64-digit
+    /// digest that is not all zero, a reference ending in that digest, and a
+    /// repository with no `$`, which Compose would substitute at run time.
     pub fn is_digest_pinned(&self) -> bool {
         let Some(hex) = self.digest.strip_prefix("sha256:") else {
             return false;
         };
+        let Some(repository) = self.reference.strip_suffix(&format!("@{}", self.digest)) else {
+            return false;
+        };
         !self.service.trim().is_empty()
+            && !repository.trim().is_empty()
+            && !repository.contains('$')
             && hex.len() == 64
+            && !hex.bytes().all(|byte| byte == b'0')
             && hex
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            && self.reference.ends_with(&format!("@{}", self.digest))
     }
 }
 
@@ -48,9 +56,12 @@ impl WorkloadImage {
 /// complete. YAML merge keys are applied first and tagged documents are
 /// refused, so neither can carry those keys past the check.
 pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadImage>> {
-    let document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
+    let mut document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
         AttestationError::InvalidEvidence(format!("dstack app_compose is not valid YAML: {error}"))
     })?;
+    // Before the document's shape is looked at: a `services` key that arrives
+    // through a merge key must select the Compose path like a plain one.
+    resolve_compose_yaml(&mut document)?;
     let mut raw_images = Vec::new();
 
     if let serde_yaml::Value::Mapping(root) = &document {
@@ -77,12 +88,7 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
                 })?;
             collect_compose_service_images(services, &mut raw_images)?;
         } else if root.contains_key("services") {
-            let mut compose = document.clone();
-            resolve_compose_yaml(&mut compose)?;
-            let compose = compose.as_mapping().ok_or_else(|| {
-                AttestationError::InvalidEvidence("dstack compose is not a mapping".into())
-            })?;
-            collect_compose_service_images(compose, &mut raw_images)?;
+            collect_compose_service_images(root, &mut raw_images)?;
         } else {
             collect_dstack_image_fields(&document, "root", &mut raw_images)?;
         }
@@ -133,11 +139,21 @@ fn resolve_compose_yaml(compose: &mut serde_yaml::Value) -> Result<()> {
             "dstack compose has an invalid YAML merge key: {error}"
         ))
     })?;
-    // A merge key can itself introduce tagged content only through an alias,
-    // which the first scan already saw; scan again so that stays true.
-    if has_tag(compose) {
+    // `apply_merge` does not revisit a mapping it merged in, so a merge key
+    // inside a merged anchor survives as a literal `<<` key. Whatever it
+    // carries has not been inspected; refuse the document.
+    fn has_merge_key(value: &serde_yaml::Value) -> bool {
+        match value {
+            serde_yaml::Value::Mapping(mapping) => mapping
+                .iter()
+                .any(|(key, value)| key.as_str() == Some("<<") || has_merge_key(value)),
+            serde_yaml::Value::Sequence(sequence) => sequence.iter().any(has_merge_key),
+            _ => false,
+        }
+    }
+    if has_merge_key(compose) {
         return Err(AttestationError::InvalidEvidence(
-            "dstack compose uses a YAML tag, so its keys cannot be read unambiguously".into(),
+            "dstack compose nests YAML merge keys, which cannot be resolved unambiguously".into(),
         ));
     }
     Ok(())
@@ -230,24 +246,20 @@ fn parse_digest_pinned_image(service: String, reference: &str) -> Result<Workloa
             "dstack compose service {service} image is not pinned by sha256 digest"
         ))
     })?;
-    if repository.trim().is_empty()
-        || repository.contains('$')
-        || digest_hex.len() != 64
-        || digest_hex.bytes().all(|byte| byte == b'0')
-        || !digest_hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    let digest = format!("sha256:{digest_hex}");
+    let image = WorkloadImage {
+        reference: format!("{repository}@{digest}"),
+        service,
+        digest,
+    };
+    // One definition of "pinned", shared with reference-value validation.
+    if !image.is_digest_pinned() {
         return Err(AttestationError::InvalidEvidence(format!(
-            "dstack compose service {service} has an invalid sha256 image digest"
+            "dstack compose service {} has an invalid sha256 image digest",
+            image.service
         )));
     }
-    let digest = format!("sha256:{digest_hex}");
-    Ok(WorkloadImage {
-        service,
-        reference: format!("{repository}@{digest}"),
-        digest,
-    })
+    Ok(image)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

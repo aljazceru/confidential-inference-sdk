@@ -635,6 +635,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("uses include"), "{error}");
+        // `services` itself arriving only through the merge key.
+        let merged_services = format!(
+            "x-shared: &shared\n  include:\n    - /var/tmp/extra.yml\n  services:\n    worker:\n      image: {PINNED}\n<<: *shared\n"
+        );
+        let error = parse_dstack_workload_images(&merged_services)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uses include"), "{error}");
+        // A merge key inside a merged anchor is not resolved; refuse it.
+        let chained = format!(
+            "x-inner: &inner\n  extends:\n    service: base\nx-outer: &outer\n  <<: *inner\nservices:\n  worker:\n    <<: *outer\n    image: {PINNED}\n"
+        );
+        let error = parse_dstack_workload_images(&app_compose(&chained))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("uses extends") || error.contains("nests YAML merge keys"),
+            "{error}"
+        );
         // A merge key that brings in nothing forbidden still parses.
         let harmless = format!(
             "x-env: &env\n  restart: always\nservices:\n  worker:\n    <<: *env\n    image: {PINNED}\n"
