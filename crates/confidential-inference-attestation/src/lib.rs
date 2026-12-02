@@ -22,6 +22,7 @@ mod sigstore_sct;
 mod tcb;
 mod tdx;
 mod tinfoil;
+mod tinfoil_config;
 mod tls;
 mod verdict;
 mod verifier;
@@ -88,6 +89,7 @@ pub use tinfoil::{
     TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, VerifiedTdxQuote, VerifiedTinfoilQuote,
     TINFOIL_SEV_SNP_GUEST_V2_FORMAT, TINFOIL_TDX_GUEST_V2_FORMAT,
 };
+pub use tinfoil_config::verify_tinfoil_deployment_config;
 pub use tls::{
     certificate_spki_sha256_hex, certificate_validity_epoch_millis,
     verify_certificate_spki_report_data_binding, verify_tls_spki_report_data_binding,

@@ -327,7 +327,12 @@ pub fn verify_tinfoil_sigstore_bundle(bundle: &Value, repo: &str, digest: &str) 
     }) {
         return Err(invalid("artifact digest mismatch"));
     }
-    let predicate = &statement["predicate"];
+    signed_release_measurement(&statement["predicate"])
+}
+
+/// Read the SNP measurement from a signed release predicate, refusing a
+/// release whose deployment configuration enables a router override.
+fn signed_release_measurement(predicate: &Value) -> Result<String> {
     for name in ["rtmr1", "rtmr2"] {
         if !predicate["tdx_measurement"][name].is_string() {
             return Err(invalid("invalid TDX measurement"));
@@ -339,6 +344,12 @@ pub fn verify_tinfoil_sigstore_bundle(bundle: &Value, repo: &str, digest: &str) 
     if measurement.len() != 96 || !measurement.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(invalid("invalid SNP measurement"));
     }
+    let config = bytes(&predicate["config"])
+        .map_err(|_| invalid("signed release carries no deployment config"))?;
+    let cmdline = predicate["cmdline"]
+        .as_str()
+        .ok_or_else(|| invalid("signed release carries no kernel command line"))?;
+    crate::verify_tinfoil_deployment_config(&config, cmdline)?;
     Ok(measurement.to_ascii_lowercase())
 }
 
@@ -417,6 +428,47 @@ mod tests {
                 "{pointer}"
             );
         }
+    }
+
+    fn signed_predicate() -> Value {
+        let payload = bytes(&bundle()["dsseEnvelope"]["payload"]).unwrap();
+        let statement: Value = serde_json::from_slice(&payload).unwrap();
+        statement["predicate"].clone()
+    }
+
+    #[test]
+    fn signed_release_must_carry_a_measured_override_free_config() {
+        let good = signed_predicate();
+        assert_eq!(signed_release_measurement(&good).unwrap(), MEASUREMENT);
+
+        for field in ["config", "cmdline"] {
+            let mut bad = good.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(signed_release_measurement(&bad).is_err(), "missing {field}");
+        }
+        // A config other than the one the measured command line names.
+        let mut swapped = good.clone();
+        swapped["config"] = Value::String(STANDARD.encode("containers: []\n"));
+        assert!(signed_release_measurement(&swapped).is_err());
+
+        // The real router config with the model-map override switched on,
+        // under a command line that names it.
+        let config = String::from_utf8(bytes(&good["config"]).unwrap()).unwrap();
+        let overridden = config.replacen(
+            "- REFRESH_INTERVAL:",
+            "- INIT_CONFIG_URL: \"https://example.invalid/models.yml\"\n      - REFRESH_INTERVAL:",
+            1,
+        );
+        assert_ne!(overridden, config);
+        let digest = crate::sha256_digest(overridden.as_bytes());
+        let mut bad = good.clone();
+        bad["config"] = Value::String(STANDARD.encode(&overridden));
+        bad["cmdline"] = Value::String(format!(
+            "readonly=on tinfoil-config-hash={}",
+            digest.trim_start_matches("sha256:")
+        ));
+        let error = signed_release_measurement(&bad).unwrap_err().to_string();
+        assert!(error.contains("sets INIT_CONFIG_URL"), "{error}");
     }
 
     #[test]
