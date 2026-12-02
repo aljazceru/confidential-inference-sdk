@@ -125,6 +125,28 @@ Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two
 patch levels per variant, and later bulletins (AMD-SB-3037, -3038, -3054,
 -3058, -3059) publish higher SNP SPLs. The table is compiled in, so adopting a
 new bulletin needs a release.
+## Tinfoil release deployment configuration
+
+A Tinfoil router measurement fixes the router image, not the model enclaves it
+admits: those come from the router's model map. The signed release predicate
+carries the deployment configuration, and two variables change where that map
+comes from: `INIT_CONFIG_URL` replaces it at runtime and `DEBUG` enables
+non-production overrides.
+
+`verify_tinfoil_sigstore_bundle` therefore refuses a signed release unless:
+
+- the predicate carries a `config` whose SHA-256 equals the single
+  `tinfoil-config-hash=` argument of the predicate's measured `cmdline`;
+- the configuration parses as a YAML mapping with a `containers` section;
+- no `env` or `secrets` block anywhere in it names `INIT_CONFIG_URL` or
+  `DEBUG`;
+- every such block is a list of `KEY: value` maps, `name`/`value` pairs or
+  `KEY=value` strings, or a plain mapping. Multi-key entries and YAML merge
+  keys are refused, because the guard cannot say what they declare.
+
+This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
+request: requests are gated on the measurement the pin signed. The guard does
+not verify the model enclaves themselves; model binding stays unsupported.
 
 ## Verification commands
 

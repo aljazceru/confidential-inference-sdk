@@ -20,6 +20,17 @@ JSON check set, and existing test expectations. That is acceptable because
   rates as vulnerable. A v3+ report naming a variant without a published
   minimum is refused instead of being given a guessed one; a v2 report, which
   carries no CPUID, must still meet the variant-independent SNP minimum.
+#### Signed Tinfoil releases that enable a router override are refused
+
+- `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
+  reads the deployment configuration in the signed predicate. It requires the
+  configuration to be the one the measured kernel command line names
+  (`tinfoil-config-hash`), and refuses a release that sets `INIT_CONFIG_URL`
+  or `DEBUG` in any `env` or `secrets` block, that declares variables in a
+  shape the guard cannot interpret (multi-key entries, YAML merge keys), or
+  that has no `containers` section. The router admits model enclaves from its
+  built-in model map; either variable replaces or bypasses that map, so a
+  release setting one was previously pinned without notice.
 
 #### Dependency integration
 
