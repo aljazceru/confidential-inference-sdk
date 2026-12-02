@@ -77,6 +77,7 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
         std::str::from_utf8(config).map_err(|_| blocked("deployment config is not valid UTF-8"))?;
     let document: Value = serde_yaml::from_str(text)
         .map_err(|error| blocked(format!("deployment config is not parseable YAML: {error}")))?;
+    refuse_merge_keys(&document)?;
     let mut controls = Vec::new();
     collect_container_controls(&document, &mut controls);
     controls.sort_unstable();
@@ -149,6 +150,46 @@ fn collect_container_controls(value: &Value, found: &mut Vec<&'static str>) {
     }
 }
 
+/// Refuse a document that uses a YAML merge key anywhere.
+///
+/// Tinfoil's decoder applies inline merges, so a `<<` key can supply any
+/// field (a healthcheck's `test`, the shim's `upstream-container`, a
+/// container's `entrypoint`) without that field appearing where a lookup
+/// expects it. The signed router config uses none.
+fn refuse_merge_keys(value: &Value) -> Result<()> {
+    match value {
+        Value::Mapping(mapping) => mapping.iter().try_for_each(|(key, item)| {
+            if key.as_str() == Some("<<") {
+                return Err(blocked("deployment config uses a YAML merge key (<<)"));
+            }
+            refuse_merge_keys(item)
+        }),
+        Value::Sequence(items) => items.iter().try_for_each(refuse_merge_keys),
+        Value::Tagged(tagged) => refuse_merge_keys(&tagged.value),
+        _ => Ok(()),
+    }
+}
+
+/// Look a field up the way Tinfoil's decoder does: by the key's scalar text,
+/// whatever tag the key carries. `Mapping::get` matches plain string keys
+/// only, so `!x test:` would be invisible to it while still being `test` to
+/// the decoder. Two keys with the same text are refused as ambiguous.
+fn field<'a>(value: &'a Value, name: &str) -> Result<Option<&'a Value>> {
+    let Value::Mapping(mapping) = untagged(value) else {
+        return Ok(None);
+    };
+    let mut matching = mapping
+        .iter()
+        .filter(|(key, _)| key.as_str() == Some(name))
+        .map(|(_, item)| item);
+    match (matching.next(), matching.next()) {
+        (found, None) => Ok(found),
+        _ => Err(blocked(format!(
+            "deployment config declares {name} more than once"
+        ))),
+    }
+}
+
 /// Programs a healthcheck may run, and the only arguments they may take
 /// besides a loopback HTTP URL.
 const HEALTHCHECK_PROGRAMS: [&str; 2] = ["curl", "wget"];
@@ -189,7 +230,7 @@ fn verify_healthcheck(healthcheck: &Value) -> Result<()> {
         || blocked("deployment config healthcheck runs something other than a local HTTP probe");
     let test = match untagged(healthcheck) {
         Value::Null => return Ok(()),
-        Value::Mapping(fields) => match fields.get("test").map(untagged) {
+        Value::Mapping(_) => match field(healthcheck, "test")?.map(untagged) {
             None | Some(Value::Null) => return Ok(()),
             Some(Value::Sequence(test)) => test,
             Some(_) => return Err(refused()),
@@ -198,7 +239,7 @@ fn verify_healthcheck(healthcheck: &Value) -> Result<()> {
     };
     let words = test
         .iter()
-        .map(|word| match word {
+        .map(|word| match untagged(word) {
             Value::String(word) => Ok(word.as_str()),
             _ => Err(refused()),
         })
@@ -210,11 +251,21 @@ fn verify_healthcheck(healthcheck: &Value) -> Result<()> {
                 .iter()
                 .filter(|argument| !HEALTHCHECK_FLAGS.contains(argument))
                 .collect::<Vec<_>>();
+            // `http://localhost:<port>` followed by a path or nothing. A bare
+            // prefix match would accept `http://localhost:@other.example/`,
+            // where `localhost:` is user info.
             let local = |url: &&&str| {
-                HEALTHCHECK_URL_PREFIXES
-                    .iter()
-                    .any(|prefix| url.starts_with(prefix))
-                    && !url.contains(char::is_whitespace)
+                HEALTHCHECK_URL_PREFIXES.iter().any(|prefix| {
+                    url.strip_prefix(prefix).is_some_and(|rest| {
+                        let (port, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+                        !port.is_empty()
+                            && port.len() <= 5
+                            && port.bytes().all(|byte| byte.is_ascii_digit())
+                            && path
+                                .bytes()
+                                .all(|byte| byte.is_ascii_graphic() && byte != b'@')
+                    })
+                })
             };
             if urls.len() == 1 && urls.iter().all(local) {
                 Ok(())
@@ -243,21 +294,22 @@ pub fn verify_tinfoil_upstream_image(config: &[u8], repository: &str) -> Result<
         std::str::from_utf8(config).map_err(|_| blocked("deployment config is not valid UTF-8"))?;
     let document: Value = serde_yaml::from_str(text)
         .map_err(|error| blocked(format!("deployment config is not parseable YAML: {error}")))?;
-    let containers = document
-        .get("containers")
+    refuse_merge_keys(&document)?;
+    let containers = field(&document, "containers")?
+        .map(untagged)
         .and_then(Value::as_sequence)
         .filter(|containers| !containers.is_empty())
         .ok_or_else(|| blocked("deployment config has no container list"))?;
-    let name = |container: &Value| {
-        container
-            .get("name")
+    let name = |container: &Value| -> Result<Option<String>> {
+        Ok(field(container, "name")?
             .and_then(Value::as_str)
-            .map(str::to_owned)
+            .map(str::to_owned))
     };
-    let upstream = match document
-        .get("shim")
-        .and_then(|shim| shim.get("upstream-container"))
-    {
+    let wanted = match field(&document, "shim")? {
+        Some(shim) => field(shim, "upstream-container")?.map(untagged),
+        None => None,
+    };
+    let upstream = match wanted {
         None | Some(Value::Null) => &containers[0],
         Some(wanted) => {
             let wanted = wanted
@@ -266,11 +318,14 @@ pub fn verify_tinfoil_upstream_image(config: &[u8], repository: &str) -> Result<
                 .ok_or_else(|| {
                     blocked("deployment config shim upstream-container is not a name")
                 })?;
-            let mut matching = containers
-                .iter()
-                .filter(|container| name(container).as_deref() == Some(wanted));
-            match (matching.next(), matching.next()) {
-                (Some(container), None) => container,
+            let mut matching = Vec::new();
+            for container in containers {
+                if name(container)?.as_deref() == Some(wanted) {
+                    matching.push(container);
+                }
+            }
+            match matching.as_slice() {
+                [container] => *container,
                 _ => {
                     return Err(blocked(
                         "deployment config shim upstream-container names no single container",
@@ -279,8 +334,7 @@ pub fn verify_tinfoil_upstream_image(config: &[u8], repository: &str) -> Result<
             }
         }
     };
-    let image = upstream
-        .get("image")
+    let image = field(upstream, "image")?
         .and_then(Value::as_str)
         .ok_or_else(|| blocked("deployment config upstream container has no image"))?;
     let (reference, digest) = image
@@ -508,10 +562,7 @@ mod tests {
             ("containers:\n  proxy:\n    entrypoint: ./proxy\n", "entrypoint"),
             ("containers:\n  - name: proxy\n    !x entrypoint: [./proxy]\n", "entrypoint"),
             ("containers:\n  - name: proxy\n    cvm_admin: !x true\n", "cvm_admin"),
-            (
-                "x-base: &base\n  entrypoint: [./proxy]\ncontainers:\n  - <<: *base\n    name: proxy\n",
-                "entrypoint",
-            ),
+            ("x-base: &base\n  entrypoint: [./proxy]\ncontainers:\n  - name: proxy\n", "entrypoint"),
         ] {
             let error = refusal(config);
             assert!(
@@ -519,6 +570,11 @@ mod tests {
                 "{config:?}: {error}"
             );
         }
+        // A merge key could supply any of them; the document is refused.
+        let error = refusal(
+            "x-base: &base\n  restart: always\ncontainers:\n  - <<: *base\n    name: proxy\n",
+        );
+        assert!(error.contains("YAML merge key"), "{error}");
         // Keys that are present but set nothing.
         check(concat!(
             "containers:\n  - name: proxy\n    command:\n    entrypoint: ~\n",
@@ -571,6 +627,28 @@ mod tests {
         }
         let error = refusal("containers:\n  - name: proxy\n    healthcheck: \"wget\"\n");
         assert!(error.contains("healthcheck runs"), "{error}");
+        for refused in [
+            // A tagged key is still `test` to Tinfoil's decoder.
+            "      !x test: [\"CMD-SHELL\", \"DEBUG=true exec /app/router\"]\n",
+            "      test: !x [\"CMD-SHELL\", \"DEBUG=true exec /app/router\"]\n",
+            "      test: [\"CMD\", !x \"sh\", \"-c\", \"x\"]\n",
+            // `localhost:` as user info of another host.
+            "      test: [\"CMD\", \"curl\", \"-sf\", \"http://localhost:@evil.example/x\"]\n",
+            "      test: [\"CMD\", \"curl\", \"http://localhost:8089@evil.example/\"]\n",
+            "      test: [\"CMD\", \"curl\", \"http://localhost:80a/\"]\n",
+            "      test: [\"CMD\", \"curl\", \"http://localhost:/\"]\n",
+        ] {
+            let error = refusal(&with(refused));
+            assert!(error.contains("healthcheck runs"), "{refused:?}: {error}");
+        }
+        // The same key twice, once behind a tag, is ambiguous.
+        let error = refusal(&with(
+            "      test: [\"NONE\"]\n      !x test: [\"CMD-SHELL\", \"x\"]\n",
+        ));
+        assert!(error.contains("more than once"), "{error}");
+        // Through a merge key.
+        let error = refusal(&with("      <<: {test: [\"CMD-SHELL\", \"x\"]}\n"));
+        assert!(error.contains("YAML merge key"), "{error}");
     }
 
     #[test]
@@ -655,6 +733,31 @@ mod tests {
             let error = verify(&config).unwrap_err().to_string();
             assert!(error.contains(needle), "{config:?}: {error}");
         }
+        // The upstream named behind a tag, through a merge key, or under a
+        // tagged shim block is still the upstream to Tinfoil's decoder.
+        for (shim, needle) in [
+            ("  !x upstream-container: b\n", "does not run"),
+            ("  upstream-container: !x b\n", "does not run"),
+            ("  <<: {upstream-container: b}\n", "YAML merge key"),
+            (
+                "  upstream-container: a\n  !x upstream-container: b\n",
+                "more than once",
+            ),
+        ] {
+            let error = verify(&two(&router, &other, shim)).unwrap_err().to_string();
+            assert!(error.contains(needle), "{shim:?}: {error}");
+        }
+        let tagged_shim = format!(
+            "containers:\n  - name: a\n    image: \"{router}\"\n  - name: b\n    image: \"{other}\"\n!x shim:\n  upstream-container: b\n"
+        );
+        let error = verify(&tagged_shim).unwrap_err().to_string();
+        assert!(error.contains("does not run"), "{error}");
+        // A tagged image or name key is read the same way.
+        let tagged_image = format!("containers:\n  - !x name: a\n    !x image: \"{other}\"\n");
+        assert!(verify(&tagged_image)
+            .unwrap_err()
+            .to_string()
+            .contains("does not run"));
         // Two containers sharing the upstream's name are ambiguous.
         let duplicate = format!(
             "containers:\n  - name: a\n    image: \"{router}\"\n  - name: a\n    image: \"{other}\"\nshim:\n  upstream-container: a\n"

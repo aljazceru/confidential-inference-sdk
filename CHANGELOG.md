@@ -36,7 +36,8 @@ JSON check set, and existing test expectations. That is acceptable because
 - The same guard refuses a `healthcheck` that is not a plain local HTTP
   probe, and requires the container that receives the enclave's traffic to
   run a digest-pinned image of the repository that signed the release
-  (new `verify_tinfoil_upstream_image`).
+  (new `verify_tinfoil_upstream_image`). A config that uses a YAML merge
+  key anywhere is refused, and keys are matched whatever YAML tag they carry.
 - This is a pin-time check of the signed release only. The SDK does not
   compare the configuration hash with a quote's `host_data` or
   `mr_config_id`, so it does not show that a running enclave was launched

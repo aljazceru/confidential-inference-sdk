@@ -139,13 +139,16 @@ non-production overrides.
   single `tinfoil-config-hash=` argument of the predicate's `cmdline`. A
   release whose command line has no such argument cannot be pinned;
 - the configuration parses as a YAML mapping with a `containers` section;
-- nothing in it sets `command`, `entrypoint` or `cvm_admin` (a null value, or
-  `cvm_admin: false`, sets nothing). The first two can set either variable
+- it uses no YAML merge key (`<<`), which could supply any field below
+  without the field appearing where it is looked for. Keys are matched by
+  their text whatever YAML tag they carry, as Tinfoil's decoder matches them;
+- nothing outside an `env` or `secrets` block sets `command`, `entrypoint` or
+  `cvm_admin` (a null value, or `cvm_admin: false`, sets nothing). The first two can set either variable
   without an `env` entry, and `cvm_admin` grants a container administration
   of the whole CVM;
 - every `healthcheck` is absent, `["NONE"]`, or `["CMD", "wget"|"curl", …]`
-  with only quiet/fail/spider flags and one `http://localhost:` or
-  `http://127.0.0.1:` URL. The runtime executes a healthcheck inside the
+  with only quiet/fail/spider flags and one `http://localhost:<port>` or
+  `http://127.0.0.1:<port>` URL. The runtime executes a healthcheck inside the
   container, so a shell form or another program could set either variable
   as well as `command` could;
 - the container that receives the enclave's traffic (`shim.upstream-container`,
