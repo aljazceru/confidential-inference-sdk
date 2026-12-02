@@ -485,6 +485,36 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn remote_client_refuses_an_oversized_nras_response() {
+        let fixture = SignedNrasTokenFixture::new();
+        let oversized = json!([
+            ["JWT", fixture.token],
+            {"GPU-0": fixture.gpu_token},
+            "x".repeat(MAX_NRAS_RESPONSE_BYTES)
+        ])
+        .to_string();
+        let (base_url, server) = spawn_nras_server(oversized, fixture.jwks.clone()).await;
+        let client = NvidiaNrasRemoteClient::with_client_and_urls(
+            reqwest::Client::builder().build().unwrap(),
+            format!("{base_url}/v4/attest/gpu"),
+            format!("{base_url}/.well-known/jwks.json"),
+        );
+        let evidence = evidence_with_payload(json!({
+            "evidence_list": [{ "evidence": "gpu-evidence", "certificate": "gpu-cert" }],
+            "arch": "HOPPER"
+        }));
+
+        let error = client
+            .attest_and_verify_gpu_evidence(&evidence)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("exceeds"), "{error}");
+        server.abort();
+    }
+
     fn evidence_with_payload(payload: Value) -> NvidiaGpuAttestationEvidence {
         NvidiaGpuAttestationEvidence {
             schema: NvidiaGpuAttestationEvidence::SCHEMA.into(),

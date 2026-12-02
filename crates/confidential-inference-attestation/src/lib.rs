@@ -47,7 +47,8 @@ pub use evidence::{
 pub use gpu::{
     verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
     GpuAttestationVerifier, NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier,
-    VerifiedGpuAttestation, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION, NVIDIA_NRAS_ISSUER,
+    VerifiedGpuAttestation, VerifiedNvidiaGpu, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION,
+    NVIDIA_NRAS_ISSUER,
 };
 pub use policy::{
     BoundDataRequirement, ChannelBindingRequirement, CpuTeeKind, CpuTeeRequirement,

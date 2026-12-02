@@ -15,8 +15,13 @@ an eight-GPU host (`detached-eat.json`: the overall token and one token per
 GPU, captured 2026-10-17 by the confidentialinference.net verifier from a
 provider's attestation endpoint) and the single NVIDIA JWKS key that signed it
 (`jwks.json`); it contains no credentials and exercises the per-GPU appraisal
-against NVIDIA-signed claims. The remaining evidence files model provider and
-failure scenarios and do not establish trust in any live deployment.
+against NVIDIA-signed claims. `detached-eat-hopper.json` and
+`jwks-hopper.json` are the same for an eight-GPU Hopper (H100) host: the GPU
+evidence in NEAR AI's public attestation report
+(`https://cloud-api.near.ai/v1/attestation/report`, no credentials) submitted
+to NRAS v4 on 2026-12-02, and the NVIDIA JWKS key that signed the answer. The
+remaining evidence files model provider and failure scenarios and do not
+establish trust in any live deployment.
 
 ## Layout
 

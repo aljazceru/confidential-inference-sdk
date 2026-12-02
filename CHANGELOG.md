@@ -48,6 +48,10 @@ JSON check set, and existing test expectations. That is acceptable because
   one key for it, or a key marked for a use other than signing, is refused. A
   token whose `iat` or `nbf` is in the future or after its `exp` is refused.
 - NRAS and JWKS response bodies are read with an 8 MiB cap.
+- `VerifiedNvidiaNrasJwt::key_id` is now a `String` (a token without a `kid`
+  no longer verifies), and `VerifiedNvidiaGpu` is exported.
+- The appraisal is exercised against real NRAS v4 answers for both a
+  Blackwell and a Hopper (H100) eight-GPU host.
 - `NvidiaNrasRemoteClient::submit_gpu_evidence` still returns only the overall
   token; `attest_gpu_evidence` is the call that keeps the per-GPU tokens.
 

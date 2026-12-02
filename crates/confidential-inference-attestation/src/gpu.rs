@@ -74,7 +74,8 @@ pub struct NvidiaNrasJwtVerifier {
 pub struct VerifiedNvidiaNrasJwt {
     pub nonce: String,
     pub issuer: String,
-    pub key_id: Option<String>,
+    /// The `kid` of the JWKS key that verified the token.
+    pub key_id: String,
     pub claims_version: Option<String>,
 }
 
@@ -243,10 +244,7 @@ impl GpuAttestationVerifier for NvidiaNrasJwtVerifier {
         Ok(VerifiedGpuAttestation::nvidia_cc(
             verified.nonce,
             request.evidence.attestation_format.clone(),
-            verified
-                .key_id
-                .map(|kid| format!("nvidia-nras-jwt:{kid}"))
-                .unwrap_or_else(|| "nvidia-nras-jwt".into()),
+            format!("nvidia-nras-jwt:{}", verified.key_id),
         ))
     }
 }
@@ -305,7 +303,7 @@ fn verify_nvidia_nras_jwt_with_jwks(
     let verified = VerifiedNvidiaNrasJwt {
         nonce: nonce.into(),
         issuer: issuer.into(),
-        key_id: Some(key_id),
+        key_id,
         claims_version: Some(claims_version.to_owned()),
     };
     Ok((verified, claims))
@@ -633,7 +631,7 @@ mod tests {
 
         assert_eq!(verified.nonce, fixture.nonce);
         assert_eq!(verified.issuer, NVIDIA_NRAS_ISSUER);
-        assert_eq!(verified.key_id.as_deref(), Some("nras-test-key"));
+        assert_eq!(verified.key_id, "nras-test-key");
         assert_eq!(
             verified.claims_version.as_deref(),
             Some(NVIDIA_NRAS_CLAIMS_VERSION)
@@ -1041,7 +1039,11 @@ mod tests {
     const CAPTURED_AT: u64 = 1_792_253_294 + 60;
 
     fn captured() -> (String, BTreeMap<String, String>) {
-        let eat: Value = serde_json::from_str(CAPTURED_EAT).unwrap();
+        split_response(CAPTURED_EAT)
+    }
+
+    fn split_response(response: &str) -> (String, BTreeMap<String, String>) {
+        let eat: Value = serde_json::from_str(response).unwrap();
         let token = eat[0][1].as_str().unwrap().to_owned();
         let gpu_tokens = eat[1]
             .as_object()
@@ -1078,6 +1080,64 @@ mod tests {
         let mut swapped = gpu_tokens.clone();
         swapped.insert("GPU-7".into(), gpu_tokens["GPU-6"].clone());
         assert!(verify(&swapped, CAPTURED_NONCE, CAPTURED_AT).is_err());
+    }
+
+    // The same for an eight-GPU Hopper (H100) host: NEAR AI's public
+    // attestation report submitted to NRAS v4 on 2026-12-02. Hopper tokens
+    // carry every claim the appraisal requires, the OCSP flags included.
+    const HOPPER_EAT: &str =
+        include_str!("../../../fixtures/evidence/nvidia-nras/detached-eat-hopper.json");
+    const HOPPER_JWKS: &str =
+        include_str!("../../../fixtures/evidence/nvidia-nras/jwks-hopper.json");
+    const HOPPER_NONCE: &str = "0743ac688f804c801c43ddab256a50c1855ebb8492586c062a14ef107025492b";
+    const HOPPER_AT: u64 = 1_796_239_965 + 60;
+
+    #[test]
+    fn captured_hopper_response_passes_the_same_appraisal() {
+        let verifier = NvidiaNrasJwtVerifier::from_jwks_json(HOPPER_JWKS).unwrap();
+        let (token, gpu_tokens) = split_response(HOPPER_EAT);
+        let (overall, gpus) = verifier
+            .verify_detached_tokens_at(&token, &gpu_tokens, HOPPER_NONCE, HOPPER_AT)
+            .unwrap();
+        assert_eq!(overall.claims_version.as_deref(), Some("3.0"));
+        assert_eq!(gpus.len(), 8);
+        assert!(gpus
+            .iter()
+            .all(|gpu| gpu.hardware_model.as_deref() == Some("GH100")));
+        // The Blackwell capture's key does not verify it, and it expires.
+        let other = NvidiaNrasJwtVerifier::from_jwks_json(CAPTURED_JWKS).unwrap();
+        assert!(other
+            .verify_detached_tokens_at(&token, &gpu_tokens, HOPPER_NONCE, HOPPER_AT)
+            .is_err());
+        assert!(verifier
+            .verify_detached_tokens_at(&token, &gpu_tokens, HOPPER_NONCE, HOPPER_AT + 7200)
+            .is_err());
+    }
+
+    #[test]
+    fn per_gpu_tokens_survive_an_evidence_round_trip() {
+        let (token, gpu_tokens) = captured();
+        let evidence = crate::NvidiaGpuAttestationEvidence {
+            schema: crate::NvidiaGpuAttestationEvidence::SCHEMA.into(),
+            attestation_format: crate::NvidiaGpuAttestationEvidence::NRAS_GPU_EVIDENCE_V3.into(),
+            nonce: CAPTURED_NONCE.into(),
+            arch: None,
+            payload_sha256: None,
+            raw_payload_base64: None,
+            nras_token: Some(token),
+            nras_gpu_tokens: Some(gpu_tokens.clone()),
+        };
+        let json = serde_json::to_string(&evidence).unwrap();
+        let decoded: crate::NvidiaGpuAttestationEvidence = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.nras_gpu_tokens, Some(gpu_tokens));
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), json);
+        // Evidence written before the field existed still reads, without it.
+        let mut legacy: Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("nras_gpu_tokens");
+        let decoded: crate::NvidiaGpuAttestationEvidence =
+            serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(decoded.nras_gpu_tokens, None);
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
     }
 
     const NOW: u64 = 2_000_000_000;
