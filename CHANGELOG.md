@@ -31,6 +31,25 @@ JSON check set, and existing test expectations. That is acceptable because
   that has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+#### NVIDIA GPU attestation appraises every GPU
+
+- `NvidiaNrasJwtVerifier` no longer accepts the overall NRAS token alone as
+  GPU attestation. NRAS returns one signed token per GPU beside it; the
+  provider adapters now keep them (`NvidiaGpuAttestationEvidence::nras_gpu_tokens`)
+  and verification requires them. The set must equal the overall token's
+  `submods`, each token must hash to the digest the overall token signs and
+  carry a valid ES384 signature, the expected issuer and nonce, and for every
+  GPU: `measres` success, the sixteen report/RIM claims true, the report,
+  driver-RIM and VBIOS-RIM certificate chains valid with a good OCSP status
+  and no revocation reason, secure boot enabled, debug disabled, no
+  attestation warning or mismatched measurement record, and a device identity
+  no other GPU repeats. One failing GPU fails the attestation.
+- NRAS tokens must name their signing key (`kid`); a JWKS with no or more than
+  one key for it, or a key marked for a use other than signing, is refused. A
+  token whose `iat` or `nbf` is in the future or after its `exp` is refused.
+- NRAS and JWKS response bodies are read with an 8 MiB cap.
+- `NvidiaNrasRemoteClient::submit_gpu_evidence` still returns only the overall
+  token; `attest_gpu_evidence` is the call that keeps the per-GPU tokens.
 
 #### Dependency integration
 

@@ -10,8 +10,13 @@ public capture of Tinfoil's attestation endpoint
 (`https://inference.tinfoil.sh/.well-known/tinfoil-attestation`: TLS leaf
 certificate and SEV-SNP attestation body) plus the matching AMD-issued VCEK
 certificate; it contains no credentials and exercises the real SNP verifier
-offline. The remaining evidence files model provider and failure scenarios and
-do not establish trust in any live deployment.
+offline. `evidence/nvidia-nras/` holds a public NVIDIA NRAS v4 detached EAT for
+an eight-GPU host (`detached-eat.json`: the overall token and one token per
+GPU, captured 2026-10-17 by the confidentialinference.net verifier from a
+provider's attestation endpoint) and the single NVIDIA JWKS key that signed it
+(`jwks.json`); it contains no credentials and exercises the per-GPU appraisal
+against NVIDIA-signed claims. The remaining evidence files model provider and
+failure scenarios and do not establish trust in any live deployment.
 
 ## Layout
 

@@ -4044,6 +4044,7 @@ mod tests {
                     .encode(br#"{"evidence_list":[{"evidence":"fixture"}]}"#),
             ),
             nras_token: None,
+            nras_gpu_tokens: None,
         }
     }
 
