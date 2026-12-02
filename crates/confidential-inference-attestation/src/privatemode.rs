@@ -49,6 +49,9 @@ const PLATFORM_INFO_OFFSET: usize = 0x40;
 const HOST_DATA: std::ops::Range<usize> = 0xC0..0xE0;
 const CPUID_FAMILY_OFFSET: usize = 0x188;
 const COMMITTED_TCB: std::ops::Range<usize> = 0x1E0..0x1E8;
+// Firmware versions are three bytes each: build, minor, major.
+const CURRENT_VERSION_OFFSET: usize = 0x1E8;
+const COMMITTED_VERSION_OFFSET: usize = 0x1EC;
 const LAUNCH_TCB: std::ops::Range<usize> = 0x1F0..0x1F8;
 const LAUNCH_MIT_VECTOR_OFFSET: usize = 0x1F8;
 const CURRENT_MIT_VECTOR_OFFSET: usize = 0x200;
@@ -82,6 +85,7 @@ pub struct VerifiedPrivatemodeAttestation {
     mesh_ca_pem: Vec<u8>,
     mesh_ca_sha256: String,
     policies: BTreeMap<String, Vec<u8>>,
+    active_policy_sha256s: BTreeSet<String>,
     coordinator_policy_sha256: String,
     vcek_expires_at_epoch_ms: u64,
 }
@@ -130,11 +134,20 @@ impl VerifiedPrivatemodeAttestation {
         &self.mesh_ca_sha256
     }
 
-    /// The served policy documents, keyed by their SHA-256. Every key is also a
-    /// key of the manifest's `Policies` map. The coordinator is free to serve
-    /// any subset, so absence of a key here proves nothing.
+    /// The served policy documents, keyed by their SHA-256. Every key is a
+    /// key of the `Policies` map of some manifest in the attested history; a
+    /// Coordinator serves the policies of superseded manifests too. Use
+    /// [`Self::active_policy_sha256s`] to tell which belong to the active
+    /// manifest. The coordinator is free to serve any subset, so absence of a
+    /// key here proves nothing.
     pub fn policies(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.policies
+    }
+
+    /// The keys of the active manifest's `Policies` map: the SHA-256 of every
+    /// policy a pod of the current deployment may run under.
+    pub fn active_policy_sha256s(&self) -> &BTreeSet<String> {
+        &self.active_policy_sha256s
     }
 
     /// The report's `host_data`: the key in [`Self::policies`] of the policy the
@@ -270,18 +283,21 @@ pub fn verify_privatemode_attestation_at(
     }
 
     // Policies are not covered by report_data; each one authenticates itself
-    // by hashing to a key of the (now trusted) manifest's Policies map.
+    // by hashing to a Policies key of a manifest in the (now trusted) history.
+    // Contrast serves the policies of every manifest in the history, not only
+    // the active one, so the keys of all of them are admissible.
     let policy_blobs = document
         .policies
         .iter()
         .map(|policy| decode_base64("policies[]", policy, MAX_DOCUMENT_BYTES))
         .collect::<Result<Vec<_>>>()?;
-    let manifest_policy_keys: BTreeSet<String> = manifest
+    let active_policy_sha256s: BTreeSet<String> = manifest
         .policies
         .keys()
         .map(|key| key.to_ascii_lowercase())
         .collect();
-    let policies = verify_policies(policy_blobs, &manifest_policy_keys, &report[HOST_DATA])?;
+    let history_policy_keys = history_policy_keys(&manifests)?;
+    let policies = verify_policies(policy_blobs, &history_policy_keys, &report[HOST_DATA])?;
 
     Ok(VerifiedPrivatemodeAttestation {
         manifest: active_manifest.clone(),
@@ -294,6 +310,7 @@ pub fn verify_privatemode_attestation_at(
         mesh_ca_pem,
         mesh_ca_sha256: hex(&mesh_ca_sha256),
         policies,
+        active_policy_sha256s,
         coordinator_policy_sha256: hex(&report[HOST_DATA]),
         vcek_expires_at_epoch_ms,
     })
@@ -581,6 +598,7 @@ fn verify_hardware(attestation: &ParsedAttestation, now_epoch_ms: u64) -> Result
     verify_amd_vcek_extensions(&vcek, &report[CHIP_ID], &report[REPORTED_TCB])?;
     ensure_genoa_cpuid(report, report_version)?;
     ensure_baseline_guest_policy(le_u64(report, POLICY_OFFSET))?;
+    ensure_well_formed_report(report)?;
 
     let (vcek_not_before_ms, vcek_not_after_ms) =
         crate::certificate_validity_epoch_millis(&attestation.vcek_der)?;
@@ -627,6 +645,47 @@ fn ensure_baseline_guest_policy(policy: u64) -> Result<()> {
     }
     if policy & (1 << 18) != 0 {
         return Err(invalid("SEV-SNP guest policy allows a migration agent"));
+    }
+    Ok(())
+}
+
+/// Structural conditions the reference validator (go-sev-guest) places on a
+/// report regardless of the manifest: reserved guest-policy and platform-info
+/// bits, reserved TCB bytes, and committed firmware never ahead of current.
+/// Only AMD firmware can sign a report that breaks them, so this is defence
+/// in depth.
+fn ensure_well_formed_report(report: &[u8]) -> Result<()> {
+    let policy = le_u64(report, POLICY_OFFSET);
+    if policy & (1 << 17) == 0 {
+        return Err(invalid("SEV-SNP guest policy reserved bit 17 is not set"));
+    }
+    if policy >> 26 != 0 {
+        return Err(invalid("SEV-SNP guest policy has reserved bits set"));
+    }
+    if le_u64(report, PLATFORM_INFO_OFFSET) >> 8 != 0 {
+        return Err(invalid("SEV-SNP platform info has reserved bits set"));
+    }
+    let current_tcb = &report[CURRENT_TCB];
+    let committed_tcb = &report[COMMITTED_TCB];
+    for tcb in [
+        &report[REPORTED_TCB],
+        current_tcb,
+        committed_tcb,
+        &report[LAUNCH_TCB],
+    ] {
+        if tcb[2..6].iter().any(|byte| *byte != 0) {
+            return Err(invalid("SEV-SNP TCB has non-zero reserved SPL bytes"));
+        }
+    }
+    if !tcb_at_least(current_tcb, committed_tcb) {
+        return Err(invalid("SEV-SNP committed TCB is ahead of the current TCB"));
+    }
+    // (major, minor, build), stored as build, minor, major.
+    let version = |offset: usize| (report[offset + 2], report[offset + 1], report[offset]);
+    if version(COMMITTED_VERSION_OFFSET) > version(CURRENT_VERSION_OFFSET) {
+        return Err(invalid(
+            "SEV-SNP committed firmware version is ahead of the current version",
+        ));
     }
     Ok(())
 }
@@ -942,9 +1001,37 @@ fn check_platform_info(info: u64, required: &PlatformInfo) -> std::result::Resul
 // Policies
 // ---------------------------------------------------------------------------
 
-/// Every served policy must hash to a manifest `Policies` key, and the report's
-/// `host_data` (the policy the attested coordinator was launched under) must be
-/// the hash of one of them.
+/// The `Policies` keys of every manifest in the attested history.
+///
+/// Each manifest is bound through the transition digest in `report_data`.
+/// Only the keys are read, so a superseded manifest written for an older
+/// Contrast release need not match the active manifest's schema.
+fn history_policy_keys(manifests: &[Vec<u8>]) -> Result<BTreeSet<String>> {
+    #[derive(Deserialize)]
+    struct PolicyKeys {
+        #[serde(rename = "Policies", default)]
+        policies: BTreeMap<String, serde::de::IgnoredAny>,
+    }
+    let mut keys = BTreeSet::new();
+    for manifest in manifests {
+        let manifest: PolicyKeys = serde_json::from_slice(manifest).map_err(|err| {
+            invalid(format!(
+                "a Privatemode manifest in the history is malformed: {err}"
+            ))
+        })?;
+        keys.extend(
+            manifest
+                .policies
+                .into_keys()
+                .map(|key| key.to_ascii_lowercase()),
+        );
+    }
+    Ok(keys)
+}
+
+/// Every served policy must hash to a `Policies` key of a manifest in the
+/// history, and the report's `host_data` (the policy the attested coordinator
+/// was launched under) must be the hash of one of them.
 fn verify_policies(
     policy_blobs: Vec<Vec<u8>>,
     manifest_policy_keys: &BTreeSet<String>,
@@ -959,7 +1046,7 @@ fn verify_policies(
         let digest = hex(&sha256(&blob));
         if !manifest_policy_keys.contains(&digest) {
             return Err(invalid(
-                "a Privatemode policy document does not hash to a manifest Policies key",
+                "a Privatemode policy document does not hash to a Policies key of any manifest in the history",
             ));
         }
         policies.insert(digest, blob);
@@ -1558,6 +1645,109 @@ mod tests {
     }
 
     #[test]
+    fn policies_of_superseded_manifests_are_admissible() {
+        // A Coordinator serves the policies of every manifest in its history.
+        let old_policy = b"package policy\n# superseded".to_vec();
+        let old_key = hex(&sha256(&old_policy));
+        let old_manifest = json!({ "Policies": { old_key.to_uppercase(): {} } });
+        let active = unb64(&document()["manifests"][0]);
+        let coordinator_policy = unb64(&document()["policies"][0]);
+        let host_data = sha256(&coordinator_policy);
+
+        let active_only = history_policy_keys(std::slice::from_ref(&active)).unwrap();
+        assert_eq!(active_only.len(), 9);
+        let served = vec![coordinator_policy.clone(), old_policy.clone()];
+        assert_rejected_message(
+            verify_policies(served.clone(), &active_only, &host_data),
+            "does not hash to a Policies key of any manifest in the history",
+        );
+
+        let history = [serde_json::to_vec(&old_manifest).unwrap(), active];
+        let keys = history_policy_keys(&history).unwrap();
+        assert_eq!(keys.len(), 10);
+        let policies = verify_policies(served, &keys, &host_data).unwrap();
+        assert_eq!(policies.len(), 2);
+        assert!(policies.contains_key(&old_key));
+        // A policy no manifest names is still refused, and host_data must be
+        // served whatever else is.
+        assert_rejected_message(
+            verify_policies(vec![b"unlisted".to_vec()], &keys, &host_data),
+            "does not hash to a Policies key",
+        );
+        assert_rejected_message(
+            verify_policies(vec![old_policy], &keys, &host_data),
+            "host_data does not match any served",
+        );
+        // Only the keys of a superseded manifest are read.
+        assert!(history_policy_keys(&[b"{\"ReferenceValues\": 7}".to_vec()])
+            .unwrap()
+            .is_empty());
+        assert!(history_policy_keys(&[b"not json".to_vec()]).is_err());
+    }
+
+    fn assert_rejected_message<T: std::fmt::Debug>(result: Result<T>, expected: &str) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
+
+    #[test]
+    fn active_policy_keys_are_reported_apart_from_served_policies() {
+        let verified = verify_document(&document(), MANIFEST_SHA256).unwrap();
+        assert_eq!(verified.active_policy_sha256s().len(), 9);
+        assert_eq!(verified.policies().len(), 1);
+        assert!(verified
+            .active_policy_sha256s()
+            .contains(verified.coordinator_policy_sha256()));
+    }
+
+    #[test]
+    fn reserved_report_bits_and_firmware_ordering_are_enforced() {
+        let report = captured_attestation().report;
+        assert!(ensure_well_formed_report(&report).is_ok());
+        let rejected = |mutate: &dyn Fn(&mut Vec<u8>), expected: &str| {
+            let mut report = report.clone();
+            mutate(&mut report);
+            assert_rejected_message(ensure_well_formed_report(&report), expected);
+        };
+        // Guest policy: bit 17 must be one, bits 26 and up zero.
+        rejected(&|r| r[POLICY_OFFSET + 2] &= !0x02, "reserved bit 17");
+        rejected(
+            &|r| r[POLICY_OFFSET + 3] |= 0x04,
+            "guest policy has reserved",
+        );
+        rejected(
+            &|r| r[POLICY_OFFSET + 7] |= 0x80,
+            "guest policy has reserved",
+        );
+        // Platform info: bits 8 and up zero.
+        rejected(
+            &|r| r[PLATFORM_INFO_OFFSET + 1] |= 0x01,
+            "platform info has reserved",
+        );
+        // Reserved TCB bytes in each of the four TCB fields.
+        for tcb in [REPORTED_TCB, CURRENT_TCB, COMMITTED_TCB, LAUNCH_TCB] {
+            rejected(&|r| r[tcb.start + 3] = 1, "reserved SPL bytes");
+        }
+        // Committed firmware must not be ahead of current firmware.
+        rejected(
+            &|r| r[COMMITTED_TCB.start + 7] = r[CURRENT_TCB.start + 7] + 1,
+            "committed TCB is ahead",
+        );
+        rejected(
+            &|r| r[COMMITTED_VERSION_OFFSET + 2] = r[CURRENT_VERSION_OFFSET + 2] + 1,
+            "committed firmware version is ahead",
+        );
+        rejected(
+            &|r| {
+                r[COMMITTED_VERSION_OFFSET + 2] = r[CURRENT_VERSION_OFFSET + 2];
+                r[COMMITTED_VERSION_OFFSET + 1] = r[CURRENT_VERSION_OFFSET + 1];
+                r[COMMITTED_VERSION_OFFSET] = r[CURRENT_VERSION_OFFSET] + 1;
+            },
+            "committed firmware version is ahead",
+        );
+    }
+
+    #[test]
     fn host_data_must_be_the_manifests_coordinator_policy() {
         let coordinator = "406514f48699bef307a8694334d145f7826730563ab40e6fa7d5339c839efe2b";
         let rejected = "host_data is not the manifest's coordinator policy";
@@ -1892,7 +2082,7 @@ mod tests {
 
     #[test]
     fn policy_not_in_manifest_fails() {
-        let not_listed = "does not hash to a manifest Policies key";
+        let not_listed = "does not hash to a Policies key";
         let mut with_extra = document();
         with_extra["policies"]
             .as_array_mut()
@@ -1958,10 +2148,7 @@ mod tests {
         let error = verify_policies(vec![coordinator, workload], &only_workload, &host_data)
             .unwrap_err()
             .to_string();
-        assert!(
-            error.contains("does not hash to a manifest Policies key"),
-            "{error}"
-        );
+        assert!(error.contains("does not hash to a Policies key"), "{error}");
         // No manifest keys at all.
         assert!(verify_policies(vec![b"x".to_vec()], &BTreeSet::new(), &host_data).is_err());
     }

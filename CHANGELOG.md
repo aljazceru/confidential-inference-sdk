@@ -229,11 +229,14 @@ Chutes.
   manifest to be the pinned one; `report_data` to bind the nonce, the manifest
   history and the coordinator CA certificates; the manifest's SNP reference
   values (measurement, `MinimumTCB`, `GuestPolicy`, `PlatformInfo`, mitigation
-  vector, VMPL 0, `AllowedChipIDs`) to hold; every served policy to hash to a
-  manifest `Policies` key; and `host_data` to be the manifest's
-  coordinator-role policy. It performs no network requests.
+  vector, VMPL 0, `AllowedChipIDs`) to hold; the report's reserved policy,
+  platform and TCB bits to be well formed; every served policy to hash to a
+  `Policies` key of a manifest in the attested history; and `host_data` to be
+  the active manifest's coordinator-role policy. It performs no network
+  requests.
 - `verify_privatemode_contrast_attested_evidence` evaluates a Privatemode
-  deployment from that verified attestation. The existing
+  deployment from that verified attestation. Its image check requires every
+  policy of the active manifest to be present in the attestation. The existing
   `verify_privatemode_contrast_active_evidence` still accepts a caller-supplied
   `coordinator_attestation_verified` flag and unbound initdata texts.
 

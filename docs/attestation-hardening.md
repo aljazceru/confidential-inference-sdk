@@ -169,9 +169,13 @@ pinned. Verification fails unless:
   mitigation vectors cover `MinimumMitigationVector`;
 - the guest policy allows neither debug nor a migration agent, whatever the
   manifest says;
-- every served policy document hashes to a key of the manifest's `Policies`,
-  and the report's `host_data` is the policy the manifest gives the
-  `coordinator` role. All Contrast pods share one launch measurement, so this
+- the report is well formed: guest-policy bit 17 set and bits 26 and up clear,
+  platform-info bits 8 and up clear, reserved TCB bytes zero, and committed
+  firmware not ahead of current firmware;
+- every served policy document hashes to a `Policies` key of a manifest in
+  the attested history (a Coordinator serves the policies of superseded
+  manifests too), and the report's `host_data` is the policy the active
+  manifest gives the `coordinator` role. All Contrast pods share one launch measurement, so this
   is what distinguishes the Coordinator from a workload pod.
 
 Limits: the verifier makes no network requests and does not fetch the
@@ -182,7 +186,10 @@ Privatemode's closed-source client. A verified attestation proves the
 deployment, not that a given proxy session reaches it.
 
 `verify_privatemode_contrast_attested_evidence` evaluates a deployment from
-the verified attestation. `verify_privatemode_contrast_active_evidence` still
+the verified attestation. Its image check reads the policies of the active
+manifest only and requires every one of them to be in the attestation; a
+document that omits one is refused, because the images of that pod could not
+be checked. `verify_privatemode_contrast_active_evidence` still
 trusts a caller-supplied `coordinator_attestation_verified` flag.
 
 ## Verification commands
