@@ -100,6 +100,12 @@ impl PpqPrivateHttpProvider {
 /// How many bundles to try when the bundle's enclave key is not the key the
 /// router serves. PPQ caches its bundle, so the first one can predate a
 /// router key rotation; a second mismatch is not a race.
+///
+/// This assumes one enclave key answers at the bundle's `domain` at a time.
+/// If PPQ balanced that name over several enclaves with distinct keys, a
+/// probe could reach an instance other than the bundle's and miss. The
+/// refusal is therefore reported as an outage, which callers may retry or
+/// fail over from, not as a verdict on the provider.
 const ROUTER_KEY_ATTEMPTS: usize = 2;
 
 /// The URL probed for the router's live certificate. `domain` comes from
@@ -108,13 +114,26 @@ const ROUTER_KEY_ATTEMPTS: usize = 2;
 fn router_probe_url(domain: &str) -> Result<String> {
     let label_ok = |label: &str| {
         !label.is_empty()
+            && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
             && label
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
     };
-    if domain.len() > 253 || !domain.contains('.') || !domain.split('.').all(label_ok) {
+    // A name whose last label starts with a digit is an IPv4 literal in one
+    // of its spellings (`127.0.0.1`, `0x7f.1`, `0177.0.0.1`), never a DNS
+    // name under a real top-level domain.
+    let numeric_host = domain
+        .rsplit('.')
+        .next()
+        .is_some_and(|label| label.starts_with(|c: char| c.is_ascii_digit()));
+    if domain.len() > 253
+        || !domain.contains('.')
+        || numeric_host
+        || domain.parse::<std::net::IpAddr>().is_ok()
+        || !domain.split('.').all(label_ok)
+    {
         return Err(ProviderError::Adapter(
             "PPQ bundle domain is not a DNS name".into(),
         ));
@@ -146,8 +165,13 @@ fn authenticate_bundle(capture: &PpqEhbpLiveEvidence, parsed: &ParsedPpqEvidence
 
 /// Fetch bundles until one attests the key the router is serving.
 ///
-/// Each bundle is authenticated before the router named in it is probed, so
-/// an unauthenticated bundle cannot direct a connection.
+/// Each bundle goes through `authenticate` before the router named in it is
+/// probed. For SEV-SNP that limits the hosts a bundle can make the SDK dial
+/// to ones holding a certificate bound into a genuine AMD-signed report; the
+/// measurement is not checked at this point, and a TDX bundle is not
+/// authenticated at all before the probe. The probe itself is one
+/// WebPKI-validated GET to a fixed path on port 443 whose response is
+/// discarded.
 async fn bundle_served_by_router<Fetch, FetchFuture, Probe, ProbeFuture>(
     mut fetch: Fetch,
     authenticate: impl Fn(&PpqEhbpLiveEvidence, &ParsedPpqEvidence) -> Result<()>,
@@ -170,7 +194,7 @@ where
             return Ok((capture, parsed));
         }
         if attempt == ROUTER_KEY_ATTEMPTS {
-            return Err(ProviderError::Adapter(format!(
+            return Err(ProviderError::Http(format!(
                 "PPQ bundle attests an enclave key that {} is not serving",
                 parsed.domain
             )));
@@ -348,10 +372,19 @@ mod tests {
             "inference.tinfoil.sh ",
             "[::1]",
             "ïnference.tinfoil.sh",
+            "127.0.0.1",
+            "10.0.0.1",
+            "0x7f.1",
+            "0177.0.0.1",
+            "inference.tinfoil.123",
         ] {
             assert!(router_probe_url(domain).is_err(), "{domain:?}");
         }
         assert!(router_probe_url(&format!("{}.sh", "a".repeat(251))).is_err());
+        assert!(router_probe_url(&format!("{}.sh", "a".repeat(63))).is_ok());
+        assert!(router_probe_url(&format!("{}.sh", "a".repeat(64))).is_err());
+        // Digits are fine anywhere but at the start of the last label.
+        assert!(router_probe_url("1.example.com").is_ok());
     }
 
     #[test]
@@ -415,7 +448,10 @@ mod tests {
         assert_eq!((fetches, probes), (2, 2));
         // Two mismatches are not a race: refused, with no third attempt.
         let (outcome, fetches, probes) = run(vec![other.clone(), other]).await;
-        let error = outcome.unwrap_err().to_string();
+        let error = outcome.unwrap_err();
+        // An outage callers may fail over from, not a verdict.
+        assert!(error.is_retryable_outage(), "{error}");
+        let error = error.to_string();
         assert!(error.contains("is not serving"), "{error}");
         assert_eq!((fetches, probes), (2, 2));
     }
@@ -475,9 +511,22 @@ mod tests {
         let raw = provider.fetch_evidence(&route, &request).await.unwrap();
         let capture: PpqEhbpLiveEvidence = serde_json::from_slice(&raw).unwrap();
         let parsed = parse_ppq_ehbp_evidence(&capture).unwrap();
-        // A key the router is not serving is refused.
+        // The same live bundle is refused when the router serves another key:
+        // here the probe is answered with example.com's certificate.
         let other = provider.router_spki_sha256("example.com").await.unwrap();
         assert!(!same_spki(&parsed.spki, &other));
+        let error = bundle_served_by_router(
+            || provider.fetch_bundle(&route, &request),
+            authenticate_bundle,
+            |_| {
+                let other = other.clone();
+                async move { Ok(other) }
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("is not serving"), "{error}");
     }
 
     #[tokio::test]

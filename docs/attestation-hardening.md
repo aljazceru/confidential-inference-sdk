@@ -159,7 +159,18 @@ when its measurement is still pinned.
 
 PPQ caches its bundle, so the first fetch can predate a router key rotation:
 on a mismatch the adapter fetches the bundle once more and then fails. The
-`domain` must be a bare DNS name.
+`domain` must be a bare DNS name; IP literals in any spelling are refused.
+
+This check assumes one enclave key answers at `domain` at a time. If PPQ
+served that name from several enclaves with distinct keys, the handshake could
+reach an instance other than the bundle's. The refusal is therefore reported
+as a retryable outage, so the SDK may retry or fail over, not as a verdict
+against the provider.
+
+Fetching PPQ evidence needs HTTPS egress (port 443) to the bundle's `domain`,
+today `inference.tinfoil.sh`, in addition to the route's API and evidence
+endpoints. A deployment with an egress allowlist must include it. The
+handshake also discloses the SDK host's address to that host.
 
 The handshake is made only after the bundle has been authenticated as far as
 that is possible offline. A SEV-SNP bundle carries its VCEK, so the adapter

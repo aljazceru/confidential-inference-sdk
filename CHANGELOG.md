@@ -44,6 +44,9 @@ JSON check set, and existing test expectations. That is acceptable because
   that does not verify cannot make the SDK connect to the host it names.
 - The bundle's `domain` must be a bare DNS name; anything that could carry a
   port, path or credentials into the probe URL is refused.
+- Fetching PPQ evidence now needs HTTPS egress to the bundle's `domain`
+  (today `inference.tinfoil.sh`) as well as to PPQ's own endpoints. A
+  mismatch is reported as a retryable outage.
 
 #### Dependency integration
 
