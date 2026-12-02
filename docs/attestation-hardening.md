@@ -147,6 +147,24 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## PPQ bundle liveness
+
+PPQ serves a session bundle with no verifier nonce, so the bundle alone does
+not show that the enclave it attests is still in service. When fetching
+evidence, the PPQ adapter makes a WebPKI-validated TLS handshake with the
+`domain` the bundle names and requires the certificate served there to carry
+the same public key (SPKI SHA-256) as the bundle's enclave certificate, which
+the quote's report data binds. A bundle for a retired enclave is refused even
+when its measurement is still pinned.
+
+PPQ caches its bundle, so the first fetch can predate a router key rotation:
+on a mismatch the adapter fetches the bundle once more and then fails. The
+`domain` must be a bare DNS name.
+
+This is a liveness check at evidence time, enforced by the adapter. It is not
+a per-request challenge: PPQ freshness stays bounded by the session evidence,
+and request confidentiality still rests on HPKE encryption to the quote-bound
+key, not on this handshake.
 
 ## Verification commands
 
