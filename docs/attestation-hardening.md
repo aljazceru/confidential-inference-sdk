@@ -147,6 +147,33 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## SEV-SNP certificate revocation
+
+AMD publishes one certificate revocation list per product at
+`https://kdsintf.amd.com/vcek/v1/{product}/crl`. It is issued by the ARK, so it
+covers the ASK that signs every VCEK; AMD publishes no per-VCEK revocation
+list, and none is checked.
+
+Live SEV-SNP verification (Tinfoil, PPQ, `pin tinfoil`, `pin ppq`) obtains the
+Genoa CRL from the configured `SevSnpVcekResolver` and refuses the report
+unless the CRL:
+
+- is issued by, and carries a valid RSASSA-PSS signature from, the pinned
+  Genoa ARK;
+- has a `nextUpdate` and is inside its `thisUpdate`..`nextUpdate` window;
+- revokes neither the pinned ASK nor the ARK.
+
+A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
+
+`AmdKdsSevSnpVcekResolver` asks KDS at most once an hour while it holds a
+verified CRL. If KDS is unreachable or returns something that does not verify,
+it keeps using the last verified CRL until that CRL's `nextUpdate`; after that
+there is no revocation information and verification fails closed. A failed
+lookup is not repeated for five minutes.
+
+`SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
+check revocation; they remain for callers that verify captured evidence
+offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
 
 ## Verification commands
 

@@ -31,6 +31,22 @@ JSON check set, and existing test expectations. That is acceptable because
   that has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+#### SEV-SNP verification checks AMD's revocation list
+
+- Live Tinfoil and PPQ verification, `pin tinfoil` and `pin ppq` now fetch
+  AMD's Genoa certificate revocation list from KDS and refuse the report when
+  the CRL is not issued and signed by the pinned Genoa ARK, is outside its
+  `thisUpdate`..`nextUpdate` window, or revokes the pinned ASK or ARK. The
+  SDK previously had no SEV-SNP revocation check.
+- `SevSnpVcekResolver` gains a required `resolve_crl` method; custom
+  implementations must provide AMD's CRL. `AmdKdsSevSnpVcekResolver` serves a
+  verified CRL from memory for an hour, keeps the last verified CRL until its
+  `nextUpdate` when KDS cannot be reached, and fails after that.
+- A client with only PPQ routes now installs the AMD KDS resolver by default,
+  because PPQ bundles carry their own VCEK but not AMD's CRL.
+- New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
+  and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
+  still verifies without a revocation check.
 
 #### Dependency integration
 
