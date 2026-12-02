@@ -8,10 +8,16 @@
 //! fix, so it must not be pinned.
 //!
 //! The guard reads the configuration the release signs. It does not show
-//! that a running enclave was launched with that configuration: the SDK does
-//! not recompute the launch measurement from the command line, and does not
-//! compare the configuration hash with the quote's `host_data` or
-//! `mr_config_id`.
+//! that a running enclave was launched with that configuration. Tinfoil's
+//! current CVM image takes the configuration hash from the SNP report's
+//! `host_data` or the TDX quote's `mr_config_id`, which the host sets and
+//! the launch measurement does not cover, and the SDK compares neither with
+//! this configuration. Older CVM releases measure the command line that
+//! names the hash, but the SDK does not recompute the measurement from it.
+//!
+//! The byte limit bounds the input, not the parsed document: YAML aliases
+//! are expanded while parsing. Call this on configurations whose signature
+//! has been verified, as the release verifier does.
 
 use crate::{AttestationError, Result};
 use serde_yaml::Value;
@@ -32,9 +38,13 @@ const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 ///
 /// The configuration must be the one the predicate's kernel command line
 /// names by SHA-256, must be a YAML mapping with a `containers` section, must
-/// set neither router override in any `env` or `secrets` block, and must not
-/// set a container's `command`, `entrypoint` or `cvm_admin`. Anything the
-/// guard cannot parse is refused: "nothing found" is not "proven absent".
+/// set neither router override in any `env` or `secrets` block, must not set
+/// `command`, `entrypoint` or `cvm_admin`, and may carry only a plain
+/// local HTTP probe as a `healthcheck`. Anything the guard cannot parse is
+/// refused: "nothing found" is not "proven absent".
+///
+/// [`verify_tinfoil_upstream_image`] additionally ties the container that
+/// receives the enclave's traffic to the released repository.
 pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<()> {
     if config.len() > MAX_CONFIG_BYTES {
         return Err(blocked(format!(
@@ -49,17 +59,17 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
         (Some(expected), None) if expected.eq_ignore_ascii_case(&digest) => {}
         (Some(_), None) => {
             return Err(blocked(
-                "deployment config does not match the measured tinfoil-config-hash",
+                "deployment config does not match the command line's tinfoil-config-hash",
             ))
         }
         (None, _) => {
             return Err(blocked(
-                "measured command line carries no tinfoil-config-hash",
+                "signed command line carries no tinfoil-config-hash",
             ))
         }
         (Some(_), Some(_)) => {
             return Err(blocked(
-                "measured command line carries more than one tinfoil-config-hash",
+                "signed command line carries more than one tinfoil-config-hash",
             ))
         }
     }
@@ -73,10 +83,11 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
     controls.dedup();
     if !controls.is_empty() {
         return Err(blocked(format!(
-            "deployment config sets container {}",
+            "deployment config sets {}",
             controls.join(", ")
         )));
     }
+    verify_healthchecks(&document)?;
     let mut blocks = Vec::new();
     collect_variable_blocks(&document, &mut blocks);
     let mut names = Vec::new();
@@ -103,11 +114,15 @@ pub fn verify_tinfoil_deployment_config(config: &[u8], cmdline: &str) -> Result<
 }
 
 /// Collect every [`CONTAINER_CONTROL_KEYS`] key the document sets, wherever
-/// it appears. A null value, and `cvm_admin: false`, set nothing.
+/// it appears outside an `env` or `secrets` block (whose keys are variable
+/// names). A null value, and `cvm_admin: false`, set nothing.
 fn collect_container_controls(value: &Value, found: &mut Vec<&'static str>) {
     match value {
         Value::Mapping(mapping) => {
             for (key, item) in mapping {
+                if matches!(key.as_str(), Some("env" | "secrets")) {
+                    continue;
+                }
                 let control = CONTAINER_CONTROL_KEYS
                     .into_iter()
                     .find(|control| key.as_str() == Some(control));
@@ -132,6 +147,161 @@ fn collect_container_controls(value: &Value, found: &mut Vec<&'static str>) {
         Value::Tagged(tagged) => collect_container_controls(&tagged.value, found),
         _ => {}
     }
+}
+
+/// Programs a healthcheck may run, and the only arguments they may take
+/// besides a loopback HTTP URL.
+const HEALTHCHECK_PROGRAMS: [&str; 2] = ["curl", "wget"];
+const HEALTHCHECK_FLAGS: [&str; 8] = [
+    "-q", "--quiet", "--spider", "-f", "--fail", "-s", "--silent", "-sf",
+];
+const HEALTHCHECK_URL_PREFIXES: [&str; 2] = ["http://localhost:", "http://127.0.0.1:"];
+
+/// Refuse a `healthcheck` that could run anything but a local HTTP probe.
+///
+/// The container runtime executes `healthcheck.test` inside the container on
+/// a timer. A shell form (`CMD-SHELL`, or a bare string) or an arbitrary
+/// program there can rewrite the router or its environment as well as
+/// `command` could, so only `["CMD", "wget"|"curl", flags..., loopback URL]`
+/// and `["NONE"]` are accepted.
+fn verify_healthchecks(value: &Value) -> Result<()> {
+    match value {
+        Value::Mapping(mapping) => {
+            for (key, item) in mapping {
+                if matches!(key.as_str(), Some("env" | "secrets")) {
+                    continue;
+                }
+                if key.as_str() == Some("healthcheck") {
+                    verify_healthcheck(item)?;
+                }
+                verify_healthchecks(item)?;
+            }
+            Ok(())
+        }
+        Value::Sequence(items) => items.iter().try_for_each(verify_healthchecks),
+        Value::Tagged(tagged) => verify_healthchecks(&tagged.value),
+        _ => Ok(()),
+    }
+}
+
+fn verify_healthcheck(healthcheck: &Value) -> Result<()> {
+    let refused =
+        || blocked("deployment config healthcheck runs something other than a local HTTP probe");
+    let test = match untagged(healthcheck) {
+        Value::Null => return Ok(()),
+        Value::Mapping(fields) => match fields.get("test").map(untagged) {
+            None | Some(Value::Null) => return Ok(()),
+            Some(Value::Sequence(test)) => test,
+            Some(_) => return Err(refused()),
+        },
+        _ => return Err(refused()),
+    };
+    let words = test
+        .iter()
+        .map(|word| match word {
+            Value::String(word) => Ok(word.as_str()),
+            _ => Err(refused()),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    match words.as_slice() {
+        ["NONE"] => Ok(()),
+        ["CMD", program, arguments @ ..] if HEALTHCHECK_PROGRAMS.contains(program) => {
+            let urls = arguments
+                .iter()
+                .filter(|argument| !HEALTHCHECK_FLAGS.contains(argument))
+                .collect::<Vec<_>>();
+            let local = |url: &&&str| {
+                HEALTHCHECK_URL_PREFIXES
+                    .iter()
+                    .any(|prefix| url.starts_with(prefix))
+                    && !url.contains(char::is_whitespace)
+            };
+            if urls.len() == 1 && urls.iter().all(local) {
+                Ok(())
+            } else {
+                Err(refused())
+            }
+        }
+        _ => Err(refused()),
+    }
+}
+
+/// Require the container that receives the enclave's traffic to run an image
+/// of `repository` (`owner/name` on ghcr.io), pinned by SHA-256 digest.
+///
+/// Tinfoil's shim forwards to `shim.upstream-container`, or to the first
+/// container when that is unset. Without this check a signed configuration
+/// could place another image there, and the pinned measurement would bind a
+/// deployment in which the released router is not the one answering.
+pub fn verify_tinfoil_upstream_image(config: &[u8], repository: &str) -> Result<()> {
+    if config.len() > MAX_CONFIG_BYTES {
+        return Err(blocked(format!(
+            "deployment config exceeds {MAX_CONFIG_BYTES} bytes"
+        )));
+    }
+    let text =
+        std::str::from_utf8(config).map_err(|_| blocked("deployment config is not valid UTF-8"))?;
+    let document: Value = serde_yaml::from_str(text)
+        .map_err(|error| blocked(format!("deployment config is not parseable YAML: {error}")))?;
+    let containers = document
+        .get("containers")
+        .and_then(Value::as_sequence)
+        .filter(|containers| !containers.is_empty())
+        .ok_or_else(|| blocked("deployment config has no container list"))?;
+    let name = |container: &Value| {
+        container
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let upstream = match document
+        .get("shim")
+        .and_then(|shim| shim.get("upstream-container"))
+    {
+        None | Some(Value::Null) => &containers[0],
+        Some(wanted) => {
+            let wanted = wanted
+                .as_str()
+                .filter(|wanted| !wanted.is_empty())
+                .ok_or_else(|| {
+                    blocked("deployment config shim upstream-container is not a name")
+                })?;
+            let mut matching = containers
+                .iter()
+                .filter(|container| name(container).as_deref() == Some(wanted));
+            match (matching.next(), matching.next()) {
+                (Some(container), None) => container,
+                _ => {
+                    return Err(blocked(
+                        "deployment config shim upstream-container names no single container",
+                    ))
+                }
+            }
+        }
+    };
+    let image = upstream
+        .get("image")
+        .and_then(Value::as_str)
+        .ok_or_else(|| blocked("deployment config upstream container has no image"))?;
+    let (reference, digest) = image
+        .rsplit_once("@sha256:")
+        .ok_or_else(|| blocked("deployment config upstream image is not pinned by digest"))?;
+    let digest_ok = digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    // An optional tag may sit between the repository and the digest.
+    let path = reference.strip_prefix("ghcr.io/").unwrap_or_default();
+    let repository_path = match path.rsplit_once(':') {
+        Some((before, tag)) if !tag.contains('/') => before,
+        _ => path,
+    };
+    if !digest_ok || repository.is_empty() || !repository_path.eq_ignore_ascii_case(repository) {
+        return Err(blocked(format!(
+            "deployment config upstream container does not run a digest-pinned image of ghcr.io/{repository}"
+        )));
+    }
+    Ok(())
 }
 
 fn untagged(value: &Value) -> &Value {
@@ -345,7 +515,7 @@ mod tests {
         ] {
             let error = refusal(config);
             assert!(
-                error.contains(&format!("sets container {key}")),
+                error.contains(&format!("sets {key}")),
                 "{config:?}: {error}"
             );
         }
@@ -358,7 +528,142 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_oversized_config_before_parsing_it() {
+    fn control_key_names_are_ordinary_inside_env_and_secrets() {
+        // `command` is a legal variable name; it is not a container key here.
+        check("containers:\n  - name: proxy\n    env:\n      command: run\n      entrypoint: x\n    secrets: [cvm_admin]\n")
+            .unwrap();
+        check("containers:\n  - name: proxy\n    env:\n      - command: run\n").unwrap();
+    }
+
+    #[test]
+    fn healthcheck_may_only_be_a_local_http_probe() {
+        let with = |healthcheck: &str| {
+            format!("containers:\n  - name: proxy\n    healthcheck:\n{healthcheck}")
+        };
+        for accepted in [
+            "      test: [\"CMD\", \"wget\", \"-q\", \"--spider\", \"http://localhost:8089/health\"]\n      interval: 30s\n",
+            "      test: [\"CMD\", \"curl\", \"-sf\", \"http://127.0.0.1:8080/\"]\n",
+            "      test: [\"NONE\"]\n",
+            "      interval: 30s\n",
+            "      test:\n",
+        ] {
+            check(&with(accepted)).unwrap_or_else(|error| panic!("{accepted:?}: {error}"));
+        }
+        check("containers:\n  - name: proxy\n    healthcheck:\n").unwrap();
+        for refused in [
+            // Shell forms.
+            "      test: [\"CMD-SHELL\", \"DEBUG=true exec /app/router\"]\n",
+            "      test: \"wget -q --spider http://localhost:8089/health\"\n",
+            "      test: [\"CMD\", \"sh\", \"-c\", \"kill -9 1\"]\n",
+            "      test: [\"CMD\", \"env\", \"DEBUG=true\", \"./proxy\"]\n",
+            // A probe program used to write a file or reach elsewhere.
+            "      test: [\"CMD\", \"wget\", \"-O\", \"/app/router\", \"http://localhost:1/x\"]\n",
+            "      test: [\"CMD\", \"wget\", \"-q\", \"http://evil.example/x\"]\n",
+            "      test: [\"CMD\", \"curl\", \"http://localhost:1/\", \"http://localhost:2/\"]\n",
+            "      test: [\"CMD\", \"curl\", \"http://localhost.evil.example/\"]\n",
+            "      test: [\"CMD\", \"wget\"]\n",
+            "      test: [\"CMD\", \"wget\", 8089]\n",
+            "      test: []\n",
+            "      test: {cmd: wget}\n",
+        ] {
+            let error = refusal(&with(refused));
+            assert!(error.contains("healthcheck runs"), "{refused:?}: {error}");
+        }
+        let error = refusal("containers:\n  - name: proxy\n    healthcheck: \"wget\"\n");
+        assert!(error.contains("healthcheck runs"), "{error}");
+    }
+
+    #[test]
+    fn upstream_container_must_run_the_released_repository() {
+        const REPO: &str = "tinfoilsh/confidential-model-router";
+        let digest = "ab".repeat(32);
+        let router = format!("ghcr.io/{REPO}@sha256:{digest}");
+        let other = format!("ghcr.io/tinfoilsh/confidential-safeguards@sha256:{digest}");
+        let verify = |config: &str| verify_tinfoil_upstream_image(config.as_bytes(), REPO);
+        let two = |first: &str, second: &str, shim: &str| {
+            format!(
+                "containers:\n  - name: a\n    image: \"{first}\"\n  - name: b\n    image: \"{second}\"\nshim:\n  upstream-port: 8089\n{shim}"
+            )
+        };
+        // The first container is the upstream unless the shim names another.
+        verify(&two(&router, &other, "")).unwrap();
+        verify(&two(&other, &router, "  upstream-container: b\n")).unwrap();
+        verify(&two(
+            &format!("ghcr.io/{REPO}:v1@sha256:{digest}"),
+            &other,
+            "",
+        ))
+        .unwrap();
+        verify(&two(
+            // Repository names compare without regard to case.
+            &format!("ghcr.io/TinfoilSH/Confidential-Model-Router@sha256:{digest}"),
+            &other,
+            "",
+        ))
+        .unwrap();
+        for (config, needle) in [
+            // A relay in front of the released router.
+            (two(&other, &router, ""), "does not run"),
+            (
+                two(&router, &other, "  upstream-container: b\n"),
+                "does not run",
+            ),
+            (
+                two(&router, &other, "  upstream-container: c\n"),
+                "names no single",
+            ),
+            (
+                two(&router, &other, "  upstream-container: 7\n"),
+                "not a name",
+            ),
+            // Not this repository, registry or a pinned digest.
+            (
+                two(&format!("ghcr.io/{REPO}-evil@sha256:{digest}"), &other, ""),
+                "does not run",
+            ),
+            (
+                two(&format!("ghcr.io/evil/{REPO}@sha256:{digest}"), &other, ""),
+                "does not run",
+            ),
+            (
+                two(&format!("docker.io/{REPO}@sha256:{digest}"), &other, ""),
+                "does not run",
+            ),
+            (
+                two(
+                    &format!("ghcr.io/{REPO}@sha256:{}", "AB".repeat(32)),
+                    &other,
+                    "",
+                ),
+                "does not run",
+            ),
+            (
+                two(&format!("ghcr.io/{REPO}@sha256:abcd"), &other, ""),
+                "does not run",
+            ),
+            (
+                two(&format!("ghcr.io/{REPO}:latest"), &other, ""),
+                "not pinned by digest",
+            ),
+            ("containers: []\n".to_owned(), "no container list"),
+            (
+                "containers:\n  proxy:\n    image: x\n".to_owned(),
+                "no container list",
+            ),
+            ("containers:\n  - name: a\n".to_owned(), "has no image"),
+        ] {
+            let error = verify(&config).unwrap_err().to_string();
+            assert!(error.contains(needle), "{config:?}: {error}");
+        }
+        // Two containers sharing the upstream's name are ambiguous.
+        let duplicate = format!(
+            "containers:\n  - name: a\n    image: \"{router}\"\n  - name: a\n    image: \"{other}\"\nshim:\n  upstream-container: a\n"
+        );
+        assert!(verify(&duplicate).is_err());
+    }
+
+    #[test]
+    fn refuses_a_config_over_the_byte_limit() {
         let config = format!("containers: []\n# {}\n", "x".repeat(MAX_CONFIG_BYTES));
         let error = refusal(&config);
         assert!(error.contains("exceeds"), "{error}");
@@ -403,7 +708,7 @@ mod tests {
     }
 
     #[test]
-    fn config_must_be_the_one_the_measured_command_line_names() {
+    fn config_must_be_the_one_the_signed_command_line_names() {
         let config = b"containers: []\n";
         let digest = config_digest(config);
         let verify = |cmdline: &str| verify_tinfoil_deployment_config(config, cmdline);

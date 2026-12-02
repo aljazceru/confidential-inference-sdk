@@ -143,6 +143,15 @@ non-production overrides.
   `cvm_admin: false`, sets nothing). The first two can set either variable
   without an `env` entry, and `cvm_admin` grants a container administration
   of the whole CVM;
+- every `healthcheck` is absent, `["NONE"]`, or `["CMD", "wget"|"curl", …]`
+  with only quiet/fail/spider flags and one `http://localhost:` or
+  `http://127.0.0.1:` URL. The runtime executes a healthcheck inside the
+  container, so a shell form or another program could set either variable
+  as well as `command` could;
+- the container that receives the enclave's traffic (`shim.upstream-container`,
+  or the first container) runs `ghcr.io/<repository>@sha256:<digest>` for the
+  repository whose release identity signed the bundle. Otherwise a signed
+  configuration could put another image in front of the released router;
 - no `env` or `secrets` block anywhere in it names `INIT_CONFIG_URL` or
   `DEBUG`;
 - every such block is a list of `KEY: value` maps, `name`/`value` pairs or
@@ -153,16 +162,23 @@ This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
 
-What the guard establishes is limited to the release as signed. The SDK takes
-the `cmdline` from the signed predicate and does not recompute the launch
-measurement from it. It also does not check that a running enclave was given
-this configuration: the pinned measurement string contains neither the SNP
-report's `host_data` nor the TDX quote's `mr_config_id`, and the request path
-compares neither with the configuration hash. Where a Tinfoil guest takes its
-configuration from one of those host-set fields, a host can run the pinned
-image with a different configuration, and this guard does not detect it.
-Binding the configuration per request (recording its SHA-256 at pin time and
-comparing it with `host_data` / `mr_config_id`) is not implemented.
+What the guard establishes is limited to the release as signed. It does not
+show that a running enclave was given this configuration. Tinfoil's current
+CVM image reads the configuration hash from the SNP report's `host_data` or
+the TDX quote's `mr_config_id`. The host sets both and the launch measurement
+covers neither, the pinned measurement string contains neither, and the
+request path compares neither with the configuration hash. On those CVM
+versions a host can run the pinned image with a different configuration and
+the SDK does not detect it. Older CVM releases, including the one the router
+release in this repository's fixture was built with, measure the command
+line that names the hash; the SDK takes that command line from the signed
+predicate and does not recompute the measurement from it. Binding the
+configuration per request (recording its SHA-256 at pin time and comparing
+it with `host_data` / `mr_config_id`) is not implemented.
+
+The 1 MiB limit bounds the configuration's bytes, not the parsed document:
+YAML aliases are expanded during parsing. The guard runs after the release
+signature has been verified.
 
 ## Verification commands
 
