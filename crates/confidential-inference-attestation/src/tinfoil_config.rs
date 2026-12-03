@@ -7,13 +7,15 @@
 //! either is a release whose admitted model enclaves the measurement does not
 //! fix, so it must not be pinned.
 //!
-//! The guard reads the configuration the release signs. It does not show
-//! that a running enclave was launched with that configuration. Tinfoil's
-//! current CVM image takes the configuration hash from the SNP report's
-//! `host_data` or the TDX quote's `mr_config_id`, which the host sets and
-//! the launch measurement does not cover, and the SDK compares neither with
-//! this configuration. Older CVM releases measure the command line that
-//! names the hash, but the SDK does not recompute the measurement from it.
+//! The guard reads the configuration the release signs. What ties a running
+//! enclave to that configuration depends on the CVM image. Older images read
+//! the configuration hash from the kernel command line, which the launch
+//! measurement covers. Newer images read it from the SNP report's
+//! `HOST_DATA` or the TDX quote's `MRCONFIGID`, which the host sets and the
+//! launch measurement does not cover. [`tinfoil_launch_config_accepted`] is
+//! the per-attestation check for that field. The SDK trusts the signed
+//! release for the measurement and does not recompute it from the command
+//! line.
 //!
 //! The byte limit bounds the input, not the parsed document: YAML aliases
 //! are expanded while parsing. Call this on configurations whose signature
@@ -452,9 +454,46 @@ fn variable_key(key: &Value) -> Result<String> {
     }
 }
 
-fn config_digest(config: &[u8]) -> String {
+pub(crate) fn config_digest(config: &[u8]) -> String {
     let digest = crate::sha256_digest(config);
     digest.strip_prefix("sha256:").unwrap_or(&digest).to_owned()
+}
+
+/// Whether an enclave's host-committed launch field is consistent with the
+/// signed release it was pinned from.
+///
+/// `launch_config_id` is the SNP report's HOST_DATA (64 hex characters) or
+/// the TDX quote's MRCONFIGID (96), as
+/// [`crate::VerifiedTinfoilQuote::launch_config_id`] carries it.
+/// `release_config_sha256` is the SHA-256 of the release's deployment config.
+///
+/// - An all-zero field is accepted. A CVM image that reads its config hash
+///   from this field refuses to boot when it is zero, so a running enclave
+///   with a zero field took the hash from the measured command line.
+/// - Otherwise the field must be the release's config hash, followed by
+///   zeros in the longer MRCONFIGID: the encoding Tinfoil's launcher emits.
+///   With no release hash pinned, a non-zero field is refused.
+/// - A missing or malformed field is refused.
+///
+/// The first rule rests on Tinfoil's boot code as read in December 2026; an
+/// image that ignored both the command line and this field would not be
+/// caught here, only by its measurement.
+pub fn tinfoil_launch_config_accepted(
+    launch_config_id: Option<&str>,
+    release_config_sha256: Option<&str>,
+) -> bool {
+    let Some(observed) = launch_config_id else {
+        return false;
+    };
+    if !matches!(observed.len(), 64 | 96) || !observed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if observed.bytes().all(|b| b == b'0') {
+        return true;
+    }
+    let (hash, padding) = observed.split_at(64);
+    release_config_sha256.is_some_and(|expected| hash.eq_ignore_ascii_case(expected))
+        && padding.bytes().all(|b| b == b'0')
 }
 
 fn blocked(reason: impl Into<String>) -> AttestationError {
@@ -464,6 +503,52 @@ fn blocked(reason: impl Into<String>) -> AttestationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_config_field_must_be_zero_or_the_release_config_hash() {
+        let hash = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        let zero_snp = "00".repeat(32);
+        let zero_tdx = "00".repeat(48);
+        let tdx = format!("{hash}{}", "00".repeat(16));
+        // Zero: the config hash came from the measured command line.
+        for pinned in [None, Some(hash.as_str())] {
+            assert!(tinfoil_launch_config_accepted(Some(&zero_snp), pinned));
+            assert!(tinfoil_launch_config_accepted(Some(&zero_tdx), pinned));
+        }
+        // The release's hash, in either width and either case.
+        assert!(tinfoil_launch_config_accepted(Some(&hash), Some(&hash)));
+        assert!(tinfoil_launch_config_accepted(Some(&tdx), Some(&hash)));
+        assert!(tinfoil_launch_config_accepted(
+            Some(&hash.to_ascii_uppercase()),
+            Some(&hash)
+        ));
+        // Another config, no pinned hash, or a non-zero MRCONFIGID tail.
+        assert!(!tinfoil_launch_config_accepted(Some(&other), Some(&hash)));
+        assert!(!tinfoil_launch_config_accepted(Some(&hash), None));
+        assert!(!tinfoil_launch_config_accepted(
+            Some(&format!("{hash}{}01", "00".repeat(15))),
+            Some(&hash)
+        ));
+        assert!(!tinfoil_launch_config_accepted(
+            Some(&format!("{}01", "00".repeat(47))),
+            Some(&hash)
+        ));
+        // Not reported, or not a HOST_DATA / MRCONFIGID value.
+        assert!(!tinfoil_launch_config_accepted(None, Some(&hash)));
+        for malformed in [
+            "",
+            "00",
+            &"0".repeat(65),
+            &"zz".repeat(32),
+            &"00".repeat(64),
+        ] {
+            assert!(!tinfoil_launch_config_accepted(
+                Some(malformed),
+                Some(&hash)
+            ));
+        }
+    }
 
     fn check(config: &str) -> Result<()> {
         let cmdline = format!(

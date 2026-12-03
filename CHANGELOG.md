@@ -143,6 +143,22 @@ JSON check set, and existing test expectations. That is acceptable because
 - New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
   and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
   still verifies without a revocation check.
+- Every Tinfoil and PPQ attestation now has a `tinfoil_launch_config` check:
+  the SNP report's `HOST_DATA` or the TDX quote's `MRCONFIGID` must be all
+  zero or equal the SHA-256 of the signed release's configuration. Newer
+  Tinfoil CVM images take their configuration hash from that field, which
+  the launch measurement does not cover, so a host could otherwise run the
+  pinned image with another configuration.
+  - `pin tinfoil` and `pin ppq` record the hash as
+    `RouteReference::accepted_tinfoil_config_sha256` and refuse captures
+    that fail the same test. A pin without the field accepts only a zero
+    value, so existing pins keep working for enclaves launched without one.
+  - New API: `tinfoil_launch_config_accepted`,
+    `verify_tinfoil_sigstore_release` / `TinfoilSignedRelease`,
+    `VerifiedTinfoilQuote::launch_config_id`, and
+    `TinfoilLiveReferenceValuesInput::release_config_sha256`.
+  - A custom `TinfoilQuoteVerifier` must set `launch_config_id`; a quote
+    without it fails the check.
 
 #### Dependency integration
 

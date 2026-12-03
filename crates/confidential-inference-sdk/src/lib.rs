@@ -5612,6 +5612,7 @@ mod tests {
             "2099-01-01T00:00:00Z",
             4_070_908_800_000,
         );
+        quote.launch_config_id = Some("00".repeat(48));
         quote.attested_model = Some("llama-3.3-70b".into());
         quote.workload_image_digest = Some("sha256:tinfoil-workload-image".into());
         quote.model_artifacts = vec![confidential_inference_attestation::ArtifactDigest {
@@ -6420,6 +6421,7 @@ mod tests {
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                accepted_tinfoil_config_sha256: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -6717,6 +6719,7 @@ mod tests {
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                accepted_tinfoil_config_sha256: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -6966,6 +6969,7 @@ mod tests {
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                accepted_tinfoil_config_sha256: None,
                 canonical_model: "gpt-oss-120b".into(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),

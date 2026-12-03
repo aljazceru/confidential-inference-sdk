@@ -98,6 +98,14 @@ pub struct VerifiedTinfoilQuote {
     /// hardcoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snp_platform_info: Option<u64>,
+    /// The field the host commits to at launch and the launch measurement
+    /// does not cover, as lowercase hex: the SNP report's 32-byte HOST_DATA
+    /// or the TDX quote's 48-byte MRCONFIGID. Newer Tinfoil CVM images read
+    /// the SHA-256 of their deployment config from it; see
+    /// [`crate::tinfoil_launch_config_accepted`]. `None` when the quote
+    /// verifier did not report it, which verification treats as a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_config_id: Option<String>,
 }
 
 impl VerifiedTinfoilQuote {
@@ -122,6 +130,7 @@ impl VerifiedTinfoilQuote {
             workload_image_digest: None,
             model_artifacts: Vec::new(),
             snp_platform_info: None,
+            launch_config_id: None,
         }
     }
 }

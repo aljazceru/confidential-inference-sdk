@@ -83,7 +83,10 @@ pub use signature::{
     DEMO_SIGNING_PUBLIC_KEY_BASE64URL, PHASE2_FIXTURE_SIGNING_KEY_ID,
     PHASE2_FIXTURE_SIGNING_PUBLIC_KEY_BASE64URL,
 };
-pub use sigstore::{verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle};
+pub use sigstore::{
+    verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle,
+    verify_tinfoil_sigstore_release, TinfoilSignedRelease,
+};
 pub use tcb::{
     verify_dstack_tcb_compose_hash, DstackTcbInfo, TcbComposeHashBinding, TdxQuoteMeasurements,
 };
@@ -97,7 +100,9 @@ pub use tinfoil::{
     TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, VerifiedTdxQuote, VerifiedTinfoilQuote,
     TINFOIL_SEV_SNP_GUEST_V2_FORMAT, TINFOIL_TDX_GUEST_V2_FORMAT,
 };
-pub use tinfoil_config::{verify_tinfoil_deployment_config, verify_tinfoil_upstream_image};
+pub use tinfoil_config::{
+    tinfoil_launch_config_accepted, verify_tinfoil_deployment_config, verify_tinfoil_upstream_image,
+};
 pub use tls::{
     certificate_spki_sha256_hex, certificate_validity_epoch_millis,
     verify_certificate_spki_report_data_binding, verify_tls_spki_report_data_binding,

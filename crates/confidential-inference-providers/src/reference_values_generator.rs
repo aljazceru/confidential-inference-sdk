@@ -21,6 +21,10 @@ pub struct TinfoilLiveReferenceValuesInput {
     pub route: RouteDefinition,
     pub verified_quote: VerifiedTinfoilQuote,
     pub live_tls_spki_sha256: String,
+    /// SHA-256 (lowercase hex) of the deployment config in the signed
+    /// release the quote was matched to; pinned as
+    /// `RouteReference::accepted_tinfoil_config_sha256`.
+    pub release_config_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +94,7 @@ pub fn generate_chutes_live_reference_values(
         input.route.route_id.clone(),
         RouteReference {
             accepted_snp_platform_info: None,
+            accepted_tinfoil_config_sha256: None,
             canonical_model: input.canonical_model,
             provider_model: input.route.provider_model,
             evidence_family: input.route.evidence_family,
@@ -149,6 +154,7 @@ pub fn generate_app_e2ee_reference_values(
         input.route.route_id.clone(),
         RouteReference {
             accepted_snp_platform_info: None,
+            accepted_tinfoil_config_sha256: None,
             canonical_model: canonical_model.to_owned(),
             provider_model: input.route.provider_model.clone(),
             evidence_family: input.route.evidence_family.clone(),
@@ -290,6 +296,7 @@ pub fn generate_tinfoil_live_reference_values(
             trust_tier: input.route.trust_tier.clone(),
             accepted_cpu_tees: vec![input.verified_quote.hardware.cpu.clone()],
             accepted_snp_platform_info: input.verified_quote.snp_platform_info,
+            accepted_tinfoil_config_sha256: input.release_config_sha256.clone(),
             e2ee_public_key_digest: NOT_APPLICABLE_KEY_DIGEST.into(),
             response_signing_key_digest: None,
             tls_spki_sha256: Some(format!("sha256:{spki_sha256}")),
@@ -730,6 +737,7 @@ mod tests {
                 route: self.route.clone(),
                 verified_quote: self.verified_quote.clone(),
                 live_tls_spki_sha256: self.live_tls_spki_sha256.clone(),
+                release_config_sha256: None,
             }
         }
     }
@@ -1028,6 +1036,7 @@ mod tests {
             route: route(),
             verified_quote: verified_quote(),
             live_tls_spki_sha256: format!("sha256:{SPKI}"),
+            release_config_sha256: None,
         }
     }
 
@@ -1072,6 +1081,7 @@ mod tests {
             workload_image_digest: Some("sha256:workload".into()),
             model_artifacts: Vec::new(),
             snp_platform_info: None,
+            launch_config_id: None,
         };
         quote.model_artifacts.push(ArtifactDigest {
             kind: "weights".into(),

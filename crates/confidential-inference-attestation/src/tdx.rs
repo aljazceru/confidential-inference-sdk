@@ -325,7 +325,7 @@ impl TinfoilQuoteVerifier for DcapTdxTinfoilQuoteVerifier {
         }
         let verified = self.verify_tdx_quote(request.quote_bytes)?;
 
-        Ok(VerifiedTinfoilQuote::from_verified_quote(
+        let mut quote = VerifiedTinfoilQuote::from_verified_quote(
             TinfoilAttestationFormat::TdxGuestV2,
             EvidenceHardware {
                 cpu: CpuTeeKind::Tdx,
@@ -336,7 +336,9 @@ impl TinfoilQuoteVerifier for DcapTdxTinfoilQuoteVerifier {
             verified.issued_at,
             verified.expires_at,
             verified.expires_at_epoch_ms,
-        ))
+        );
+        quote.launch_config_id = Some(verified.mr_config_id);
+        Ok(quote)
     }
 
     fn verify_tdx_quote(&self, quote_bytes: &[u8]) -> Result<VerifiedTdxQuote> {
@@ -704,6 +706,9 @@ mod tests {
         assert_eq!(verified.report_data.len(), 128);
         assert_eq!(verified.issued_at, "2025-06-20T00:00:00Z");
         assert_eq!(verified.expires_at, "2025-07-19T10:00:35Z");
+        let raw = verifier.verify_tdx_quote(SAMPLE_QUOTE).unwrap();
+        assert_eq!(raw.mr_config_id.len(), 96);
+        assert_eq!(verified.launch_config_id, Some(raw.mr_config_id));
     }
 
     #[test]
