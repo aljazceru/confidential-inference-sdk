@@ -7,14 +7,14 @@ use base64::{
 };
 use confidential_inference_attestation::{
     canonical_json, certificate_spki_sha256_hex, chutes_live_tee_measurement,
-    format_utc_timestamp_millis, parse_tinfoil_live_capture,
+    format_utc_timestamp_millis, parse_tinfoil_live_capture, tinfoil_launch_config_accepted,
     verify_chutes_live_report_data_binding, verify_tinfoil_quote_with_vcek_and_crl,
-    verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle, AliasConfidence,
+    verify_tinfoil_release_measurement, verify_tinfoil_sigstore_release, AliasConfidence,
     ArtifactSignature, BoundDataRequirement, ChannelBindingKind, CheckResult, ChutesLiveEvidence,
     ChutesLiveReportDataBinding, FreshnessClass, GpuAttestationVerifier, GpuTeeKind,
     ModelBindingRequirement, NvidiaGpuAttestationVerificationRequest, ReferenceValuesEnvelope,
-    ResponseIntegrityRequirement, TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, TrustTier,
-    TrustedSigningKey, VerificationPolicy,
+    ResponseIntegrityRequirement, TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier,
+    TinfoilSignedRelease, TrustTier, TrustedSigningKey, VerificationPolicy, VerifiedTinfoilQuote,
 };
 use confidential_inference_openai::ChatMessage;
 use confidential_inference_providers::{
@@ -84,7 +84,7 @@ async fn bounded_response(
     Ok(bytes)
 }
 
-async fn tinfoil_release() -> Result<(String, String), Box<dyn Error>> {
+async fn tinfoil_release() -> Result<(String, TinfoilSignedRelease), Box<dyn Error>> {
     let client = confidential_inference_providers::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("confidential-inference-trust")
@@ -137,8 +137,27 @@ async fn tinfoil_release() -> Result<(String, String), Box<dyn Error>> {
         .and_then(|entries| entries.first())
         .and_then(|entry| entry.get("bundle"))
         .ok_or("Tinfoil release attestation missing")?;
-    let measurement = verify_tinfoil_sigstore_bundle(bundle, TINFOIL_SIGSTORE_REPO, &digest)?;
-    Ok((digest, measurement))
+    let release = verify_tinfoil_sigstore_release(bundle, TINFOIL_SIGSTORE_REPO, &digest)?;
+    Ok((digest, release))
+}
+
+/// Refuse to pin an enclave whose host-committed launch field names a
+/// deployment config other than the signed release's.
+pub(crate) fn require_release_launch_config(
+    quote: &VerifiedTinfoilQuote,
+    release_config_sha256: &str,
+) -> Result<(), Box<dyn Error>> {
+    if tinfoil_launch_config_accepted(
+        quote.launch_config_id.as_deref(),
+        Some(release_config_sha256),
+    ) {
+        Ok(())
+    } else {
+        Err(
+            "enclave HOST_DATA/MRCONFIGID is neither zero nor the signed release's config hash"
+                .into(),
+        )
+    }
 }
 
 const USAGE: &str = "usage:
@@ -811,7 +830,9 @@ async fn pin_tinfoil(options: PinOptions) -> Result<(), Box<dyn Error>> {
         .filter(|value| !value.is_empty())
         .ok_or("TINFOIL_API_KEY must be set in the environment")?;
     let (pair, key_entry) = load_signing_key(&options.key_dir)?;
-    let (digest, release_measurement) = tinfoil_release().await?;
+    let (digest, release) = tinfoil_release().await?;
+    let release_measurement = release.snp_measurement;
+    let release_config_sha256 = release.config_sha256;
     let provenance = release_provenance(&digest);
     println!("Sigstore verified: repo={TINFOIL_SIGSTORE_REPO} digest=sha256:{digest} measurement={release_measurement}");
     let routes: Vec<_> = options
@@ -833,6 +854,9 @@ async fn pin_tinfoil(options: PinOptions) -> Result<(), Box<dyn Error>> {
         println!("{} capture 2/2: verified", route.provider_model);
         verify_tinfoil_release_measurement(&release_measurement, &first_quote)?;
         verify_tinfoil_release_measurement(&release_measurement, &second_quote)?;
+        for quote in [&first_quote, &second_quote] {
+            require_release_launch_config(quote, &release_config_sha256)?;
+        }
         if !tinfoil_profile_matches(&first_quote, &second_quote, &first_spki, &second_spki) {
             return Err(
                 "the two verified Tinfoil captures disagree on pinned profile values".into(),
@@ -868,6 +892,7 @@ async fn pin_tinfoil(options: PinOptions) -> Result<(), Box<dyn Error>> {
                     route: route.clone(),
                     verified_quote: quote,
                     live_tls_spki_sha256: spki,
+                    release_config_sha256: Some(release_config_sha256.clone()),
                 },
             )
             .collect(),

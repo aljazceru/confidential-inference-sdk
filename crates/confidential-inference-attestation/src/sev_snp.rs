@@ -15,6 +15,7 @@ const SIGNED_LEN: usize = 672;
 pub(crate) const CHIP_ID: std::ops::Range<usize> = 416..480;
 pub(crate) const REPORT_DATA: std::ops::Range<usize> = 80..144;
 pub(crate) const MEASUREMENT: std::ops::Range<usize> = 144..192;
+const HOST_DATA: std::ops::Range<usize> = 192..224;
 pub(crate) const REPORTED_TCB: std::ops::Range<usize> = 384..392;
 pub(crate) const GENOA_ASK_DER_B64: &str = concat!(
     "MIIGiTCCBDigAwIBAgIDAgACMEYGCSqGSIb3DQEBCjA5oA8wDQYJYIZIAWUDBAICBQChHDAa",
@@ -246,6 +247,7 @@ pub fn verify_tinfoil_quote_with_vcek_at(
         expires_at_epoch_ms,
     );
     quote.snp_platform_info = Some(platform_info);
+    quote.launch_config_id = Some(hex(&report[HOST_DATA]));
     Ok(quote)
 }
 
@@ -1144,6 +1146,10 @@ mod tests {
         );
         let (_, vcek_not_after) = crate::certificate_validity_epoch_millis(LIVE_VCEK).unwrap();
         assert_eq!(verified.expires_at_epoch_ms, vcek_not_after);
+        // HOST_DATA sits at 0xC0 of the report (SEV-SNP ABI, table 23); the
+        // captured router was launched with none.
+        assert_eq!(HOST_DATA, 0xC0..0xE0);
+        assert_eq!(verified.launch_config_id, Some("00".repeat(32)));
         assert_eq!(verified.hardware.cpu, CpuTeeKind::SevSnp);
         assert!(verified.tee_measurement.starts_with("sev-snp:measurement:"));
     }

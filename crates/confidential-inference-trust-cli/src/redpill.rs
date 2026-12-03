@@ -328,6 +328,7 @@ pub(crate) async fn pin(
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                accepted_tinfoil_config_sha256: None,
                 canonical_model: canonical.clone(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),

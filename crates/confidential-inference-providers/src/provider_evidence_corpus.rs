@@ -656,6 +656,7 @@ fn verification_request_for_case(
     let attested_route = route.to_attested_route(&case.requested_model, &case.requested_model);
     let route_reference = RouteReference {
         accepted_snp_platform_info: None,
+        accepted_tinfoil_config_sha256: None,
         canonical_model: case.requested_model.clone(),
         provider_model: case.provider_model.clone(),
         evidence_family: case.evidence_family.clone(),

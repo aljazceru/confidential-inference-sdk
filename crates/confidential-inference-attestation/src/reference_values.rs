@@ -1156,6 +1156,12 @@ pub struct RouteReference {
     /// (`None` = no expectation; TDX routes never set it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_snp_platform_info: Option<u64>,
+    /// SHA-256 (lowercase hex) of the deployment config in the signed
+    /// Tinfoil release this route was pinned from. An enclave whose
+    /// HOST_DATA or MRCONFIGID is not zero must carry this hash there;
+    /// `None` accepts only a zero field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_tinfoil_config_sha256: Option<String>,
     pub e2ee_public_key_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_signing_key_digest: Option<String>,

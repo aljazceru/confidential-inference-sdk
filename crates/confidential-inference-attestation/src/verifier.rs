@@ -163,6 +163,32 @@ struct VerifiedProviderLiveEvidence {
     evidence_digest: String,
     signing_public_key: Option<String>,
     e2ee_capability: Option<String>,
+    /// HOST_DATA or MRCONFIGID of a Tinfoil-built enclave (PPQ); `None` for
+    /// the other providers, whose evidence has no such contract.
+    launch_config_id: Option<String>,
+}
+
+/// Record the `tinfoil_launch_config` check for a Tinfoil-built enclave.
+fn push_tinfoil_launch_config_check(
+    checks: &mut BTreeMap<String, CheckResult>,
+    errors: &mut Vec<VerdictError>,
+    launch_config_id: Option<&str>,
+    route_reference: &crate::RouteReference,
+) {
+    push_check(
+        checks,
+        errors,
+        "tinfoil_launch_config",
+        crate::tinfoil_launch_config_accepted(
+            launch_config_id,
+            route_reference.accepted_tinfoil_config_sha256.as_deref(),
+        ),
+        if launch_config_id.is_none() {
+            "quote verifier did not report the enclave's HOST_DATA/MRCONFIGID"
+        } else {
+            "enclave HOST_DATA/MRCONFIGID is neither zero nor the pinned release's config hash"
+        },
+    );
 }
 
 struct LiveCaptureMetadata<'a> {
@@ -249,6 +275,7 @@ fn verify_redpill_live_evidence(
         evidence_digest,
         signing_public_key: Some(verified.live_tls_spki_sha256),
         e2ee_capability: None,
+        launch_config_id: None,
     };
     verify_provider_live_evidence(request, evidence, gpu_verifier)
 }
@@ -368,7 +395,7 @@ pub fn verify_chutes_live_evidence_with_attestation_verifiers(
         expires_at_epoch_ms,
         evidence_digest,
         signing_public_key: Some(sha256_digest(&e2e_public_key)),
-        e2ee_capability: Some("chutes-ml-kem-768-e2ee".into()),
+        e2ee_capability: Some("chutes-ml-kem-768-e2ee".into()),        launch_config_id: None,
     };
 
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
@@ -548,7 +575,7 @@ pub fn verify_near_live_evidence_with_attestation_verifiers(
         expires_at_epoch_ms,
         evidence_digest,
         signing_public_key: Some(format!("ecdsa:{}", report.signing_address)),
-        e2ee_capability: None,
+        e2ee_capability: None,        launch_config_id: None,
     };
 
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
@@ -599,6 +626,7 @@ pub fn verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
         evidence_digest,
         signing_public_key: None,
         e2ee_capability: Some("ehbp".into()),
+        launch_config_id: verified.launch_config_id,
     };
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
 }
@@ -649,6 +677,15 @@ fn verify_provider_live_evidence(
             "cpu_measurement_reference",
             measurement_accepted,
             "PPQ TEE measurement is not pinned in reference values",
+        );
+    }
+    // PPQ enclaves are Tinfoil-built; so is any provider that reports the field.
+    if evidence.evidence_family == "ppq_ehbp" || evidence.launch_config_id.is_some() {
+        push_tinfoil_launch_config_check(
+            &mut checks,
+            &mut errors,
+            evidence.launch_config_id.as_deref(),
+            route_reference,
         );
     }
     let hardware_verified = match &request.policy.hardware.cpu {
@@ -2061,6 +2098,7 @@ struct VerifiedTinfoilTlsEvidence {
     evidence_digest: String,
     cpu_quote_verified: bool,
     snp_platform_info: Option<u64>,
+    launch_config_id: Option<String>,
 }
 
 impl VerifiedTinfoilTlsEvidence {
@@ -2083,6 +2121,7 @@ impl VerifiedTinfoilTlsEvidence {
             evidence_digest,
             cpu_quote_verified: false,
             snp_platform_info: None,
+            launch_config_id: None,
         })
     }
 
@@ -2136,6 +2175,7 @@ impl VerifiedTinfoilTlsEvidence {
             evidence_digest,
             cpu_quote_verified: true,
             snp_platform_info: verified_quote.snp_platform_info,
+            launch_config_id: verified_quote.launch_config_id,
         })
     }
 }
@@ -2272,6 +2312,16 @@ fn verify_tinfoil_verified_evidence(
             "snp_platform_info",
             evidence.snp_platform_info == Some(expected),
             "SEV-SNP platform info does not match the pinned reference values",
+        );
+    }
+
+    // Structured fixtures carry no quote; only a verified quote has the field.
+    if evidence.cpu_quote_verified {
+        push_tinfoil_launch_config_check(
+            &mut checks,
+            &mut errors,
+            evidence.launch_config_id.as_deref(),
+            route_reference,
         );
     }
 
@@ -3227,7 +3277,11 @@ fn check_is_required(name: &str, state: &CheckResult, policy: &VerificationPolic
         || policy.provenance.source_attestation
         || policy.provenance.dependency_sbom;
     match name {
-        "route_metadata_binding" | "tcb_compose_hash" | "response_signing_key_binding" => true,
+        "route_metadata_binding"
+        | "tcb_compose_hash"
+        | "response_signing_key_binding"
+        | "snp_platform_info"
+        | "tinfoil_launch_config" => true,
         "cpu_tee" | "cpu_measurement_reference" => {
             !matches!(policy.hardware.cpu, CpuTeeRequirement::NotRequired)
         }
@@ -3287,6 +3341,8 @@ fn check_evidence_refs(name: &str) -> Vec<String> {
             | "image_provenance"
             | "model_artifact_provenance"
             | "response_signing_key_binding"
+            | "snp_platform_info"
+            | "tinfoil_launch_config"
             | "tls_binding"
     ) {
         refs.push("provider_registry_digest".into());
@@ -3627,6 +3683,98 @@ mod tests {
         }
     }
 
+    /// A quote verifier double for the captured PPQ bundle: the bundle's
+    /// report is not checked, only what the verifier reports for it.
+    struct PpqQuote {
+        report_data: String,
+        launch_config_id: Option<String>,
+    }
+
+    impl TinfoilQuoteVerifier for PpqQuote {
+        fn verify_tinfoil_quote(
+            &self,
+            _: &TinfoilQuoteVerificationRequest<'_>,
+        ) -> Result<VerifiedTinfoilQuote> {
+            let mut quote = VerifiedTinfoilQuote::from_verified_quote(
+                crate::TinfoilAttestationFormat::SevSnpGuestV2,
+                EvidenceHardware {
+                    cpu: CpuTeeKind::SevSnp,
+                    gpu: None,
+                },
+                "sev-snp:measurement:ppq",
+                &self.report_data,
+                // Inside the validity of the captured enclave certificate.
+                "2026-12-01T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+                parse_utc_timestamp_millis("2027-01-01T00:00:00Z").unwrap(),
+            );
+            quote.launch_config_id = self.launch_config_id.clone();
+            Ok(quote)
+        }
+    }
+
+    #[test]
+    fn ppq_live_evidence_carries_the_launch_config_field_into_the_verdict() {
+        let mut request = request_with_evidence(b"");
+        request.route.evidence_family = "ppq_ehbp".into();
+        request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap()
+            .evidence_family = "ppq_ehbp".into();
+        let capture = PpqEhbpLiveEvidence {
+            schema: PpqEhbpLiveEvidence::SCHEMA.into(),
+            provider: request.route.provider.clone(),
+            route_id: request.route.route_id.clone(),
+            evidence_family: "ppq_ehbp".into(),
+            requested_model: request.route.requested_model.clone(),
+            policy_digest: request.policy.digest().unwrap(),
+            evidence_endpoint: request.route.evidence_endpoint.clone(),
+            raw_bundle_base64: base64::engine::general_purpose::STANDARD
+                .encode(include_str!("ppq_test_bundle.json")),
+        };
+        let parsed = crate::parse_ppq_ehbp_evidence(&capture).unwrap();
+        let report_data = format!(
+            "{}{}",
+            parsed.spki,
+            parsed
+                .hpke_public_key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        request.raw_evidence = serde_json::to_vec(&capture).unwrap();
+        let check = |launch_config_id: Option<String>| {
+            let verdict = verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
+                request.clone(),
+                &PpqQuote {
+                    report_data: report_data.clone(),
+                    launch_config_id,
+                },
+                &FailClosedGpuAttestationVerifier,
+            )
+            .unwrap();
+            let message = verdict
+                .errors
+                .iter()
+                .find(|error| error.code == "tinfoil_launch_config")
+                .map(|error| error.message.clone());
+            (verdict.checks["tinfoil_launch_config"].clone(), message)
+        };
+
+        assert_eq!(check(Some("00".repeat(32))), (CheckResult::Verified, None));
+        let (state, message) = check(Some("cd".repeat(32)));
+        assert_eq!(state, CheckResult::Failed);
+        assert!(message.unwrap().contains("neither zero nor the pinned"));
+        let (state, message) = check(None);
+        assert_eq!(state, CheckResult::Failed);
+        assert!(message.unwrap().contains("did not report"));
+    }
+
     #[test]
     fn ppq_requires_pinned_measurement_and_cannot_claim_request_freshness() {
         let mut request = request_with_evidence(b"ppq");
@@ -3667,6 +3815,7 @@ mod tests {
             evidence_digest: sha256_digest(b"ppq"),
             signing_public_key: None,
             e2ee_capability: Some("ehbp".into()),
+            launch_config_id: Some("00".repeat(32)),
         };
         let verdict = verify_provider_live_evidence(
             request.clone(),
@@ -3678,6 +3827,46 @@ mod tests {
             verdict.checks.get("cpu_measurement_reference"),
             Some(&CheckResult::Failed)
         );
+        // The launch-config check runs for PPQ: zero passes, the pinned
+        // release's hash passes, another hash or an unreported field fails.
+        let launch_config = |observed: Option<String>, pinned: Option<String>| {
+            let mut request = request.clone();
+            let mut evidence = evidence.clone();
+            evidence.launch_config_id = observed;
+            request
+                .reference_values
+                .providers
+                .get_mut(&request.route.provider)
+                .unwrap()
+                .routes
+                .get_mut(&request.route.route_id)
+                .unwrap()
+                .accepted_tinfoil_config_sha256 = pinned;
+            let verdict =
+                verify_provider_live_evidence(request, evidence, &FailClosedGpuAttestationVerifier)
+                    .unwrap();
+            assert!(verdict.check_outcomes["tinfoil_launch_config"].required);
+            verdict.checks["tinfoil_launch_config"].clone()
+        };
+        let (hash, other) = ("ab".repeat(32), "cd".repeat(32));
+        assert_eq!(
+            verdict.checks.get("tinfoil_launch_config"),
+            Some(&CheckResult::Verified)
+        );
+        assert_eq!(
+            launch_config(Some("00".repeat(32)), Some(hash.clone())),
+            CheckResult::Verified
+        );
+        assert_eq!(
+            launch_config(Some(hash.clone()), Some(hash.clone())),
+            CheckResult::Verified
+        );
+        assert_eq!(
+            launch_config(Some(other), Some(hash.clone())),
+            CheckResult::Failed
+        );
+        assert_eq!(launch_config(Some(hash.clone()), None), CheckResult::Failed);
+        assert_eq!(launch_config(None, Some(hash)), CheckResult::Failed);
         request.policy.freshness = FreshnessPolicy::PerRequest;
         let verdict =
             verify_provider_live_evidence(request, evidence, &FailClosedGpuAttestationVerifier)
@@ -3700,6 +3889,7 @@ mod tests {
         let route = tinfoil_route();
         let route_reference = RouteReference {
             accepted_snp_platform_info: None,
+            accepted_tinfoil_config_sha256: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -3778,6 +3968,7 @@ mod tests {
         let route = dstack_route();
         let route_reference = RouteReference {
             accepted_snp_platform_info: None,
+            accepted_tinfoil_config_sha256: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -3867,6 +4058,7 @@ mod tests {
         let route = chutes_route();
         let route_reference = RouteReference {
             accepted_snp_platform_info: None,
+            accepted_tinfoil_config_sha256: None,
             canonical_model: route.canonical_model.clone(),
             provider_model: route.provider_model.clone(),
             evidence_family: route.evidence_family.clone(),
@@ -4567,6 +4759,7 @@ mod tests {
                     route.route_id.clone(),
                     RouteReference {
                         accepted_snp_platform_info: None,
+                        accepted_tinfoil_config_sha256: None,
                         canonical_model: route.canonical_model.clone(),
                         provider_model: route.provider_model.clone(),
                         evidence_family: route.evidence_family.clone(),
@@ -4730,6 +4923,7 @@ mod tests {
                     route.route_id.clone(),
                     RouteReference {
                         accepted_snp_platform_info: None,
+                        accepted_tinfoil_config_sha256: None,
                         canonical_model: route.canonical_model.clone(),
                         provider_model: route.provider_model.clone(),
                         evidence_family: route.evidence_family.clone(),
@@ -4859,7 +5053,7 @@ mod tests {
     }
 
     fn verified_tinfoil_quote(report_data: String) -> VerifiedTinfoilQuote {
-        VerifiedTinfoilQuote::from_verified_quote(
+        let mut quote = VerifiedTinfoilQuote::from_verified_quote(
             crate::TinfoilAttestationFormat::TdxGuestV2,
             EvidenceHardware {
                 cpu: CpuTeeKind::Tdx,
@@ -4870,7 +5064,9 @@ mod tests {
             "2026-07-05T00:00:00Z",
             "2099-01-01T00:00:00Z",
             4_070_908_800_000,
-        )
+        );
+        quote.launch_config_id = Some("00".repeat(48));
+        quote
     }
 
     fn live_tinfoil_capture_json(request: &VerificationRequest) -> Vec<u8> {
@@ -4956,6 +5152,58 @@ mod tests {
             Some(&CheckResult::Verified)
         );
         assert_eq!(verdict.status, VerificationStatus::Verified);
+    }
+
+    fn launch_config_check(
+        launch_config_id: Option<String>,
+        pinned_config_sha256: Option<String>,
+    ) -> (CheckResult, VerificationStatus) {
+        let mut request = live_tinfoil_capture_request();
+        let mut verifier = static_verifier_with_platform(None);
+        verifier.quote.launch_config_id = launch_config_id;
+        request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap()
+            .accepted_tinfoil_config_sha256 = pinned_config_sha256;
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(request, &verifier).unwrap();
+        (
+            verdict.check("tinfoil_launch_config").unwrap().clone(),
+            verdict.status,
+        )
+    }
+
+    #[test]
+    fn live_tinfoil_capture_binds_the_launch_config_field() {
+        let hash = "ab".repeat(32);
+        let mr_config_id = format!("{hash}{}", "00".repeat(16));
+        let verified = (CheckResult::Verified, VerificationStatus::Verified);
+        let failed = (CheckResult::Failed, VerificationStatus::Failed);
+
+        // Zero: an image that takes its config hash from the measured
+        // command line. Accepted with or without a pinned hash.
+        assert_eq!(launch_config_check(Some("00".repeat(48)), None), verified);
+        assert_eq!(
+            launch_config_check(Some("00".repeat(48)), Some(hash.clone())),
+            verified
+        );
+        // The pinned release's config.
+        assert_eq!(
+            launch_config_check(Some(mr_config_id.clone()), Some(hash.clone())),
+            verified
+        );
+        // A host-chosen config, a pin that names none, and a quote verifier
+        // that does not report the field.
+        assert_eq!(
+            launch_config_check(Some(mr_config_id.clone()), Some("cd".repeat(32))),
+            failed
+        );
+        assert_eq!(launch_config_check(Some(mr_config_id), None), failed);
+        assert_eq!(launch_config_check(None, Some(hash)), failed);
     }
 
     #[test]

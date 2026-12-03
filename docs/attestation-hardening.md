@@ -389,19 +389,38 @@ use and the answer counts as a failed attempt.
 check revocation; they remain for callers that verify captured evidence
 offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
 
-What the guard establishes is limited to the release as signed. It does not
-show that a running enclave was given this configuration. Tinfoil's current
-CVM image reads the configuration hash from the SNP report's `host_data` or
-the TDX quote's `mr_config_id`. The host sets both and the launch measurement
-covers neither, the pinned measurement string contains neither, and the
-request path compares neither with the configuration hash. On those CVM
-versions a host can run the pinned image with a different configuration and
-the SDK does not detect it. Older CVM releases, including the one the router
-release in this repository's fixture was built with, measure the command
-line that names the hash; the SDK takes that command line from the signed
-predicate and does not recompute the measurement from it. Binding the
-configuration per request (recording its SHA-256 at pin time and comparing
-it with `host_data` / `mr_config_id`) is not implemented.
+The guard itself covers the release as signed. What ties a running enclave
+to that configuration depends on the CVM image:
+
+- Older images, including the one the router release in this repository's
+  fixture was built with, read the configuration hash from the kernel command
+  line. The launch measurement covers the command line, so the pinned
+  measurement fixes the configuration. The SDK takes the command line from
+  the signed predicate and does not recompute the measurement from it.
+- Newer images read the hash from the SNP report's `HOST_DATA` or the TDX
+  quote's `MRCONFIGID`. The host sets both at launch and the launch
+  measurement covers neither.
+
+So every quote-verified Tinfoil attestation and every PPQ attestation runs
+the `tinfoil_launch_config` check
+(`tinfoil_launch_config_accepted`): `HOST_DATA` / `MRCONFIGID` must be all
+zero, or equal the SHA-256 of the release's configuration, which `pin tinfoil`
+and `pin ppq` record as `accepted_tinfoil_config_sha256` (followed by zeros
+in the longer `MRCONFIGID`). `pin` applies the same test to its captures.
+
+- A zero field is accepted because an image that reads its hash from the
+  field refuses to boot when the field is zero; a running enclave with a zero
+  field therefore took the hash from the measured command line.
+- A non-zero field that is not the pinned hash is a host-chosen
+  configuration and is refused. A pin made before this check carries no hash
+  and accepts only a zero field.
+- A quote verifier that does not report the field fails the check.
+
+The zero rule rests on Tinfoil's boot code (`cvmimage`, `tinfoil/cmd/boot`)
+as read on 2026-12-03, not on anything the SDK measures. Live router and PPQ
+enclaves reported a zero `HOST_DATA` on that date. Both served SEV-SNP
+evidence, and `pin` accepts only SEV-SNP captures, so the `MRCONFIGID` side
+of the rule has not been seen against a live Tinfoil TDX enclave.
 
 The 1 MiB limit bounds the configuration's bytes, not the parsed document:
 YAML aliases are expanded during parsing. The guard runs after the release
