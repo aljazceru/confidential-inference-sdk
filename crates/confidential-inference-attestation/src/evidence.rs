@@ -21,62 +21,74 @@ pub struct WorkloadImage {
 }
 
 impl WorkloadImage {
+    /// Whether the image is fixed by a SHA-256 digest: a lowercase 64-digit
+    /// digest that is not all zero, a reference ending in that digest, and a
+    /// repository with no `$`, which Compose would substitute at run time.
     pub fn is_digest_pinned(&self) -> bool {
         let Some(hex) = self.digest.strip_prefix("sha256:") else {
             return false;
         };
+        let Some(repository) = self.reference.strip_suffix(&format!("@{}", self.digest)) else {
+            return false;
+        };
         !self.service.trim().is_empty()
+            && !repository.trim().is_empty()
+            && !repository.contains('$')
             && hex.len() == 64
+            && !hex.bytes().all(|byte| byte == b'0')
             && hex
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            && self.reference.ends_with(&format!("@{}", self.digest))
     }
 }
 
 /// Parses every image in a dstack compose document into a canonical, complete
-/// digest-pinned workload manifest. Compose service definitions are treated as
-/// authoritative; legacy flat documents are walked recursively for `image`
+/// digest-pinned workload manifest.
+///
+/// A dstack `app_compose` manifest carries the Docker Compose file as the
+/// string field `docker_compose_file`; that file is parsed and is
+/// authoritative. A document that is itself a Compose file (root `services`)
+/// is read directly. Legacy flat documents are walked recursively for `image`
 /// fields so older provider responses remain verifiable.
+///
+/// Compose features that pull service definitions from outside the measured
+/// document (`include`, `extends`) are refused: the manifest would not be
+/// complete. YAML merge keys are applied first and tagged documents are
+/// refused, so neither can carry those keys past the check.
 pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadImage>> {
-    let document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
+    let mut document: serde_yaml::Value = serde_yaml::from_str(app_compose).map_err(|error| {
         AttestationError::InvalidEvidence(format!("dstack app_compose is not valid YAML: {error}"))
     })?;
+    // Before the document's shape is looked at: a `services` key that arrives
+    // through a merge key must select the Compose path like a plain one.
+    resolve_compose_yaml(&mut document)?;
     let mut raw_images = Vec::new();
 
     if let serde_yaml::Value::Mapping(root) = &document {
-        let services_key = serde_yaml::Value::String("services".into());
-        if let Some(services) = root.get(&services_key) {
-            let services = services.as_mapping().ok_or_else(|| {
+        if let Some(compose_file) = root.get("docker_compose_file") {
+            let compose_file = compose_file.as_str().ok_or_else(|| {
                 AttestationError::InvalidEvidence(
-                    "dstack app_compose services is not a mapping".into(),
+                    "dstack app_compose docker_compose_file is not a string".into(),
                 )
             })?;
-            for (service, config) in services {
-                let service = service
-                    .as_str()
-                    .filter(|name| !name.trim().is_empty())
-                    .ok_or_else(|| {
-                        AttestationError::InvalidEvidence(
-                            "dstack compose has an invalid service name".into(),
-                        )
-                    })?;
-                let config = config.as_mapping().ok_or_else(|| {
+            let mut compose: serde_yaml::Value =
+                serde_yaml::from_str(compose_file).map_err(|error| {
                     AttestationError::InvalidEvidence(format!(
-                        "dstack compose service {service} is not a mapping"
+                        "dstack docker_compose_file is not valid YAML: {error}"
                     ))
                 })?;
-                let image_key = serde_yaml::Value::String("image".into());
-                let image = config
-                    .get(&image_key)
-                    .and_then(serde_yaml::Value::as_str)
-                    .ok_or_else(|| {
-                        AttestationError::InvalidEvidence(format!(
-                            "dstack compose service {service} has no digest-pinned image"
-                        ))
-                    })?;
-                raw_images.push((service.to_owned(), image.to_owned()));
-            }
+            resolve_compose_yaml(&mut compose)?;
+            let services = compose
+                .as_mapping()
+                .filter(|compose| compose.contains_key("services"))
+                .ok_or_else(|| {
+                    AttestationError::InvalidEvidence(
+                        "dstack docker_compose_file has no services section".into(),
+                    )
+                })?;
+            collect_compose_service_images(services, &mut raw_images)?;
+        } else if root.contains_key("services") {
+            collect_compose_service_images(root, &mut raw_images)?;
         } else {
             collect_dstack_image_fields(&document, "root", &mut raw_images)?;
         }
@@ -98,6 +110,102 @@ pub fn parse_dstack_workload_images(app_compose: &str) -> Result<Vec<WorkloadIma
         ));
     }
     Ok(images)
+}
+
+/// Bring a Compose document to the form Compose itself evaluates.
+///
+/// Compose resolves YAML merge keys (`<<: *anchor`) and ignores tags it does
+/// not know, so `include` or `extends` can reach it through either without
+/// appearing as a plain key here. Merge keys are therefore applied before the
+/// document is inspected, and a document carrying any YAML tag is refused.
+fn resolve_compose_yaml(compose: &mut serde_yaml::Value) -> Result<()> {
+    fn has_tag(value: &serde_yaml::Value) -> bool {
+        match value {
+            serde_yaml::Value::Tagged(_) => true,
+            serde_yaml::Value::Mapping(mapping) => mapping
+                .iter()
+                .any(|(key, value)| has_tag(key) || has_tag(value)),
+            serde_yaml::Value::Sequence(sequence) => sequence.iter().any(has_tag),
+            _ => false,
+        }
+    }
+    if has_tag(compose) {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose uses a YAML tag, so its keys cannot be read unambiguously".into(),
+        ));
+    }
+    compose.apply_merge().map_err(|error| {
+        AttestationError::InvalidEvidence(format!(
+            "dstack compose has an invalid YAML merge key: {error}"
+        ))
+    })?;
+    // `apply_merge` does not revisit a mapping it merged in, so a merge key
+    // inside a merged anchor survives as a literal `<<` key. Whatever it
+    // carries has not been inspected; refuse the document.
+    fn has_merge_key(value: &serde_yaml::Value) -> bool {
+        match value {
+            serde_yaml::Value::Mapping(mapping) => mapping
+                .iter()
+                .any(|(key, value)| key.as_str() == Some("<<") || has_merge_key(value)),
+            serde_yaml::Value::Sequence(sequence) => sequence.iter().any(has_merge_key),
+            _ => false,
+        }
+    }
+    if has_merge_key(compose) {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose nests YAML merge keys, which cannot be resolved unambiguously".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Collect `(service, image)` for every service of a Compose document.
+fn collect_compose_service_images(
+    compose: &serde_yaml::Mapping,
+    images: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if compose.contains_key("include") {
+        return Err(AttestationError::InvalidEvidence(
+            "dstack compose uses include, so its services are not all in the measured document"
+                .into(),
+        ));
+    }
+    let services = compose
+        .get("services")
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or_else(|| {
+            AttestationError::InvalidEvidence("dstack app_compose services is not a mapping".into())
+        })?;
+    for (service, config) in services {
+        let service = service
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .ok_or_else(|| {
+                AttestationError::InvalidEvidence(
+                    "dstack compose has an invalid service name".into(),
+                )
+            })?;
+        let config = config.as_mapping().ok_or_else(|| {
+            AttestationError::InvalidEvidence(format!(
+                "dstack compose service {service} is not a mapping"
+            ))
+        })?;
+        if config.contains_key("extends") {
+            return Err(AttestationError::InvalidEvidence(format!(
+                "dstack compose service {service} uses extends, so its image is not fixed by the measured document"
+            )));
+        }
+        let image = config
+            .get("image")
+            .and_then(serde_yaml::Value::as_str)
+            .ok_or_else(|| {
+                AttestationError::InvalidEvidence(format!(
+                    "dstack compose service {service} has no digest-pinned image"
+                ))
+            })?;
+        images.push((service.to_owned(), image.to_owned()));
+    }
+    Ok(())
 }
 
 fn collect_dstack_image_fields(
@@ -138,22 +246,20 @@ fn parse_digest_pinned_image(service: String, reference: &str) -> Result<Workloa
             "dstack compose service {service} image is not pinned by sha256 digest"
         ))
     })?;
-    if repository.trim().is_empty()
-        || digest_hex.len() != 64
-        || !digest_hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
+    let digest = format!("sha256:{digest_hex}");
+    let image = WorkloadImage {
+        reference: format!("{repository}@{digest}"),
+        service,
+        digest,
+    };
+    // One definition of "pinned", shared with reference-value validation.
+    if !image.is_digest_pinned() {
         return Err(AttestationError::InvalidEvidence(format!(
-            "dstack compose service {service} has an invalid sha256 image digest"
+            "dstack compose service {} has an invalid sha256 image digest",
+            image.service
         )));
     }
-    let digest = format!("sha256:{digest_hex}");
-    Ok(WorkloadImage {
-        service,
-        reference: format!("{repository}@{digest}"),
-        digest,
-    })
+    Ok(image)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +284,10 @@ pub struct NvidiaGpuAttestationEvidence {
     pub raw_payload_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nras_token: Option<String>,
+    /// Detached per-GPU NRAS tokens keyed by submodule name (`GPU-0`, ...),
+    /// as NRAS returns them beside the overall token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nras_gpu_tokens: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl NvidiaGpuAttestationEvidence {

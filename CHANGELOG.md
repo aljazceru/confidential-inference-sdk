@@ -19,18 +19,148 @@ JSON check set, and existing test expectations. That is acceptable because
   single floor (SNP `14`, microcode `72`) admitted Genoa hosts the bulletin
   rates as vulnerable. A v3+ report naming a variant without a published
   minimum is refused instead of being given a guessed one; a v2 report, which
-  carries no CPUID, must still meet the variant-independent SNP minimum.
+  carries no CPUID, must meet the variant-independent SNP minimum and the
+  highest microcode minimum of any variant (`0x54`).
 #### Signed Tinfoil releases that enable a router override are refused
 
 - `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
   reads the deployment configuration in the signed predicate. It requires the
-  configuration to be the one the measured kernel command line names
-  (`tinfoil-config-hash`), and refuses a release that sets `INIT_CONFIG_URL`
-  or `DEBUG` in any `env` or `secrets` block, that declares variables in a
-  shape the guard cannot interpret (multi-key entries, YAML merge keys), or
-  that has no `containers` section. The router admits model enclaves from its
+  configuration to be the one the predicate's kernel command line names
+  (`tinfoil-config-hash`; a release without that argument cannot be pinned)
+  and to be at most 1 MiB, and refuses a release that sets `INIT_CONFIG_URL`
+  or `DEBUG` in any `env` or `secrets` block, that sets a container's
+  `command`, `entrypoint` or `cvm_admin`, that declares variables in a shape
+  the guard cannot interpret (multi-key entries, YAML merge keys), or that
+  has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+- The same guard refuses a `healthcheck` that is not a plain local HTTP
+  probe, and requires the container that receives the enclave's traffic to
+  run a digest-pinned image of the repository that signed the release
+  (new `verify_tinfoil_upstream_image`). A config that uses a YAML merge
+  key anywhere is refused, and keys are matched whatever YAML tag they carry.
+- This is a pin-time check of the signed release only. The SDK does not
+  compare the configuration hash with a quote's `host_data` or
+  `mr_config_id`, so it does not show that a running enclave was launched
+  with the signed configuration.
+#### dstack compose images and MRCONFIGID are checked
+
+- `parse_dstack_workload_images` now reads the Compose file a dstack
+  `app_compose` manifest embeds as `docker_compose_file`. It previously looked
+  only for a root `services` key, so a real dstack manifest yielded no images.
+  Compose files that use `include`, services that use `extends`, image
+  references containing `$`, and all-zero digests are refused. YAML merge
+  keys are applied first and Compose files carrying a YAML tag are refused,
+  so neither can hide `include` or `extends`.
+- `pin redpill` refuses a gateway or model compose whose embedded Compose file
+  is missing, declares no services, or does not pin every service image by
+  SHA-256 digest. A pinned compose hash fixes the running code only when the
+  images it names are themselves fixed.
+- The RedPill ACI verifier requires a quote whose MRCONFIGID uses dstack's
+  default layout to carry `0x01 ‖ compose-hash` (zero-padded) for the compose
+  hash replayed from the RTMR3 event log, so the two measurements of the app
+  definition must agree. dstack's `0x02` and `0x03` layouts and an unset
+  MRCONFIGID are accepted without that comparison; any other layout, and a
+  `0x02` or `0x03` value with non-zero padding after its digest, is refused.
+- A Compose file whose merged anchor itself contains a merge key is refused,
+  because the nested merge is not resolved.
+- `WorkloadImage::is_digest_pinned` now also rejects an all-zero digest and a
+  `$` in the repository, so signed reference values carrying either fail
+  validation as an unpinned workload image.
+#### NVIDIA GPU attestation appraises every GPU
+
+- `NvidiaNrasJwtVerifier` no longer accepts the overall NRAS token alone as
+  GPU attestation. NRAS returns one signed token per GPU beside it; the
+  NRAS-submitting adapters now keep them (`NvidiaGpuAttestationEvidence::nras_gpu_tokens`)
+  and verification requires them. The set must equal the overall token's
+  `submods`, each token must hash to the digest the overall token signs and
+  carry a valid ES384 signature, the expected issuer and nonce, and for every
+  GPU: `measres` success, the sixteen report/RIM claims true, the report,
+  driver-RIM and VBIOS-RIM certificate chains valid with a good OCSP status
+  and no revocation reason, secure boot enabled, debug disabled, no
+  attestation warning or mismatched measurement record, and a device identity
+  no other GPU repeats. One failing GPU fails the attestation.
+- NRAS tokens must name their signing key (`kid`); a JWKS with no or more than
+  one key for it, or a key marked for a use other than signing, is refused. A
+  token whose `iat` or `nbf` is more than 60 seconds in the future is refused.
+- NRAS and JWKS response bodies are read with an 8 MiB cap.
+- `nbf` and `iat` may lie up to 60 seconds ahead of the verifier's clock.
+- The SDK refetches NVIDIA's JWKS, at most once a minute, when evidence names
+  a signing key the cached JWKS lacks. A key rotation previously refused
+  every GPU-gated request until the hourly cache expired.
+- The Chutes E2EE evidence family carries a provider-supplied overall token
+  and no per-GPU tokens, so it cannot pass `NvidiaNrasJwtVerifier`; the SDK
+  already routes it to the fail-closed GPU verifier.
+- `VerifiedNvidiaNrasJwt::key_id` is now a `String` (a token without a `kid`
+  no longer verifies), and `VerifiedNvidiaGpu` is exported.
+- The appraisal is exercised against real NRAS v4 answers for both a
+  Blackwell and a Hopper (H100) eight-GPU host.
+- `NvidiaNrasRemoteClient::submit_gpu_evidence` still returns only the overall
+  token; `attest_gpu_evidence` is the call that keeps the per-GPU tokens.
+#### PPQ evidence must name the enclave key the router is serving
+
+- `PpqPrivateHttpProvider::fetch_evidence` now handshakes with the `domain`
+  named in PPQ's bundle (WebPKI-validated) and requires the certificate
+  served there to carry the same public key as the bundle's attested enclave
+  certificate. PPQ's bundle has no verifier nonce, so a bundle for a retired
+  enclave with a still-pinned measurement was previously accepted. On a
+  mismatch the bundle is fetched once more, to allow for a rotation between
+  PPQ's cached bundle and the handshake, and then refused. A SEV-SNP bundle
+  is verified against the pinned AMD roots before the handshake, so a bundle
+  that does not verify cannot make the SDK connect to the host it names.
+- The bundle's `domain` must be a bare DNS name; anything that could carry a
+  port, path or credentials into the probe URL is refused.
+- Fetching PPQ evidence now needs HTTPS egress to the bundle's `domain`
+  (today `inference.tinfoil.sh`) as well as to PPQ's own endpoints. A
+  mismatch is reported as a retryable outage.
+#### TDX quotes with unexpected TD attributes or XFAM bits are refused
+
+- The TDX verifier now refuses a quote whose TDATTRIBUTES set any bit other
+  than SEPT_VE_DISABLE, or whose XFAM enables a feature outside x87, SSE, AVX,
+  AVX-512, PKRU and AMX. The DCAP verifier already rejects debug, but accepted
+  supervisor protection keys, Key Locker and performance monitoring and did
+  not constrain XFAM; neither field is part of the pinned measurement.
+#### SEV-SNP verification checks AMD's revocation list
+
+- Live Tinfoil and PPQ verification, `pin tinfoil` and `pin ppq` now fetch
+  AMD's Genoa certificate revocation list from KDS and refuse the report when
+  the CRL is not issued and signed by the pinned Genoa ARK, is outside its
+  `thisUpdate`..`nextUpdate` window, or revokes the pinned ASK or ARK. The
+  SDK previously had no SEV-SNP revocation check.
+- `SevSnpVcekResolver` gains a required `resolve_crl` method; custom
+  implementations must provide AMD's CRL. `AmdKdsSevSnpVcekResolver` serves a
+  verified CRL from memory for an hour, keeps the last verified CRL until its
+  `nextUpdate` when KDS cannot be reached, and fails after that. A CRL that
+  revokes the pinned ASK or ARK is never answered with the older CRL: the
+  resolver drops the one it held and refuses every later lookup. The
+  attestation crate reports that case as the new
+  `AttestationError::CertificateRevoked`; the resolver surfaces it as a
+  non-retryable `ProviderError::Adapter`. A verified CRL issued before the
+  one already held is not accepted in its place.
+- New: `verify_genoa_crl_window_at`, which also returns `thisUpdate`.
+- A client with only PPQ routes now installs the AMD KDS resolver by default,
+  because PPQ bundles carry their own VCEK but not AMD's CRL.
+- New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
+  and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
+  still verifies without a revocation check.
+- Every Tinfoil and PPQ attestation now has a `tinfoil_launch_config` check:
+- Every quote-verified Tinfoil attestation and every PPQ attestation now
+  has a `tinfoil_launch_config` check:
+  the SNP report's `HOST_DATA` or the TDX quote's `MRCONFIGID` must be all
+  zero or equal the SHA-256 of the signed release's configuration. Newer
+  Tinfoil CVM images take their configuration hash from that field, which
+  the launch measurement does not cover, so a host could otherwise run the
+  pinned image with another configuration.
+  - `pin tinfoil` and `pin ppq` record the hash as
+    `RouteReference::accepted_tinfoil_config_sha256` and refuse captures
+    that fail the same test. A pin without the field accepts only a zero
+    value, so existing pins keep working for enclaves launched without one.
+  - New API: `tinfoil_launch_config_accepted`,
+    `verify_tinfoil_sigstore_release` / `TinfoilSignedRelease`,
+    `VerifiedTinfoilQuote::launch_config_id`, and
+    `TinfoilLiveReferenceValuesInput::release_config_sha256`.
+  - A custom `TinfoilQuoteVerifier` must set `launch_config_id`; a quote
+    without it fails the check.
 
 #### Dependency integration
 
@@ -224,6 +354,26 @@ Chutes.
   check also compares the platform profile. See issue #67.
 
 ### Added
+
+- Privatemode Coordinator attestation verifier
+  (`verify_privatemode_attestation[_at]`). It takes the Contrast attestation
+  document, the verifier's nonce and a pinned manifest digest, and requires:
+  a raw SEV-SNP document whose embedded ARK and ASK are the pinned Genoa
+  certificates and whose report signature and VCEK bindings verify; the active
+  manifest to be the pinned one; `report_data` to bind the nonce, the manifest
+  history and the coordinator CA certificates; the manifest's SNP reference
+  values (measurement, `MinimumTCB`, `GuestPolicy`, `PlatformInfo`, mitigation
+  vector, VMPL 0, `AllowedChipIDs`) to hold; the report's reserved policy,
+  platform and TCB bits to be well formed and the TCB to meet the AMD-SB-3019
+  minimum; every served policy to hash to a
+  `Policies` key of a manifest in the attested history; and `host_data` to be
+  the active manifest's coordinator-role policy. It performs no network
+  requests.
+- `verify_privatemode_contrast_attested_evidence` evaluates a Privatemode
+  deployment from that verified attestation. Its image check requires every
+  policy of the active manifest to be present in the attestation. The existing
+  `verify_privatemode_contrast_active_evidence` still accepts a caller-supplied
+  `coordinator_attestation_verified` flag and unbound initdata texts.
 
 - Tinfoil streaming: `TinfoilHttpProvider::chat_stream` streams over the
   client pinned to the verified leaf SPKI and re-checks the observed peer

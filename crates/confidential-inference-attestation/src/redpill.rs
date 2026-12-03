@@ -155,6 +155,50 @@ pub fn redpill_aci_quote_bytes(capture: &RedpillAciLiveEvidence) -> Result<(Vec<
     ))
 }
 
+/// Check a quote's MRCONFIGID against the compose hash replayed from RTMR3.
+///
+/// dstack (`dstack-types/src/mr_config.rs`) writes one of several layouts,
+/// told apart by the first byte:
+///
+/// - all zero: the host does not set MRCONFIGID (`use_mrconfigid` off);
+/// - `0x01 ‖ sha256(app_compose)`, zero-padded: the default for a TDX app;
+/// - `0x02 ‖ keccak256(compose-hash ‖ app-id ‖ key-provider kind ‖
+///   key-provider id)`: an app that sets `key_provider_id` on an older VMM;
+/// - `0x03 ‖ sha256("dstack-mr-config-v3:" ‖ 0 ‖ document)`: a host-supplied
+///   `mr_config` document, used when an app pins a key provider or app epoch.
+///
+/// Only V1 is compared with the replayed compose hash. V2 is not recomputed
+/// (it needs keccak, which this crate does not carry) and V3 cannot be: its
+/// document is not in ACI evidence. Both are accepted when well formed, a
+/// 32-byte digest followed by zero padding. The host sets MRCONFIGID, so this
+/// is a consistency check on honest V1 deployments, not a binding: the value
+/// is fixed by the pinned TEE measurement, and the compose hash by the RTMR3
+/// replay. An unknown layout is refused.
+fn check_dstack_mr_config_id(mr_config_id: &str, compose_hash_hex: &str) -> Result<()> {
+    let mr_config_id = mr_config_id.to_ascii_lowercase();
+    if mr_config_id.len() != 96 || !mr_config_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("quote MRCONFIGID is not 48 bytes of hex"));
+    }
+    match &mr_config_id[..2] {
+        "01" => {
+            if mr_config_id != format!("01{compose_hash_hex}{}", "0".repeat(30)) {
+                return Err(invalid(
+                    "quote MRCONFIGID does not bind the replayed compose-hash",
+                ));
+            }
+            Ok(())
+        }
+        "02" | "03" if mr_config_id[66..].bytes().all(|b| b == b'0') => Ok(()),
+        "02" | "03" => Err(invalid(
+            "quote MRCONFIGID has non-zero padding after its digest",
+        )),
+        "00" if mr_config_id.bytes().all(|b| b == b'0') => Ok(()),
+        version => Err(invalid(&format!(
+            "quote MRCONFIGID has unsupported dstack layout version 0x{version}"
+        ))),
+    }
+}
+
 pub fn redpill_aci_tee_measurement(
     provider_model: &str,
     gateway: &VerifiedTdxQuote,
@@ -228,6 +272,16 @@ pub fn verify_redpill_aci_capture(
             != format!("sha256:{gateway_compose_hash}")
     {
         return Err(invalid("app compose does not match replayed compose-hash"));
+    }
+    // dstack's default layout also writes the compose hash into MRCONFIGID, a
+    // quote field set at TD build time. Where that layout is used, require it
+    // to agree with the event-log replay, so the two measurements of the app
+    // definition cannot diverge.
+    for (quote, compose_hash) in [
+        (&gateway, &gateway_compose_hash),
+        (&model_quote, &model_compose_hash),
+    ] {
+        check_dstack_mr_config_id(&quote.mr_config_id, compose_hash)?;
     }
     if field(report, "/api_version")? != "aci/1" || field(report, "/attestation/tee_type")? != "tdx"
     {
@@ -421,7 +475,7 @@ mod tests {
             Ok(VerifiedTdxQuote {
                 tee_measurement: "test".into(),
                 mr_td: "td".into(),
-                mr_config_id: "config".into(),
+                mr_config_id: bytes[232..280].iter().map(|b| format!("{b:02x}")).collect(),
                 rtmr0: "0".into(),
                 rtmr1: "1".into(),
                 rtmr2: "2".into(),
@@ -514,6 +568,93 @@ mod tests {
         changed.gateway_report["attestation"]["evidence"]["quote"] = quote.into();
         changed
     }
+    #[test]
+    fn quote_mr_config_id_must_bind_the_replayed_compose_hash() {
+        let capture = fixture();
+        assert!(check(&capture, false, false).is_ok());
+
+        // MRCONFIGID occupies quote bytes 232..280: a 0x01 tag, the compose
+        // hash, then zero padding. Change one hash nibble on each side.
+        let mut gateway = capture.clone();
+        let mut quote = gateway.gateway_report["attestation"]["evidence"]["quote"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let flipped = if &quote[466..467] == "0" { "1" } else { "0" };
+        quote.replace_range(466..467, flipped);
+        gateway.gateway_report["attestation"]["evidence"]["quote"] = quote.into();
+        let error = check(&gateway, false, false).unwrap_err().to_string();
+        assert!(error.contains("MRCONFIGID"), "{error}");
+
+        let model = model_capture_with_evidence(&capture, |evidence| {
+            let mut quote = evidence["intel_quote"].as_str().unwrap().to_owned();
+            let flipped = if &quote[466..467] == "0" { "1" } else { "0" };
+            quote.replace_range(466..467, flipped);
+            evidence["intel_quote"] = quote.into();
+        });
+        let error = check(&model, false, false).unwrap_err().to_string();
+        assert!(error.contains("MRCONFIGID"), "{error}");
+    }
+
+    #[test]
+    fn mr_config_id_layouts_other_than_v1_are_not_compared() {
+        let compose = "ab".repeat(32);
+        let v1 = format!("01{compose}{}", "0".repeat(30));
+        assert!(check_dstack_mr_config_id(&v1, &compose).is_ok());
+        assert!(check_dstack_mr_config_id(&v1.to_uppercase(), &compose).is_ok());
+        // V1 with a different hash, or with non-zero padding.
+        let other = format!("01{}{}", "cd".repeat(32), "0".repeat(30));
+        assert!(check_dstack_mr_config_id(&other, &compose).is_err());
+        let padded = format!("01{compose}{}1", "0".repeat(29));
+        assert!(check_dstack_mr_config_id(&padded, &compose).is_err());
+        // Unset, V2 (keccak over the key provider) and V3 (host document)
+        // are not recomputed here and are left to the measurement pin.
+        assert!(check_dstack_mr_config_id(&"0".repeat(96), &compose).is_ok());
+        for version in ["02", "03"] {
+            let value = format!("{version}{}{}", "ef".repeat(32), "0".repeat(30));
+            assert!(check_dstack_mr_config_id(&value, &compose).is_ok());
+            // Every dstack layout is a 32-byte digest and zero padding.
+            let unpadded = format!("{version}{}", "ef".repeat(47));
+            assert!(check_dstack_mr_config_id(&unpadded, &compose).is_err());
+        }
+        // Anything else is not a layout dstack writes.
+        for value in [
+            format!("04{compose}{}", "0".repeat(30)),
+            format!("00{compose}{}", "0".repeat(30)),
+            format!("ff{}", "0".repeat(94)),
+            "01".to_owned(),
+            format!("zz{}", "0".repeat(94)),
+        ] {
+            let error = check_dstack_mr_config_id(&value, &compose)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("MRCONFIGID"), "{value}: {error}");
+        }
+        let error = check_dstack_mr_config_id(&format!("04{}", "0".repeat(94)), &compose)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("version 0x04"), "{error}");
+    }
+
+    #[test]
+    fn captured_composes_pin_every_service_image() {
+        let capture = fixture();
+        let gateway = field(&capture.gateway_report, "/attestation/evidence/app_compose").unwrap();
+        let images = crate::parse_dstack_workload_images(gateway).unwrap();
+        assert_eq!(images.len(), 5);
+        assert!(images.iter().all(crate::WorkloadImage::is_digest_pinned));
+
+        // The model compose assigns images through YAML anchors.
+        let tcb_info: Value = match &model_evidence(&capture)["info"]["tcb_info"] {
+            Value::String(encoded) => serde_json::from_str(encoded).unwrap(),
+            value => value.clone(),
+        };
+        let images =
+            crate::parse_dstack_workload_images(tcb_info["app_compose"].as_str().unwrap()).unwrap();
+        assert_eq!(images.len(), 9);
+        assert!(images.iter().all(crate::WorkloadImage::is_digest_pinned));
+    }
+
     fn model_evidence(capture: &RedpillAciLiveEvidence) -> Value {
         let encoded = field(&capture.session, "/evidence/data")
             .unwrap()

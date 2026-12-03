@@ -258,8 +258,27 @@ fn verify_chain(leaf: &Certificate, time: i64, root: &Value) -> Result<Vec<u8>> 
     Err(invalid("no trusted Fulcio certificate chain"))
 }
 
+/// What a verified Tinfoil release signs that the SDK pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TinfoilSignedRelease {
+    /// The SNP launch measurement, lowercase hex.
+    pub snp_measurement: String,
+    /// SHA-256 of the release's deployment config, lowercase hex: the value
+    /// a newer CVM image expects in HOST_DATA or MRCONFIGID.
+    pub config_sha256: String,
+}
+
 /// Verify a Sigstore bundle offline and return its signed SNP measurement.
 pub fn verify_tinfoil_sigstore_bundle(bundle: &Value, repo: &str, digest: &str) -> Result<String> {
+    verify_tinfoil_sigstore_release(bundle, repo, digest).map(|release| release.snp_measurement)
+}
+
+/// Verify a Sigstore bundle offline and return the release it signs.
+pub fn verify_tinfoil_sigstore_release(
+    bundle: &Value,
+    repo: &str,
+    digest: &str,
+) -> Result<TinfoilSignedRelease> {
     if bundle["mediaType"].as_str() != Some("application/vnd.dev.sigstore.bundle.v0.3+json") {
         return Err(invalid("unsupported bundle media type"));
     }
@@ -327,12 +346,13 @@ pub fn verify_tinfoil_sigstore_bundle(bundle: &Value, repo: &str, digest: &str) 
     }) {
         return Err(invalid("artifact digest mismatch"));
     }
-    signed_release_measurement(&statement["predicate"])
+    signed_release(&statement["predicate"], repo)
 }
 
-/// Read the SNP measurement from a signed release predicate, refusing a
-/// release whose deployment configuration enables a router override.
-fn signed_release_measurement(predicate: &Value) -> Result<String> {
+/// Read the SNP measurement and config hash from a signed release predicate,
+/// refusing a release whose deployment configuration enables a router
+/// override.
+fn signed_release(predicate: &Value, repo: &str) -> Result<TinfoilSignedRelease> {
     for name in ["rtmr1", "rtmr2"] {
         if !predicate["tdx_measurement"][name].is_string() {
             return Err(invalid("invalid TDX measurement"));
@@ -350,7 +370,16 @@ fn signed_release_measurement(predicate: &Value) -> Result<String> {
         .as_str()
         .ok_or_else(|| invalid("signed release carries no kernel command line"))?;
     crate::verify_tinfoil_deployment_config(&config, cmdline)?;
-    Ok(measurement.to_ascii_lowercase())
+    crate::verify_tinfoil_upstream_image(&config, repo)?;
+    Ok(TinfoilSignedRelease {
+        snp_measurement: measurement.to_ascii_lowercase(),
+        config_sha256: crate::tinfoil_config::config_digest(&config),
+    })
+}
+
+#[cfg(test)]
+fn signed_release_measurement(predicate: &Value, repo: &str) -> Result<String> {
+    signed_release(predicate, repo).map(|release| release.snp_measurement)
 }
 
 /// Bind a signed SNP release measurement to an already verified hardware quote.
@@ -410,6 +439,15 @@ mod tests {
             verify_tinfoil_sigstore_bundle(&good, REPO, DIGEST).unwrap(),
             MEASUREMENT
         );
+        // The config hash is the one the signed command line names.
+        assert_eq!(
+            verify_tinfoil_sigstore_release(&good, REPO, DIGEST).unwrap(),
+            TinfoilSignedRelease {
+                snp_measurement: MEASUREMENT.into(),
+                config_sha256: "47f8fc8130e2c1c4f770eb9b1665a4f3784bb14d0e6c5e72f64b1d23c7f50ef7"
+                    .into(),
+            }
+        );
         assert!(verify_tinfoil_sigstore_bundle(&good, "attacker/repo", DIGEST).is_err());
         assert!(verify_tinfoil_sigstore_bundle(&good, REPO, &"0".repeat(64)).is_err());
         for pointer in [
@@ -437,19 +475,35 @@ mod tests {
     }
 
     #[test]
-    fn signed_release_must_carry_a_measured_override_free_config() {
+    fn signed_release_must_carry_an_override_free_config_for_its_repository() {
         let good = signed_predicate();
-        assert_eq!(signed_release_measurement(&good).unwrap(), MEASUREMENT);
+        assert_eq!(
+            signed_release_measurement(&good, REPO).unwrap(),
+            MEASUREMENT
+        );
+
+        // The real config's upstream container is the released router; under
+        // another repository's identity the same predicate is refused.
+        let error = signed_release_measurement(&good, "tinfoilsh/confidential-safeguards")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not run a digest-pinned image"),
+            "{error}"
+        );
 
         for field in ["config", "cmdline"] {
             let mut bad = good.clone();
             bad.as_object_mut().unwrap().remove(field);
-            assert!(signed_release_measurement(&bad).is_err(), "missing {field}");
+            assert!(
+                signed_release_measurement(&bad, REPO).is_err(),
+                "missing {field}"
+            );
         }
-        // A config other than the one the measured command line names.
+        // A config other than the one the signed command line names.
         let mut swapped = good.clone();
         swapped["config"] = Value::String(STANDARD.encode("containers: []\n"));
-        assert!(signed_release_measurement(&swapped).is_err());
+        assert!(signed_release_measurement(&swapped, REPO).is_err());
 
         // The real router config with the model-map override switched on,
         // under a command line that names it.
@@ -467,7 +521,9 @@ mod tests {
             "readonly=on tinfoil-config-hash={}",
             digest.trim_start_matches("sha256:")
         ));
-        let error = signed_release_measurement(&bad).unwrap_err().to_string();
+        let error = signed_release_measurement(&bad, REPO)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("sets INIT_CONFIG_URL"), "{error}");
     }
 

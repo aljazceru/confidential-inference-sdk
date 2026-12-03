@@ -12,6 +12,7 @@ mod evidence;
 mod gpu;
 mod policy;
 mod ppq;
+mod privatemode;
 mod redpill;
 mod reference_values;
 mod sev_snp;
@@ -45,9 +46,10 @@ pub use evidence::{
     TinfoilLiveCaptureEvidence, TinfoilTlsEvidence, WorkloadImage,
 };
 pub use gpu::{
-    verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
+    nras_token_key_id, verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
     GpuAttestationVerifier, NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier,
-    VerifiedGpuAttestation, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION, NVIDIA_NRAS_ISSUER,
+    VerifiedGpuAttestation, VerifiedNvidiaGpu, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION,
+    NVIDIA_NRAS_ISSUER,
 };
 pub use policy::{
     BoundDataRequirement, ChannelBindingRequirement, CpuTeeKind, CpuTeeRequirement,
@@ -56,6 +58,10 @@ pub use policy::{
     StaleVerdictPolicy, VerificationPolicy,
 };
 pub use ppq::{parse_ppq_ehbp_evidence, verify_ppq_ehbp_quote, ParsedPpqEvidence};
+pub use privatemode::{
+    verify_privatemode_attestation, verify_privatemode_attestation_at,
+    PrivatemodeAttestationRequest, VerifiedPrivatemodeAttestation,
+};
 pub use redpill::{
     redpill_aci_jcs_digest, redpill_aci_quote_bytes, redpill_aci_tee_measurement,
     verify_redpill_aci_capture, verify_redpill_aci_signature, VerifiedRedpillAciCapture,
@@ -65,7 +71,9 @@ pub use reference_values::{
     ReferenceValuesPayload, ReferenceValuesPin, RouteReference,
 };
 pub use sev_snp::{
-    verify_tinfoil_quote_with_vcek, verify_tinfoil_quote_with_vcek_at, SevSnpTinfoilQuoteVerifier,
+    verify_genoa_crl_at, verify_genoa_crl_window_at, verify_tinfoil_quote_with_vcek,
+    verify_tinfoil_quote_with_vcek_and_crl, verify_tinfoil_quote_with_vcek_and_crl_at,
+    verify_tinfoil_quote_with_vcek_at, SevSnpTinfoilQuoteVerifier,
 };
 pub use signature::{
     bundled_fixture_signing_keys, verify_artifact_signature_with_keys, ArtifactSignature,
@@ -75,7 +83,10 @@ pub use signature::{
     DEMO_SIGNING_PUBLIC_KEY_BASE64URL, PHASE2_FIXTURE_SIGNING_KEY_ID,
     PHASE2_FIXTURE_SIGNING_PUBLIC_KEY_BASE64URL,
 };
-pub use sigstore::{verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle};
+pub use sigstore::{
+    verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle,
+    verify_tinfoil_sigstore_release, TinfoilSignedRelease,
+};
 pub use tcb::{
     verify_dstack_tcb_compose_hash, DstackTcbInfo, TcbComposeHashBinding, TdxQuoteMeasurements,
 };
@@ -89,7 +100,9 @@ pub use tinfoil::{
     TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, VerifiedTdxQuote, VerifiedTinfoilQuote,
     TINFOIL_SEV_SNP_GUEST_V2_FORMAT, TINFOIL_TDX_GUEST_V2_FORMAT,
 };
-pub use tinfoil_config::verify_tinfoil_deployment_config;
+pub use tinfoil_config::{
+    tinfoil_launch_config_accepted, verify_tinfoil_deployment_config, verify_tinfoil_upstream_image,
+};
 pub use tls::{
     certificate_spki_sha256_hex, certificate_validity_epoch_millis,
     verify_certificate_spki_report_data_binding, verify_tls_spki_report_data_binding,

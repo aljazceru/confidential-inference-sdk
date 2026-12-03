@@ -7,12 +7,12 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use confidential_inference_attestation::{
-    format_utc_timestamp_millis, redpill_aci_quote_bytes, sha256_digest,
-    verify_redpill_aci_capture, AliasConfidence, BoundDataRequirement, ChannelBindingKind,
-    CpuTeeKind, CpuTeeRequirement, FreshnessClass, GpuTeeKind, GpuTeeRequirement,
-    ProviderReference, RedpillAciLiveEvidence, ReferenceValuesEnvelope, ReferenceValuesPayload,
-    ResponseIntegrityRequirement, RouteReference, TrustTier, TrustedSigningKey, VerificationPolicy,
-    VerifiedRedpillAciCapture,
+    format_utc_timestamp_millis, parse_dstack_workload_images, redpill_aci_quote_bytes,
+    sha256_digest, verify_redpill_aci_capture, AliasConfidence, BoundDataRequirement,
+    ChannelBindingKind, CpuTeeKind, CpuTeeRequirement, FreshnessClass, GpuTeeKind,
+    GpuTeeRequirement, ProviderReference, RedpillAciLiveEvidence, ReferenceValuesEnvelope,
+    ReferenceValuesPayload, ResponseIntegrityRequirement, RouteReference, TrustTier,
+    TrustedSigningKey, VerificationPolicy, VerifiedRedpillAciCapture,
 };
 use confidential_inference_openai::ChatMessage;
 use confidential_inference_providers::{
@@ -217,6 +217,18 @@ fn enforce_compose_policy(
             }
         }
     }
+    // A pinned compose hash fixes the running code only if every service
+    // image is itself fixed. The message names services, never values.
+    match parse_dstack_workload_images(&raw) {
+        Ok(_) if parsed.get("docker_compose_file").is_none() => {
+            offenders.push("docker_compose_file is missing".into());
+        }
+        Ok(images) if images.is_empty() => {
+            offenders.push("docker_compose_file declares no services".into());
+        }
+        Ok(_) => {}
+        Err(error) => offenders.push(format!("docker_compose_file: {error}")),
+    }
     let script = match parsed.get("pre_launch_script") {
         Some(value) => value
             .as_str()
@@ -316,6 +328,7 @@ pub(crate) async fn pin(
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                accepted_tinfoil_config_sha256: None,
                 canonical_model: canonical.clone(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -485,8 +498,53 @@ mod tests {
 
     #[test]
     fn compose_policy_accepts_clean_compose() {
-        let raw = r##"{"allowed_envs":["MODEL_TOKEN"],"pre_launch_script":"#!/bin/sh\ntrue\n"}"##;
-        enforce_compose_policy("model", &compose(raw), &compose_hash(raw)).unwrap();
+        let raw = app_compose(PINNED_SERVICE);
+        enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw)).unwrap();
+    }
+
+    const PINNED_SERVICE: &str = concat!(
+        "services:\n  worker:\n    image: example/worker@sha256:",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+    );
+
+    fn app_compose(docker_compose_file: &str) -> String {
+        serde_json::json!({
+            "allowed_envs": ["MODEL_TOKEN"],
+            "pre_launch_script": "#!/bin/sh\ntrue\n",
+            "docker_compose_file": docker_compose_file,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn compose_policy_rejects_images_the_compose_hash_does_not_fix() {
+        for (docker_compose_file, needle) in [
+            (
+                "services:\n  worker:\n    image: example/worker:latest\n".to_owned(),
+                "not pinned",
+            ),
+            ("services: {}\n".to_owned(), "declares no services"),
+            (
+                format!("include: [other.yml]\n{PINNED_SERVICE}"),
+                "uses include",
+            ),
+            (
+                format!("{PINNED_SERVICE}    extends: base\n"),
+                "uses extends",
+            ),
+        ] {
+            let raw = app_compose(&docker_compose_file);
+            let error = enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("docker_compose_file"), "{error}");
+            assert!(error.contains(needle), "{error}");
+        }
+        let raw = r#"{"allowed_envs":[]}"#;
+        let error = enforce_compose_policy("model", &compose(raw), &compose_hash(raw))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("docker_compose_file is missing"), "{error}");
     }
 
     #[test]
@@ -557,11 +615,11 @@ mod tests {
 
     #[test]
     fn compose_policy_accepts_tcb_info_string_shape() {
-        let raw = r#"{"allowed_envs":[],"docker_compose_file":"services: {}"}"#;
+        let raw = app_compose(PINNED_SERVICE);
         let tcb_info = serde_json::json!({"app_compose": raw});
         let tcb_info_str = serde_json::Value::String(tcb_info.to_string());
         let parsed = as_compose_value(&tcb_info_str).unwrap();
         let app_compose = parsed.get("app_compose").unwrap();
-        enforce_compose_policy("model", app_compose, &compose_hash(raw)).unwrap();
+        enforce_compose_policy("model", app_compose, &compose_hash(&raw)).unwrap();
     }
 }

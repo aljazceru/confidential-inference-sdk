@@ -46,8 +46,9 @@ async fn verified_capture(
     provider: &PpqPrivateHttpProvider,
     route: &RouteDefinition,
     tdx_resolver: &DcapTdxCollateralResolver,
+    snp_resolver: &AmdKdsSevSnpVcekResolver,
     latest_digest: &str,
-) -> Result<(VerifiedTinfoilQuote, String), Box<dyn Error>> {
+) -> Result<(VerifiedTinfoilQuote, String, String), Box<dyn Error>> {
     let policy_digest = "sha256:operator-pin-capture";
     let raw = provider
         .fetch_evidence(
@@ -81,12 +82,14 @@ async fn verified_capture(
     let sigstore = bundle
         .get("sigstoreBundle")
         .ok_or("PPQ Sigstore bundle missing")?;
-    let release_measurement =
-        verify_tinfoil_sigstore_bundle(sigstore, TINFOIL_SIGSTORE_REPO, &digest)?;
+    let release = verify_tinfoil_sigstore_release(sigstore, TINFOIL_SIGSTORE_REPO, &digest)?;
+    let release_measurement = release.snp_measurement;
     let parsed = parse_ppq_ehbp_evidence(&capture)?;
     let quote = match parsed.format {
         TinfoilAttestationFormat::SevSnpGuestV2 => {
-            let verifier = SevSnpTinfoilQuoteVerifier::new(parsed.vcek.clone());
+            // The bundle supplies its own VCEK; revocation comes from AMD.
+            let crl = snp_resolver.resolve_crl("Genoa").await?;
+            let verifier = SevSnpTinfoilQuoteVerifier::with_crl(parsed.vcek.clone(), crl);
             verify_ppq_ehbp_quote(&capture, &parsed, &verifier)?
         }
         TinfoilAttestationFormat::TdxGuestV2 => {
@@ -95,8 +98,9 @@ async fn verified_capture(
         }
     };
     verify_tinfoil_release_measurement(&release_measurement, &quote)?;
+    crate::require_release_launch_config(&quote, &release.config_sha256)?;
     println!("Sigstore verified: repo={TINFOIL_SIGSTORE_REPO} digest=sha256:{digest} measurement={release_measurement}");
-    Ok((quote, digest))
+    Ok((quote, digest, release.config_sha256))
 }
 
 pub(crate) async fn pin(
@@ -132,6 +136,7 @@ pub(crate) async fn pin(
     }
     let provider = PpqPrivateHttpProvider::new(routes.clone(), api_key.clone())?;
     let tdx_resolver = DcapTdxCollateralResolver::with_phala_pccs()?;
+    let snp_resolver = AmdKdsSevSnpVcekResolver::new()?;
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
     let version = format!("operator-pin-{now_ms}");
@@ -142,10 +147,22 @@ pub(crate) async fn pin(
     let mut valid_until_ms = u64::MAX;
 
     for ((_, canonical_model), route) in models.iter().zip(&routes) {
-        let (first, first_digest) =
-            verified_capture(&provider, route, &tdx_resolver, &latest_digest).await?;
-        let (second, second_digest) =
-            verified_capture(&provider, route, &tdx_resolver, &latest_digest).await?;
+        let (first, first_digest, release_config_sha256) = verified_capture(
+            &provider,
+            route,
+            &tdx_resolver,
+            &snp_resolver,
+            &latest_digest,
+        )
+        .await?;
+        let (second, second_digest, _) = verified_capture(
+            &provider,
+            route,
+            &tdx_resolver,
+            &snp_resolver,
+            &latest_digest,
+        )
+        .await?;
         if first_digest != second_digest
             || release_digest
                 .as_ref()
@@ -175,6 +192,8 @@ pub(crate) async fn pin(
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
+                // Equal digests mean both captures name the same release.
+                accepted_tinfoil_config_sha256: Some(release_config_sha256),
                 canonical_model: canonical_model.clone(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),

@@ -1,3 +1,4 @@
+use confidential_inference_attestation::VerifiedPrivatemodeAttestation;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -21,6 +22,11 @@ pub struct PrivatemodeContrastImageSummary {
 pub struct PrivatemodeContrastActiveEvidence {
     pub manifest_bytes: Vec<u8>,
     pub initdata_texts: Vec<String>,
+    /// The caller's own statement that some other component verified the
+    /// Coordinator. Nothing here checks it, and `initdata_texts` are not bound
+    /// to the manifest. Prefer
+    /// [`verify_privatemode_contrast_attested_evidence`], which takes an
+    /// attestation this SDK verified.
     pub coordinator_attestation_verified: bool,
     pub local_proxy_model_path: Option<String>,
     pub expected_model_path: Option<String>,
@@ -136,6 +142,91 @@ pub fn verify_privatemode_contrast_active_evidence(
         "Privatemode Contrast local proxy model path was not confirmed",
     )?;
 
+    if local_proxy_model_path != expected_model_path {
+        return Err(ProviderError::Compatibility(
+            "Privatemode Contrast local proxy model path mismatch".into(),
+        ));
+    }
+
+    Ok(PrivatemodeContrastActiveVerification {
+        manifest,
+        images,
+        model_path: local_proxy_model_path.to_owned(),
+    })
+}
+
+/// Evaluate a Privatemode deployment from a Coordinator attestation this SDK
+/// verified, instead of from caller-asserted evidence.
+///
+/// The manifest is the one the attestation pinned and the SEV-SNP report
+/// committed to, and the workload image references are read from policy
+/// documents that hash to that manifest's `Policies` keys, so neither can be
+/// substituted by the caller. Every policy the active manifest names must be
+/// in the attestation; one that was not served fails the evaluation.
+///
+/// The image check covers the container images a policy names in its CRI
+/// `io.kubernetes.cri.image-name` annotations. It does not cover images a
+/// policy lets the guest pull by other means: Privatemode's policies name
+/// the pause image in `image_guest_pull` storage sources and
+/// `pause_container_image` by tag, without a digest, and that reference is
+/// not examined. "Images verified" therefore means every workload container
+/// image is digest-pinned, not every image the policy admits. The model path comparison is still between two
+/// caller-supplied values: the attestation proves the deployment, not which
+/// model a local proxy session reaches.
+pub fn verify_privatemode_contrast_attested_evidence(
+    attestation: &VerifiedPrivatemodeAttestation,
+    local_proxy_model_path: Option<&str>,
+    expected_model_path: Option<&str>,
+) -> Result<PrivatemodeContrastActiveVerification> {
+    attested_evidence(
+        attestation.manifest(),
+        attestation.active_policy_sha256s(),
+        attestation.policies(),
+        local_proxy_model_path,
+        expected_model_path,
+    )
+}
+
+fn attested_evidence(
+    manifest: &[u8],
+    active_policy_sha256s: &std::collections::BTreeSet<String>,
+    served_policies: &std::collections::BTreeMap<String, Vec<u8>>,
+    local_proxy_model_path: Option<&str>,
+    expected_model_path: Option<&str>,
+) -> Result<PrivatemodeContrastActiveVerification> {
+    let manifest = summarize_privatemode_contrast_manifest_bytes(manifest)?;
+    require_privatemode_contrast_manifest_active(&manifest)?;
+
+    // The image check must look at every policy of the active manifest. A
+    // Coordinator may serve any subset, and policies of superseded manifests
+    // beside them, so each active key has to be present and nothing else is
+    // read.
+    let policies = active_policy_sha256s
+        .iter()
+        .map(|digest| {
+            served_policies
+                .get(digest)
+                .map(|policy| String::from_utf8_lossy(policy))
+                .ok_or_else(|| {
+                    ProviderError::Compatibility(format!(
+                        "Privatemode attestation does not carry policy {digest} of the active manifest, so its images cannot be checked"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let images = summarize_privatemode_contrast_initdata_texts(
+        policies.iter().map(|policy| policy.as_ref()),
+    );
+    require_privatemode_contrast_images_verified(&images)?;
+
+    let expected_model_path = required_model_path(
+        expected_model_path,
+        "Privatemode Contrast expected model path was not configured",
+    )?;
+    let local_proxy_model_path = required_model_path(
+        local_proxy_model_path,
+        "Privatemode Contrast local proxy model path was not confirmed",
+    )?;
     if local_proxy_model_path != expected_model_path {
         return Err(ProviderError::Compatibility(
             "Privatemode Contrast local proxy model path mismatch".into(),
@@ -369,6 +460,102 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The real Coordinator attestation under fixtures/evidence/privatemode,
+    // verified at its capture time.
+    fn verified_attestation() -> VerifiedPrivatemodeAttestation {
+        use base64::Engine;
+        let document =
+            include_bytes!("../../../fixtures/evidence/privatemode/attestation-document.json");
+        let request: Value = serde_json::from_slice(include_bytes!(
+            "../../../fixtures/evidence/privatemode/attest-request.json"
+        ))
+        .unwrap();
+        let nonce = base64::engine::general_purpose::STANDARD
+            .decode(request["Nonce"].as_str().unwrap())
+            .unwrap();
+        let parsed: Value = serde_json::from_slice(document).unwrap();
+        let manifest = base64::engine::general_purpose::STANDARD
+            .decode(parsed["manifests"][0].as_str().unwrap())
+            .unwrap();
+        confidential_inference_attestation::verify_privatemode_attestation_at(
+            &confidential_inference_attestation::PrivatemodeAttestationRequest {
+                attestation_document: document,
+                nonce: &nonce,
+                expected_manifest_sha256: &sha256_hex(&manifest),
+            },
+            1_789_717_200_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn attested_evidence_requires_every_active_policy_and_checks_their_images() {
+        let attestation = verified_attestation();
+        // The checked-in capture carries one of the manifest's nine policies
+        // (see fixtures/README.md), so the image check cannot cover the
+        // deployment and the evaluation is refused.
+        let error = verify_privatemode_contrast_attested_evidence(
+            &attestation,
+            Some("/v1/models/a"),
+            Some("/v1/models/a"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("of the active manifest"), "{error}");
+
+        // With every active policy present the evaluation runs. The capture
+        // cannot show that through the public function, so the success path
+        // is exercised on the private evaluation with the active set narrowed
+        // to the policy the capture does carry.
+        let coordinator: std::collections::BTreeSet<String> =
+            [attestation.coordinator_policy_sha256().to_owned()].into();
+        let evaluate = |active: &std::collections::BTreeSet<String>,
+                        served: &std::collections::BTreeMap<String, Vec<u8>>,
+                        local,
+                        expected| {
+            attested_evidence(attestation.manifest(), active, served, local, expected)
+        };
+        let verified = evaluate(
+            &coordinator,
+            attestation.policies(),
+            Some("/v1/models/a"),
+            Some("/v1/models/a"),
+        )
+        .unwrap();
+        assert_eq!(
+            verified.manifest.manifest_sha256,
+            attestation.manifest_sha256()
+        );
+        assert_eq!(verified.images.images_verified, Some(true));
+        assert!(!verified.images.image_refs.is_empty());
+        assert_eq!(verified.model_path, "/v1/models/a");
+
+        for (local, expected) in [
+            (Some("/v1/models/a"), Some("/v1/models/b")),
+            (None, Some("/v1/models/a")),
+            (Some("/v1/models/a"), None),
+        ] {
+            assert!(evaluate(&coordinator, attestation.policies(), local, expected).is_err());
+        }
+
+        // A served policy of a superseded manifest is not read: an unpinned
+        // image in it does not fail the active deployment.
+        let unpinned = br#""io.kubernetes.cri.image-name": "ghcr.io/example/app:latest""#;
+        let mut served = attestation.policies().clone();
+        served.insert("aa".repeat(32), unpinned.to_vec());
+        assert!(evaluate(
+            &coordinator,
+            &served,
+            Some("/v1/models/a"),
+            Some("/v1/models/a")
+        )
+        .is_ok());
+        // The same policy as part of the active manifest does.
+        let mut active = coordinator.clone();
+        active.insert("aa".repeat(32));
+        assert!(evaluate(&active, &served, Some("/v1/models/a"), Some("/v1/models/a")).is_err());
+    }
     use serde::Deserialize;
 
     const MODEL_PATH: &str = "privatemode/models/llama-3.1-8b";
