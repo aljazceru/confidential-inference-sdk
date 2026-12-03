@@ -32,6 +32,22 @@ JSON check set, and existing test expectations. That is acceptable because
   that has no `containers` section. The router admits model enclaves from its
   built-in model map; either variable replaces or bypasses that map, so a
   release setting one was previously pinned without notice.
+#### PPQ evidence must name the enclave key the router is serving
+
+- `PpqPrivateHttpProvider::fetch_evidence` now handshakes with the `domain`
+  named in PPQ's bundle (WebPKI-validated) and requires the certificate
+  served there to carry the same public key as the bundle's attested enclave
+  certificate. PPQ's bundle has no verifier nonce, so a bundle for a retired
+  enclave with a still-pinned measurement was previously accepted. On a
+  mismatch the bundle is fetched once more, to allow for a rotation between
+  PPQ's cached bundle and the handshake, and then refused. A SEV-SNP bundle
+  is verified against the pinned AMD roots before the handshake, so a bundle
+  that does not verify cannot make the SDK connect to the host it names.
+- The bundle's `domain` must be a bare DNS name; anything that could carry a
+  port, path or credentials into the probe URL is refused.
+- Fetching PPQ evidence now needs HTTPS egress to the bundle's `domain`
+  (today `inference.tinfoil.sh`) as well as to PPQ's own endpoints. A
+  mismatch is reported as a retryable outage.
 #### TDX quotes with unexpected TD attributes or XFAM bits are refused
 
 - The TDX verifier now refuses a quote whose TDATTRIBUTES set any bit other

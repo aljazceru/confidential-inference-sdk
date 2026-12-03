@@ -151,6 +151,43 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## PPQ bundle liveness
+
+PPQ serves a session bundle with no verifier nonce, so the bundle alone does
+not show that the enclave it attests is still in service. When fetching
+evidence, the PPQ adapter makes a WebPKI-validated TLS handshake with the
+`domain` the bundle names and requires the certificate served there to carry
+the same public key (SPKI SHA-256) as the bundle's enclave certificate, which
+the quote's report data binds. A bundle for a retired enclave is refused even
+when its measurement is still pinned.
+
+PPQ caches its bundle, so the first fetch can predate a router key rotation:
+on a mismatch the adapter fetches the bundle once more and then fails. The
+`domain` must be a bare DNS name; IP literals in any spelling are refused.
+
+This check assumes one enclave key answers at `domain` at a time. If PPQ
+served that name from several enclaves with distinct keys, the handshake could
+reach an instance other than the bundle's. The refusal is therefore reported
+as a retryable outage, so the SDK may retry or fail over, not as a verdict
+against the provider.
+
+Fetching PPQ evidence needs HTTPS egress (port 443) to the bundle's `domain`,
+today `inference.tinfoil.sh`, in addition to the route's API and evidence
+endpoints. A deployment with an egress allowlist must include it. The
+handshake also discloses the SDK host's address to that host.
+
+The handshake is made only after the bundle has been authenticated as far as
+that is possible offline. A SEV-SNP bundle carries its VCEK, so the adapter
+first verifies the report against the pinned AMD roots and checks that
+`report_data` binds the enclave certificate the `domain` was matched against;
+a bundle that fails is refused without any connection to the host it names.
+A TDX bundle needs Intel collateral and is authenticated only afterwards, so
+for TDX the handshake still precedes quote verification.
+
+This is a liveness check at evidence time, enforced by the adapter. It is not
+a per-request challenge: PPQ freshness stays bounded by the session evidence,
+and request confidentiality still rests on HPKE encryption to the quote-bound
+key, not on this handshake.
 ## TDX TD attributes and XFAM
 
 After DCAP verification the TDX verifier checks two report fields that are not
