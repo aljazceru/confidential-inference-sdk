@@ -34,6 +34,10 @@ JSON check set, and existing test expectations. That is acceptable because
 
 #### Dependency integration
 
+- Upgrade DCAP QVL to `0.7.1` in the SDK and fuzz workspace and raise the
+  `Cargo.toml` requirement to it. 0.7.1 requires the TCB Info and QE Identity
+  signing certificates to be issued directly by the root CA; 0.7.0 accepted
+  any chain to the root. Review recorded in `docs/dcap-qvl-upstream-sync.md`.
 - Upgrade DCAP QVL to `0.7.0` in the SDK and fuzz workspace. Handle TDX 1.5ex
   reports and retain strict `UpToDate` checks for the platform and QE despite
   upstream TCB-status convergence changes. Add real signed 1.5ex fixtures and

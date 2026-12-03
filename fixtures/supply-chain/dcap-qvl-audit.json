@@ -1,6 +1,6 @@
 {
   "schema": "confidential-inference.dcap-qvl-audit.v1",
-  "review_date": "2026-12-02",
+  "review_date": "2026-12-03",
   "scope": "Upstream dcap-qvl dependency, review policy, lockfile, and TDX/DCAP evidence used by the SDK.",
   "upstream_sync_policy": {
     "path": "docs/dcap-qvl-upstream-sync.md",
@@ -25,7 +25,7 @@
   "crates": [
     {
       "name": "dcap-qvl",
-      "version": "0.7.0",
+      "version": "0.7.1",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
       "license": "MIT"
     },
@@ -39,7 +39,7 @@
   "audited_files": [
     {
       "path": "docs/dcap-qvl-upstream-sync.md",
-      "sha256": "1d0e875c8b79f1986f491020959aeddb69338f170a1b24d3d43a9b08b22b4123",
+      "sha256": "855e11ff90bbb939cc75cf70841b55fec97621fd0016ce582023ce7ff81624eb",
       "reason": "Checked-in upstream review and production release policy."
     },
     {
@@ -74,7 +74,7 @@
     },
     {
       "path": "Cargo.lock",
-      "sha256": "8b2491e37b7949cd8e08c4b2a422f266b39e0d4797b03c7cfd62f925f05b5377",
+      "sha256": "21fc13c4f11a6bc017eafcd938e5217dfd42d24a2f21bea03900c1193ebaa2eb",
       "reason": "Exact upstream dependency resolution used by release verification."
     }
   ],
@@ -86,23 +86,23 @@
     },
     {
       "path": "crates/confidential-inference-attestation/Cargo.toml",
-      "value": "dcap-qvl = { version = \"0.7.0\", default-features = false, features = [\"std\", \"ring\", \"default-x509\"] }",
+      "value": "dcap-qvl = { version = \"0.7.1\", default-features = false, features = [\"std\", \"ring\", \"default-x509\"] }",
       "reason": "Offline verification uses upstream QVL with explicit ring feature selection."
     },
     {
       "path": "crates/confidential-inference-providers/Cargo.toml",
-      "value": "dcap-qvl = { version = \"0.7.0\", default-features = false, features = [\"std\", \"ring\", \"default-x509\", \"report\"] }",
+      "value": "dcap-qvl = { version = \"0.7.1\", default-features = false, features = [\"std\", \"ring\", \"default-x509\", \"report\"] }",
       "reason": "The provider collateral client adds only the reviewed report feature."
     },
     {
       "path": "Cargo.lock",
-      "value": "name = \"dcap-qvl\"\nversion = \"0.7.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"",
+      "value": "name = \"dcap-qvl\"\nversion = \"0.7.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"",
       "reason": "The lockfile resolves the reviewed upstream registry package."
     },
     {
       "path": "Cargo.lock",
       "value": "name = \"dcap-qvl-webpki\"\nversion = \"0.103.15+dcap.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"",
-      "reason": "The lockfile resolves the webpki fork pinned by upstream dcap-qvl 0.7.0."
+      "reason": "The lockfile resolves the webpki fork pinned by upstream dcap-qvl 0.7.1."
     }
   ],
   "forbidden_substrings": [
