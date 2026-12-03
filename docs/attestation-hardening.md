@@ -147,6 +147,39 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## TDX TD attributes and XFAM
+
+After DCAP verification the TDX verifier checks two report fields that are not
+part of the pinned measurement, so a host cannot change them under an
+unchanged workload:
+
+- TDATTRIBUTES may set only SEPT_VE_DISABLE (bit 28). Debug, supervisor
+  protection keys (30), Key Locker (31), performance monitoring (63) and every
+  other bit are refused. That includes two protection features, ICSSD (16)
+  and LASS (27): a TD that enables either is refused until the allowed set is
+  extended.
+- XFAM may enable any subset of x87, SSE and AVX (bits 0-2), AVX-512 state
+  (5-7), PKRU (9) and AMX (17-18). Any other bit is refused.
+
+Both sets are compiled in. They were derived from the three TDX quotes in this
+repository: the two upstream dcap-qvl samples and one provider capture (the
+RedPill fixture). A provider that legitimately enables another feature, such
+as CET (XFAM 11-12), is refused on every request until the set is extended in
+code.
+
+The sets were compared with live providers on 2026-12-03. Every quote fit:
+
+| Source | TDX reports | TDATTRIBUTES | XFAM |
+| --- | --- | --- | --- |
+| NEAR gateway and model quotes, six models, read from the quotes | 16 | `0x10000000` | `0x602e7` |
+| Chutes instances, as listed by RedPill's ACI session index | 42 | `0x10000000` | `0x602e7` |
+| NEAR, as listed by RedPill | 3 | `0x10000000` | `0x602e7` |
+| Phala direct, as listed by RedPill | 20 | `0x10000000` | `0x602e7` (19), `0x207` (1) |
+
+The RedPill rows are fields RedPill reports for each session, not quotes this
+SDK verified. The Chutes live adapter test, which does verify the quote,
+passed on four models the same day. Tinfoil and PPQ served SEV-SNP evidence,
+so no TDX quote from either has been checked.
 ## SEV-SNP certificate revocation
 
 AMD publishes one certificate revocation list per product at
