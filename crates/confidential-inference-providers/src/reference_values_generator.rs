@@ -285,7 +285,8 @@ pub fn generate_tinfoil_live_reference_values(
         ));
     }
 
-    // The hash is pinned in one form, and only next to a capture it accepts.
+    // The hash is pinned in one form. When one is given, the capture must be
+    // consistent with it; without one, the pin accepts only a zero field.
     let release_config_sha256 = input
         .release_config_sha256
         .as_deref()

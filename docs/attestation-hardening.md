@@ -419,7 +419,7 @@ in the longer `MRCONFIGID`). `pin` applies the same test to its captures.
 The zero rule rests on Tinfoil's boot code (`cvmimage`, `tinfoil/cmd/boot`)
 as read on 2026-12-03, not on anything the SDK measures. Live router and PPQ
 enclaves reported a zero `HOST_DATA` on that date. Both served SEV-SNP
-evidence, and `pin` accepts only SEV-SNP releases, so the `MRCONFIGID` side
+evidence, and `pin` accepts only SEV-SNP captures, so the `MRCONFIGID` side
 of the rule has not been seen against a live Tinfoil TDX enclave.
 
 The 1 MiB limit bounds the configuration's bytes, not the parsed document:

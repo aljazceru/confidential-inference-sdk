@@ -3683,6 +3683,98 @@ mod tests {
         }
     }
 
+    /// A quote verifier double for the captured PPQ bundle: the bundle's
+    /// report is not checked, only what the verifier reports for it.
+    struct PpqQuote {
+        report_data: String,
+        launch_config_id: Option<String>,
+    }
+
+    impl TinfoilQuoteVerifier for PpqQuote {
+        fn verify_tinfoil_quote(
+            &self,
+            _: &TinfoilQuoteVerificationRequest<'_>,
+        ) -> Result<VerifiedTinfoilQuote> {
+            let mut quote = VerifiedTinfoilQuote::from_verified_quote(
+                crate::TinfoilAttestationFormat::SevSnpGuestV2,
+                EvidenceHardware {
+                    cpu: CpuTeeKind::SevSnp,
+                    gpu: None,
+                },
+                "sev-snp:measurement:ppq",
+                &self.report_data,
+                // Inside the validity of the captured enclave certificate.
+                "2026-12-01T00:00:00Z",
+                "2027-01-01T00:00:00Z",
+                parse_utc_timestamp_millis("2027-01-01T00:00:00Z").unwrap(),
+            );
+            quote.launch_config_id = self.launch_config_id.clone();
+            Ok(quote)
+        }
+    }
+
+    #[test]
+    fn ppq_live_evidence_carries_the_launch_config_field_into_the_verdict() {
+        let mut request = request_with_evidence(b"");
+        request.route.evidence_family = "ppq_ehbp".into();
+        request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap()
+            .evidence_family = "ppq_ehbp".into();
+        let capture = PpqEhbpLiveEvidence {
+            schema: PpqEhbpLiveEvidence::SCHEMA.into(),
+            provider: request.route.provider.clone(),
+            route_id: request.route.route_id.clone(),
+            evidence_family: "ppq_ehbp".into(),
+            requested_model: request.route.requested_model.clone(),
+            policy_digest: request.policy.digest().unwrap(),
+            evidence_endpoint: request.route.evidence_endpoint.clone(),
+            raw_bundle_base64: base64::engine::general_purpose::STANDARD
+                .encode(include_str!("ppq_test_bundle.json")),
+        };
+        let parsed = crate::parse_ppq_ehbp_evidence(&capture).unwrap();
+        let report_data = format!(
+            "{}{}",
+            parsed.spki,
+            parsed
+                .hpke_public_key
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        request.raw_evidence = serde_json::to_vec(&capture).unwrap();
+        let check = |launch_config_id: Option<String>| {
+            let verdict = verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
+                request.clone(),
+                &PpqQuote {
+                    report_data: report_data.clone(),
+                    launch_config_id,
+                },
+                &FailClosedGpuAttestationVerifier,
+            )
+            .unwrap();
+            let message = verdict
+                .errors
+                .iter()
+                .find(|error| error.code == "tinfoil_launch_config")
+                .map(|error| error.message.clone());
+            (verdict.checks["tinfoil_launch_config"].clone(), message)
+        };
+
+        assert_eq!(check(Some("00".repeat(32))), (CheckResult::Verified, None));
+        let (state, message) = check(Some("cd".repeat(32)));
+        assert_eq!(state, CheckResult::Failed);
+        assert!(message.unwrap().contains("neither zero nor the pinned"));
+        let (state, message) = check(None);
+        assert_eq!(state, CheckResult::Failed);
+        assert!(message.unwrap().contains("did not report"));
+    }
+
     #[test]
     fn ppq_requires_pinned_measurement_and_cannot_claim_request_freshness() {
         let mut request = request_with_evidence(b"ppq");
