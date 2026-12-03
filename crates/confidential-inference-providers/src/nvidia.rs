@@ -5,6 +5,7 @@ use confidential_inference_attestation::{
     NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier, VerifiedGpuAttestation,
 };
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 use crate::{ProviderError, Result};
 
@@ -70,10 +71,22 @@ impl NvidiaNrasRemoteClient {
             .map_err(|error| ProviderError::Adapter(error.to_string()))
     }
 
+    /// Submit GPU evidence and return the overall NRAS token.
+    ///
+    /// The overall token alone does not show per-GPU secure boot, debug
+    /// status or certificate revocation; [`Self::attest_gpu_evidence`] keeps
+    /// the per-GPU tokens that do.
     pub async fn submit_gpu_evidence(
         &self,
         evidence: &NvidiaGpuAttestationEvidence,
     ) -> Result<String> {
+        Ok(self.submit_gpu_evidence_detached(evidence).await?.0)
+    }
+
+    async fn submit_gpu_evidence_detached(
+        &self,
+        evidence: &NvidiaGpuAttestationEvidence,
+    ) -> Result<(String, Option<BTreeMap<String, String>>)> {
         let request_body = nras_gpu_attestation_request(evidence)?;
         let response = self
             .client
@@ -88,22 +101,24 @@ impl NvidiaNrasRemoteClient {
             })?;
         let body = checked_text_response(response, "NRAS GPU attestation").await?;
         let value: Value = serde_json::from_str(&body)?;
-        extract_nras_token(&value)
+        let token = extract_nras_token(&value)
             .ok_or_else(|| {
                 ProviderError::Adapter(
                     "NRAS GPU attestation response did not contain a compact JWT".into(),
                 )
-            })
-            .map(ToOwned::to_owned)
+            })?
+            .to_owned();
+        Ok((token, extract_nras_gpu_tokens(&value)))
     }
 
     pub async fn attest_gpu_evidence(
         &self,
         evidence: &NvidiaGpuAttestationEvidence,
     ) -> Result<NvidiaGpuAttestationEvidence> {
-        let nras_token = self.submit_gpu_evidence(evidence).await?;
+        let (nras_token, nras_gpu_tokens) = self.submit_gpu_evidence_detached(evidence).await?;
         let mut enriched = evidence.clone();
         enriched.nras_token = Some(nras_token);
+        enriched.nras_gpu_tokens = nras_gpu_tokens;
         Ok(enriched)
     }
 
@@ -270,16 +285,51 @@ pub fn extract_nras_token(value: &Value) -> Option<&str> {
     None
 }
 
+/// The per-GPU tokens of an NRAS detached EAT response,
+/// `[["JWT", <overall>], {"GPU-0": <jwt>, ...}]`.
+///
+/// Returns `None` for any other shape, or when an entry is not a compact
+/// JWT: verification then fails closed for want of per-GPU tokens rather
+/// than appraising a partial set.
+pub fn extract_nras_gpu_tokens(value: &Value) -> Option<BTreeMap<String, String>> {
+    let elements = value.as_array().filter(|elements| elements.len() == 2)?;
+    elements[1]
+        .as_object()?
+        .iter()
+        .map(|(module, token)| {
+            token
+                .as_str()
+                .filter(|token| is_compact_jwt(token))
+                .map(|token| (module.clone(), token.to_owned()))
+        })
+        .collect()
+}
+
 fn is_compact_jwt(value: &str) -> bool {
     value.split('.').count() == 3
 }
 
-async fn checked_text_response(response: reqwest::Response, label: &str) -> Result<String> {
+/// NRAS responses carry one JWT per GPU plus a JWKS; both are far below this.
+const MAX_NRAS_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+async fn checked_text_response(mut response: reqwest::Response, label: &str) -> Result<String> {
     let status = response.status();
-    let body = response
-        .text()
+    let mut body = Vec::new();
+    // Read in bounded chunks so an endpoint cannot exhaust memory.
+    while let Some(chunk) = response
+        .chunk()
         .await
-        .map_err(|error| ProviderError::Http(format!("{label} response body failed: {error}")))?;
+        .map_err(|error| ProviderError::Http(format!("{label} response body failed: {error}")))?
+    {
+        if body.len() + chunk.len() > MAX_NRAS_RESPONSE_BYTES {
+            return Err(ProviderError::Http(format!(
+                "{label} response exceeds {MAX_NRAS_RESPONSE_BYTES} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let body = String::from_utf8(body)
+        .map_err(|_| ProviderError::Http(format!("{label} response is not valid UTF-8")))?;
     if !status.is_success() {
         let preview: String = body.chars().take(500).collect();
         return Err(ProviderError::Http(format!(
@@ -358,11 +408,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extracts_per_gpu_tokens_only_from_a_complete_detached_eat() {
+        let response = json!([["JWT", "h.c.s"], {"GPU-0": "a.b.c", "GPU-1": "d.e.f"}]);
+        let tokens = extract_nras_gpu_tokens(&response).unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens["GPU-1"], "d.e.f");
+
+        for response in [
+            json!([["JWT", "h.c.s"]]),
+            json!([["JWT", "h.c.s"], {"GPU-0": "a.b.c"}, {}]),
+            json!([["JWT", "h.c.s"], ["GPU-0"]]),
+            json!([["JWT", "h.c.s"], {"GPU-0": "a.b.c", "GPU-1": {"claims": true}}]),
+            json!([["JWT", "h.c.s"], {"GPU-0": "not-a-jwt"}]),
+            json!({"token": "h.c.s"}),
+        ] {
+            assert_eq!(extract_nras_gpu_tokens(&response), None, "{response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_client_rejects_a_response_without_per_gpu_tokens() {
+        let fixture = SignedNrasTokenFixture::new();
+        let (base_url, server) = spawn_nras_server(
+            json!([["JWT", fixture.token]]).to_string(),
+            fixture.jwks.clone(),
+        )
+        .await;
+        let client = NvidiaNrasRemoteClient::with_client_and_urls(
+            reqwest::Client::builder().build().unwrap(),
+            format!("{base_url}/v4/attest/gpu"),
+            format!("{base_url}/.well-known/jwks.json"),
+        );
+        let evidence = evidence_with_payload(json!({
+            "evidence_list": [{ "evidence": "gpu-evidence", "certificate": "gpu-cert" }],
+            "arch": "HOPPER"
+        }));
+
+        let error = client
+            .attest_and_verify_gpu_evidence(&evidence)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("per-GPU NRAS tokens"), "{error}");
+        server.await.unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn remote_client_submits_gpu_evidence_fetches_jwks_and_verifies_token() {
         let fixture = SignedNrasTokenFixture::new();
-        let (base_url, server) =
-            spawn_nras_server(fixture.token.clone(), fixture.jwks.clone()).await;
+        let (base_url, server) = spawn_nras_server(
+            json!([["JWT", fixture.token], {"GPU-0": fixture.gpu_token}]).to_string(),
+            fixture.jwks.clone(),
+        )
+        .await;
         let reqwest_client = reqwest::Client::builder().build().unwrap();
         let client = NvidiaNrasRemoteClient::with_client_and_urls(
             reqwest_client,
@@ -385,6 +485,36 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    #[tokio::test]
+    async fn remote_client_refuses_an_oversized_nras_response() {
+        let fixture = SignedNrasTokenFixture::new();
+        let oversized = json!([
+            ["JWT", fixture.token],
+            {"GPU-0": fixture.gpu_token},
+            "x".repeat(MAX_NRAS_RESPONSE_BYTES)
+        ])
+        .to_string();
+        let (base_url, server) = spawn_nras_server(oversized, fixture.jwks.clone()).await;
+        let client = NvidiaNrasRemoteClient::with_client_and_urls(
+            reqwest::Client::builder().build().unwrap(),
+            format!("{base_url}/v4/attest/gpu"),
+            format!("{base_url}/.well-known/jwks.json"),
+        );
+        let evidence = evidence_with_payload(json!({
+            "evidence_list": [{ "evidence": "gpu-evidence", "certificate": "gpu-cert" }],
+            "arch": "HOPPER"
+        }));
+
+        let error = client
+            .attest_and_verify_gpu_evidence(&evidence)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("exceeds"), "{error}");
+        server.abort();
+    }
+
     fn evidence_with_payload(payload: Value) -> NvidiaGpuAttestationEvidence {
         NvidiaGpuAttestationEvidence {
             schema: NvidiaGpuAttestationEvidence::SCHEMA.into(),
@@ -394,11 +524,12 @@ mod tests {
             payload_sha256: None,
             raw_payload_base64: Some(STANDARD.encode(serde_json::to_vec(&payload).unwrap())),
             nras_token: None,
+            nras_gpu_tokens: None,
         }
     }
 
     async fn spawn_nras_server(
-        token: String,
+        attestation_response: String,
         jwks: Value,
     ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -412,7 +543,7 @@ mod tests {
                 let body = if request.starts_with("POST /v4/attest/gpu ")
                     && request.contains(r#""claims_version":"3.0""#)
                 {
-                    json!([["JWT", token]]).to_string()
+                    attestation_response.clone()
                 } else if request.starts_with("GET /.well-known/jwks.json ") {
                     jwks.to_string()
                 } else {
@@ -438,6 +569,7 @@ mod tests {
     #[derive(Clone)]
     struct SignedNrasTokenFixture {
         token: String,
+        gpu_token: String,
         jwks: Value,
     }
 
@@ -460,32 +592,79 @@ mod tests {
                     "y": URL_SAFE_NO_PAD.encode(&public_key[49..97])
                 }]
             });
-            let header = json!({
-                "alg": "ES384",
-                "typ": "JWT",
-                "kid": "nras-test-key"
+            let sign = |claims: &Value| {
+                let header = json!({"alg": "ES384", "typ": "JWT", "kid": "nras-test-key"});
+                let signing_input = format!(
+                    "{}.{}",
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap())
+                );
+                let signature = key_pair.sign(&rng, signing_input.as_bytes()).unwrap();
+                format!(
+                    "{signing_input}.{}",
+                    URL_SAFE_NO_PAD.encode(signature.as_ref())
+                )
+            };
+            let issuer = confidential_inference_attestation::NVIDIA_NRAS_ISSUER;
+            let chain = json!({
+                "x-nvidia-cert-status": "valid",
+                "x-nvidia-cert-ocsp-status": "good",
+                "x-nvidia-cert-ocsp-nonce-matches": true,
+                "x-nvidia-cert-ocsp-response-valid": true,
+                "x-nvidia-cert-revocation-reason": null
             });
-            let claims = json!({
-                "iss": confidential_inference_attestation::NVIDIA_NRAS_ISSUER,
+            let mut gpu_claims = json!({
+                "iss": issuer,
+                "eat_nonce": "33".repeat(32),
+                "nbf": 0u64,
+                "exp": 4_070_908_800u64,
+                "measres": "success",
+                "secboot": true,
+                "dbgstat": "disabled",
+                "ueid": "ueid-0",
+                "x-nvidia-gpu-attestation-report-cert-chain": chain,
+                "x-nvidia-gpu-driver-rim-cert-chain": chain,
+                "x-nvidia-gpu-vbios-rim-cert-chain": chain
+            });
+            for name in [
+                "x-nvidia-gpu-arch-check",
+                "x-nvidia-gpu-attestation-report-cert-chain-fwid-match",
+                "x-nvidia-gpu-attestation-report-parsed",
+                "x-nvidia-gpu-attestation-report-nonce-match",
+                "x-nvidia-gpu-attestation-report-signature-verified",
+                "x-nvidia-gpu-driver-rim-fetched",
+                "x-nvidia-gpu-driver-rim-schema-validated",
+                "x-nvidia-gpu-driver-rim-signature-verified",
+                "x-nvidia-gpu-driver-rim-version-match",
+                "x-nvidia-gpu-driver-rim-measurements-available",
+                "x-nvidia-gpu-vbios-rim-fetched",
+                "x-nvidia-gpu-vbios-rim-schema-validated",
+                "x-nvidia-gpu-vbios-rim-signature-verified",
+                "x-nvidia-gpu-vbios-rim-version-match",
+                "x-nvidia-gpu-vbios-rim-measurements-available",
+                "x-nvidia-gpu-vbios-index-no-conflict",
+            ] {
+                gpu_claims[name] = json!(true);
+            }
+            let gpu_token = sign(&gpu_claims);
+            let digest = confidential_inference_attestation::sha256_digest(gpu_token.as_bytes());
+            let token = sign(&json!({
+                "iss": issuer,
                 "sub": "nvidia-gpu",
                 "x-nvidia-ver": confidential_inference_attestation::NVIDIA_NRAS_CLAIMS_VERSION,
                 "x-nvidia-overall-att-result": true,
                 "eat_nonce": "33".repeat(32),
                 "nbf": 0u64,
-                "exp": 4_070_908_800u64
-            });
-            let signing_input = format!(
-                "{}.{}",
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap()),
-                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
-            );
-            let signature = key_pair.sign(&rng, signing_input.as_bytes()).unwrap();
-            let token = format!(
-                "{}.{}",
-                signing_input,
-                URL_SAFE_NO_PAD.encode(signature.as_ref())
-            );
-            Self { token, jwks }
+                "exp": 4_070_908_800u64,
+                "submods": {
+                    "GPU-0": ["DIGEST", ["SHA-256", digest.trim_start_matches("sha256:")]]
+                }
+            }));
+            Self {
+                token,
+                gpu_token,
+                jwks,
+            }
         }
     }
 }

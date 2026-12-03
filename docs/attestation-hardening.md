@@ -12,6 +12,36 @@ request before making a network call. `NvidiaNrasJwtVerifier` requires the
 signed `x-nvidia-ver` claim to equal `3.0`, in addition to the existing issuer,
 signature, nonce, and overall-result checks.
 
+NRAS answers with a detached EAT: the overall token and one signed token per
+GPU. The overall token's result alone is not accepted. `NvidiaNrasJwtVerifier`
+requires the per-GPU tokens and refuses the attestation unless:
+
+- the per-GPU tokens are exactly the `submods` the overall token names, and
+  each hashes (SHA-256) to the digest the overall token signs;
+- each carries a valid ES384 signature from a JWKS key it names by `kid`, the
+  NRAS issuer, the request nonce, and an unexpired validity window;
+- each reports `measres` success and `true` for the attestation-report,
+  driver-RIM and VBIOS-RIM claims (parsed, signature verified, nonce match,
+  schema validated, version match, measurements available, and so on);
+- the attestation-report, driver-RIM and VBIOS-RIM certificate chains each
+  report status `valid`, OCSP status `good` with a matching nonce and a valid
+  response, and no revocation reason;
+- `secboot` is `true` and `dbgstat` is `disabled`;
+- no token carries an attestation warning or a mismatched measurement record;
+- every GPU has a device identity (`ueid`) and no two share one.
+
+A missing required claim counts as a failed one; the attestation-warning,
+mismatched-measurement and revocation-reason claims may be absent or null.
+`nbf` and `iat` may lie up to 60 seconds ahead of the verifier's clock, since
+NRAS stamps them with the second of issue; expiry has no tolerance. The SDK
+caches NVIDIA's JWKS for an hour and fetches it again, at most once a minute,
+when evidence names a signing key the cached set lacks, because NRAS rotates
+that key. `verify_token` and `verify_nvidia_nras_jwt_with_jwks_json` check the
+overall token only and are not GPU attestation. These are NRAS's own signed findings:
+the SDK does not verify the SPDM report or the device certificate chain
+itself. GPU attestation still does not prove the GPUs sit in the attested CPU
+TEE.
+
 The old v3 endpoint constant remains deprecated for source compatibility. It
 is not the default. `NvidiaGpuAttestationEvidence::NRAS_GPU_EVIDENCE_V3`
 continues to name NVIDIA's input evidence format; it does not select the NRAS
