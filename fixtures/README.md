@@ -9,8 +9,10 @@ evidence used to exercise the real DCAP verifier. `evidence/sev-snp/` holds a
 public capture of Tinfoil's attestation endpoint
 (`https://inference.tinfoil.sh/.well-known/tinfoil-attestation`: TLS leaf
 certificate and SEV-SNP attestation body) plus the matching AMD-issued VCEK
-certificate; it contains no credentials and exercises the real SNP verifier
-offline. The remaining evidence files model provider and failure scenarios and
+certificate, and AMD's Genoa certificate revocation list
+(`genoa-crl.der`, fetched from `https://kdsintf.amd.com/vcek/v1/Genoa/crl` on
+2026-12-02, valid 2026-11-24 to 2027-01-09); it contains no credentials and
+exercises the real SNP verifier offline. The remaining evidence files model provider and failure scenarios and
 do not establish trust in any live deployment.
 
 ## Layout
