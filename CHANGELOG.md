@@ -444,3 +444,16 @@ Chutes.
   and Node.js API surface (`Client`, `Stream`, JSON-in/JSON-out calls), and
   resolves the shared library from `CONFIDENTIAL_INFERENCE_FFI_LIBRARY` or
   the workspace `target/{debug,release}` directories.
+
+### Fixed
+
+#### `pin chutes` records its verification policy in operator-config.json
+
+- The Chutes operator pin wrote `operator-config.json` without the `policy`
+  field the Tinfoil, PPQ and RedPill pins all emit, so integrators that require
+  an explicit verification policy could not load Chutes pin output. The pin now
+  builds, self-checks and smoke-chats under an explicit
+  `VerificationPolicy::require_attested_e2ee()` (the builder default it ran
+  under implicitly) and records exactly that policy. All four provider pins now
+  write their operator config through one shared shape, so the fields cannot
+  drift per provider again.

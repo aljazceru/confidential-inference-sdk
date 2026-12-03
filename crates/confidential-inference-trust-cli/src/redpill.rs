@@ -24,7 +24,9 @@ use confidential_inference_providers::{
 };
 use confidential_inference_sdk::ConfidentialInference;
 
-use crate::{load_signing_key, now_epoch_ms, random_nonce_hex, sign, write_json, ISSUER};
+use crate::{
+    load_signing_key, now_epoch_ms, operator_config, random_nonce_hex, sign, write_json, ISSUER,
+};
 
 const API_BASE: &str = "https://tee.redpill.ai/v1";
 const EVIDENCE_ENDPOINT: &str = "https://tee.redpill.ai/v1/aci/attestation";
@@ -433,15 +435,14 @@ pub(crate) async fn pin(
     )?;
     write_json(
         &out.join("operator-config.json"),
-        &serde_json::json!({
-            "demo_provider": false,
-            "trusted_ed25519_signing_keys": [key_entry],
-            "registry": registry_envelope,
-            "reference_values": reference_envelope,
-            "compatibility_matrix": matrix_envelope,
-            "api_keys": {"redpill": {"env": "REDPILL_API_KEY"}},
-            "policy": policy,
-        }),
+        &operator_config(
+            &key_entry,
+            &registry_envelope,
+            &reference_envelope,
+            &matrix_envelope,
+            serde_json::json!({"redpill": {"env": "REDPILL_API_KEY"}}),
+            &policy,
+        ),
     )?;
     eprintln!("WARNING: these artifacts pin observed, verified RedPill measurements (trust-on-first-use), not provider-published production reference values.");
     if let Some(prompt) = smoke_chat {

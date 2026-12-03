@@ -344,15 +344,14 @@ pub(crate) async fn pin(
     )?;
     write_json(
         &out.join("operator-config.json"),
-        &serde_json::json!({
-            "demo_provider": false,
-            "trusted_ed25519_signing_keys": [key_entry],
-            "registry": registry_envelope,
-            "reference_values": reference_envelope,
-            "compatibility_matrix": matrix_envelope,
-            "api_keys": {"ppq": {"env": "PPQ_API_KEY"}},
-            "policy": policy,
-        }),
+        &operator_config(
+            &key_entry,
+            &registry_envelope,
+            &reference_envelope,
+            &matrix_envelope,
+            serde_json::json!({"ppq": {"env": "PPQ_API_KEY"}}),
+            &policy,
+        ),
     )?;
     Ok(())
 }
