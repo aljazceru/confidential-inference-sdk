@@ -327,12 +327,12 @@ pub fn verify_tinfoil_sigstore_bundle(bundle: &Value, repo: &str, digest: &str) 
     }) {
         return Err(invalid("artifact digest mismatch"));
     }
-    signed_release_measurement(&statement["predicate"])
+    signed_release_measurement(&statement["predicate"], repo)
 }
 
 /// Read the SNP measurement from a signed release predicate, refusing a
 /// release whose deployment configuration enables a router override.
-fn signed_release_measurement(predicate: &Value) -> Result<String> {
+fn signed_release_measurement(predicate: &Value, repo: &str) -> Result<String> {
     for name in ["rtmr1", "rtmr2"] {
         if !predicate["tdx_measurement"][name].is_string() {
             return Err(invalid("invalid TDX measurement"));
@@ -350,6 +350,7 @@ fn signed_release_measurement(predicate: &Value) -> Result<String> {
         .as_str()
         .ok_or_else(|| invalid("signed release carries no kernel command line"))?;
     crate::verify_tinfoil_deployment_config(&config, cmdline)?;
+    crate::verify_tinfoil_upstream_image(&config, repo)?;
     Ok(measurement.to_ascii_lowercase())
 }
 
@@ -437,19 +438,35 @@ mod tests {
     }
 
     #[test]
-    fn signed_release_must_carry_a_measured_override_free_config() {
+    fn signed_release_must_carry_an_override_free_config_for_its_repository() {
         let good = signed_predicate();
-        assert_eq!(signed_release_measurement(&good).unwrap(), MEASUREMENT);
+        assert_eq!(
+            signed_release_measurement(&good, REPO).unwrap(),
+            MEASUREMENT
+        );
+
+        // The real config's upstream container is the released router; under
+        // another repository's identity the same predicate is refused.
+        let error = signed_release_measurement(&good, "tinfoilsh/confidential-safeguards")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not run a digest-pinned image"),
+            "{error}"
+        );
 
         for field in ["config", "cmdline"] {
             let mut bad = good.clone();
             bad.as_object_mut().unwrap().remove(field);
-            assert!(signed_release_measurement(&bad).is_err(), "missing {field}");
+            assert!(
+                signed_release_measurement(&bad, REPO).is_err(),
+                "missing {field}"
+            );
         }
-        // A config other than the one the measured command line names.
+        // A config other than the one the signed command line names.
         let mut swapped = good.clone();
         swapped["config"] = Value::String(STANDARD.encode("containers: []\n"));
-        assert!(signed_release_measurement(&swapped).is_err());
+        assert!(signed_release_measurement(&swapped, REPO).is_err());
 
         // The real router config with the model-map override switched on,
         // under a command line that names it.
@@ -467,7 +484,9 @@ mod tests {
             "readonly=on tinfoil-config-hash={}",
             digest.trim_start_matches("sha256:")
         ));
-        let error = signed_release_measurement(&bad).unwrap_err().to_string();
+        let error = signed_release_measurement(&bad, REPO)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("sets INIT_CONFIG_URL"), "{error}");
     }
 

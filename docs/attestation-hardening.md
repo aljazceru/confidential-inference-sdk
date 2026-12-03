@@ -194,9 +194,26 @@ non-production overrides.
 
 `verify_tinfoil_sigstore_bundle` therefore refuses a signed release unless:
 
-- the predicate carries a `config` whose SHA-256 equals the single
-  `tinfoil-config-hash=` argument of the predicate's measured `cmdline`;
+- the predicate carries a `config` of at most 1 MiB whose SHA-256 equals the
+  single `tinfoil-config-hash=` argument of the predicate's `cmdline`. A
+  release whose command line has no such argument cannot be pinned;
 - the configuration parses as a YAML mapping with a `containers` section;
+- it uses no YAML merge key (`<<`), which could supply any field below
+  without the field appearing where it is looked for. Keys are matched by
+  their text whatever YAML tag they carry, as Tinfoil's decoder matches them;
+- nothing outside an `env` or `secrets` block sets `command`, `entrypoint` or
+  `cvm_admin` (a null value, or `cvm_admin: false`, sets nothing). The first two can set either variable
+  without an `env` entry, and `cvm_admin` grants a container administration
+  of the whole CVM;
+- every `healthcheck` is absent, `["NONE"]`, or `["CMD", "wget"|"curl", …]`
+  with only quiet/fail/spider flags and one `http://localhost:<port>` or
+  `http://127.0.0.1:<port>` URL. The runtime executes a healthcheck inside the
+  container, so a shell form or another program could set either variable
+  as well as `command` could;
+- the container that receives the enclave's traffic (`shim.upstream-container`,
+  or the first container) runs `ghcr.io/<repository>@sha256:<digest>` for the
+  repository whose release identity signed the bundle. Otherwise a signed
+  configuration could put another image in front of the released router;
 - no `env` or `secrets` block anywhere in it names `INIT_CONFIG_URL` or
   `DEBUG`;
 - every such block is a list of `KEY: value` maps, `name`/`value` pairs or
@@ -371,6 +388,24 @@ use and the answer counts as a failed attempt.
 `SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
 check revocation; they remain for callers that verify captured evidence
 offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
+
+What the guard establishes is limited to the release as signed. It does not
+show that a running enclave was given this configuration. Tinfoil's current
+CVM image reads the configuration hash from the SNP report's `host_data` or
+the TDX quote's `mr_config_id`. The host sets both and the launch measurement
+covers neither, the pinned measurement string contains neither, and the
+request path compares neither with the configuration hash. On those CVM
+versions a host can run the pinned image with a different configuration and
+the SDK does not detect it. Older CVM releases, including the one the router
+release in this repository's fixture was built with, measure the command
+line that names the hash; the SDK takes that command line from the signed
+predicate and does not recompute the measurement from it. Binding the
+configuration per request (recording its SHA-256 at pin time and comparing
+it with `host_data` / `mr_config_id`) is not implemented.
+
+The 1 MiB limit bounds the configuration's bytes, not the parsed document:
+YAML aliases are expanded during parsing. The guard runs after the release
+signature has been verified.
 
 ## Verification commands
 
