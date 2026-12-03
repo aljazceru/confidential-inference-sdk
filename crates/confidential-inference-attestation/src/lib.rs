@@ -12,6 +12,7 @@ mod evidence;
 mod gpu;
 mod policy;
 mod ppq;
+mod privatemode;
 mod redpill;
 mod reference_values;
 mod sev_snp;
@@ -45,9 +46,10 @@ pub use evidence::{
     TinfoilLiveCaptureEvidence, TinfoilTlsEvidence, WorkloadImage,
 };
 pub use gpu::{
-    verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
+    nras_token_key_id, verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,
     GpuAttestationVerifier, NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier,
-    VerifiedGpuAttestation, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION, NVIDIA_NRAS_ISSUER,
+    VerifiedGpuAttestation, VerifiedNvidiaGpu, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION,
+    NVIDIA_NRAS_ISSUER,
 };
 pub use policy::{
     BoundDataRequirement, ChannelBindingRequirement, CpuTeeKind, CpuTeeRequirement,
@@ -56,6 +58,10 @@ pub use policy::{
     StaleVerdictPolicy, VerificationPolicy,
 };
 pub use ppq::{parse_ppq_ehbp_evidence, verify_ppq_ehbp_quote, ParsedPpqEvidence};
+pub use privatemode::{
+    verify_privatemode_attestation, verify_privatemode_attestation_at,
+    PrivatemodeAttestationRequest, VerifiedPrivatemodeAttestation,
+};
 pub use redpill::{
     redpill_aci_jcs_digest, redpill_aci_quote_bytes, redpill_aci_tee_measurement,
     verify_redpill_aci_capture, verify_redpill_aci_signature, VerifiedRedpillAciCapture,
@@ -65,7 +71,9 @@ pub use reference_values::{
     ReferenceValuesPayload, ReferenceValuesPin, RouteReference,
 };
 pub use sev_snp::{
-    verify_tinfoil_quote_with_vcek, verify_tinfoil_quote_with_vcek_at, SevSnpTinfoilQuoteVerifier,
+    verify_genoa_crl_at, verify_genoa_crl_window_at, verify_tinfoil_quote_with_vcek,
+    verify_tinfoil_quote_with_vcek_and_crl, verify_tinfoil_quote_with_vcek_and_crl_at,
+    verify_tinfoil_quote_with_vcek_at, SevSnpTinfoilQuoteVerifier,
 };
 pub use signature::{
     bundled_fixture_signing_keys, verify_artifact_signature_with_keys, ArtifactSignature,

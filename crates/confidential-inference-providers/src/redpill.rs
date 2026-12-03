@@ -170,6 +170,7 @@ impl RedpillHttpProvider {
             payload_sha256: Some(sha256_digest(payload.as_bytes())),
             raw_payload_base64: Some(STANDARD.encode(payload.as_bytes())),
             nras_token: None,
+            nras_gpu_tokens: None,
         };
         match &self.nras_client {
             Some(client) => client.attest_gpu_evidence(&evidence).await.map(Some),
@@ -692,6 +693,7 @@ mod tests {
             payload_sha256: None,
             raw_payload_base64: None,
             nras_token: token,
+            nras_gpu_tokens: None,
         };
         let session = |expires_at: u64| json!({"expires_at": expires_at});
         let token = |exp: u64| fake_jwt(&json!({"exp": exp}));

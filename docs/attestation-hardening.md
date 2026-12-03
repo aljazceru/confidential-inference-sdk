@@ -12,6 +12,36 @@ request before making a network call. `NvidiaNrasJwtVerifier` requires the
 signed `x-nvidia-ver` claim to equal `3.0`, in addition to the existing issuer,
 signature, nonce, and overall-result checks.
 
+NRAS answers with a detached EAT: the overall token and one signed token per
+GPU. The overall token's result alone is not accepted. `NvidiaNrasJwtVerifier`
+requires the per-GPU tokens and refuses the attestation unless:
+
+- the per-GPU tokens are exactly the `submods` the overall token names, and
+  each hashes (SHA-256) to the digest the overall token signs;
+- each carries a valid ES384 signature from a JWKS key it names by `kid`, the
+  NRAS issuer, the request nonce, and an unexpired validity window;
+- each reports `measres` success and `true` for the attestation-report,
+  driver-RIM and VBIOS-RIM claims (parsed, signature verified, nonce match,
+  schema validated, version match, measurements available, and so on);
+- the attestation-report, driver-RIM and VBIOS-RIM certificate chains each
+  report status `valid`, OCSP status `good` with a matching nonce and a valid
+  response, and no revocation reason;
+- `secboot` is `true` and `dbgstat` is `disabled`;
+- no token carries an attestation warning or a mismatched measurement record;
+- every GPU has a device identity (`ueid`) and no two share one.
+
+A missing required claim counts as a failed one; the attestation-warning,
+mismatched-measurement and revocation-reason claims may be absent or null.
+`nbf` and `iat` may lie up to 60 seconds ahead of the verifier's clock, since
+NRAS stamps them with the second of issue; expiry has no tolerance. The SDK
+caches NVIDIA's JWKS for an hour and fetches it again, at most once a minute,
+when evidence names a signing key the cached set lacks, because NRAS rotates
+that key. `verify_token` and `verify_nvidia_nras_jwt_with_jwks_json` check the
+overall token only and are not GPU attestation. These are NRAS's own signed findings:
+the SDK does not verify the SPDM report or the device certificate chain
+itself. GPU attestation still does not prove the GPUs sit in the attested CPU
+TEE.
+
 The old v3 endpoint constant remains deprecated for source compatibility. It
 is not the default. `NvidiaGpuAttestationEvidence::NRAS_GPU_EVIDENCE_V3`
 continues to name NVIDIA's input evidence format; it does not select the NRAS
@@ -56,10 +86,35 @@ Provider response booleans and absent fields never become verified facts:
 
 ## Complete workload image manifests
 
-dstack compose documents are parsed as YAML (JSON is a YAML subset). Every
-service image must be pinned as `repository@sha256:<64 lowercase hex>`. The
-parser rejects an unpinned sibling service, a service without an image,
-duplicate service identities, invalid digests, and non-canonical ordering.
+dstack compose documents are parsed as YAML (JSON is a YAML subset). A dstack
+`app_compose` manifest embeds its Compose file as the string field
+`docker_compose_file`; the parser reads that file, and reads a document that is
+itself a Compose file directly. Every service image must be pinned as
+`repository@sha256:<64 lowercase hex>`. The parser rejects an unpinned sibling
+service, a service without an image, duplicate service identities, invalid or
+all-zero digests, image references containing `$` (Compose would interpolate
+them), and non-canonical ordering. `include` and `extends` are refused because
+they take service definitions from outside the measured document. YAML merge
+keys are applied before that check, and a Compose file carrying any YAML tag,
+or a merge key nested inside a merged anchor (which is not resolved), is
+refused, because Compose would otherwise see an `include` or `extends` that a
+plain key lookup does not.
+
+`pin redpill` applies the same parser to the gateway and model composes and
+refuses the pin when either lacks a Compose file, declares no services, or
+leaves any image unpinned.
+
+The RedPill ACI verifier additionally compares each quote's MRCONFIGID with
+the compose hash replayed from the RTMR3 event log when the quote uses
+dstack's default layout, `0x01 ‖ sha256(app_compose)` zero-padded to 48 bytes.
+dstack's other layouts are not recomputed: `0x02` (keccak over the compose
+hash, app id and key provider), `0x03` (the hash of a host-supplied
+`mr_config` document, which ACI evidence does not carry) and an unset, all-zero
+value. For those the value is fixed only by the pinned TEE measurement, and the
+compose hash only by the RTMR3 replay. Any other first byte, and a `0x02` or
+`0x03` value with non-zero padding, is refused. The host sets MRCONFIGID, so
+this comparison catches an inconsistent V1 deployment; it is not what binds
+the app definition.
 
 The canonical `workload_images` set is carried in normalized evidence and
 signed reference values. Verification re-parses the quote-bound compose
@@ -117,8 +172,12 @@ model and stepping the report carries (report v3+):
 | Bergamo/Siena A2 | `0xA0` / 2 | `0x17` | `0x19` |
 
 A v3+ report naming any other variant is refused: no minimum is guessed. A v2
-report carries no CPUID, so only the SNP SPL, which is the same for every
-variant above, is enforced for it. These checks are in addition to the
+report carries no CPUID, so its variant is unknown. It must meet the SNP SPL,
+which is the same for every variant above, and the highest microcode minimum
+in the table (`0x54`), the only level that satisfies the bulletin whichever
+variant produced the report. A Genoa-X host that reports v2 with microcode
+between `0x4F` and `0x53` is therefore refused although it meets its own
+minimum. These checks are in addition to the
 existing bootloader, launch-TCB and firmware-version minimums.
 
 Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two
@@ -164,6 +223,171 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## Privatemode Coordinator attestation
+
+`verify_privatemode_attestation` verifies the Contrast attestation document
+Privatemode returns from `POST /privatemode/v1/attest`. The caller supplies the
+decoded document, the 32-byte nonce it sent, and the SHA-256 of the manifest it
+pinned. Verification fails unless:
+
+- `attestation_type` is the raw SEV-SNP OID; TDX documents are refused;
+- the embedded ARK and ASK are byte-identical to the pinned Genoa
+  certificates, the VCEK chains to them and is within its validity period, the
+  report signature verifies, and the VCEK's chip id and TCB match the report;
+- the last manifest in the document is the pinned one;
+- `report_data` is `SHA-256(nonce ‖ transition digest ‖ SHA-256(root_ca) ‖
+  SHA-256(mesh_ca))`, zero-padded, over the document's manifest history and CA
+  certificates;
+- one Genoa entry of the manifest's SNP reference values holds in full: the
+  launch measurement equals `TrustedMeasurement`, the chip id is in
+  `AllowedChipIDs` (an empty list fails), launch and reported TCB meet
+  `MinimumTCB`, `GuestPolicy` and `PlatformInfo` agree, VMPL is 0, and the
+  mitigation vectors cover `MinimumMitigationVector`;
+- the guest policy allows neither debug nor a migration agent, whatever the
+  manifest says;
+- the reported and current TCB meet the AMD-SB-3019 minimum for the CPU
+  variant (see "SEV-SNP platform TCB"), whatever `MinimumTCB` the manifest
+  declares. A report naming a CPU variant outside that table is refused; only
+  one of the chips in Privatemode's allowlist (a Genoa B1) has been observed;
+- the report is well formed: guest-policy bit 17 set and bits 26 and up clear,
+  platform-info bits 8 and up clear, reserved TCB bytes zero, and committed
+  firmware not ahead of current firmware;
+- every served policy document hashes to a `Policies` key of a manifest in
+  the attested history (a Coordinator serves the policies of superseded
+  manifests too), and the report's `host_data` is the policy the active
+  manifest gives the `coordinator` role. All Contrast pods share one launch measurement, so this
+  is what distinguishes the Coordinator from a workload pod.
+
+Limits: the verifier makes no network requests and does not fetch the
+attestation; it does not check AMD's CRL; it accepts only an exact measurement
+match, not Contrast's multi-vCPU launch-digest variants; and it does not
+verify the `/privatemode/v1/secret` channel, whose key exchange happens in
+Privatemode's closed-source client. A verified attestation proves the
+deployment, not that a given proxy session reaches it.
+
+`verify_privatemode_contrast_attested_evidence` evaluates a deployment from
+the verified attestation. Its image check reads the policies of the active
+manifest only and requires every one of them to be in the attestation; a
+document that omits one is refused, because the images of that pod could not
+be checked. `verify_privatemode_contrast_active_evidence` still
+trusts a caller-supplied `coordinator_attestation_verified` flag. The image check covers the container
+images each policy names in its CRI image-name annotations. It does not cover
+the pause image, which Privatemode's policies let the guest pull by tag
+(`image_guest_pull` sources and `pause_container_image` carry no digest).
+## PPQ bundle liveness
+
+PPQ serves a session bundle with no verifier nonce, so the bundle alone does
+not show that the enclave it attests is still in service. When fetching
+evidence, the PPQ adapter makes a WebPKI-validated TLS handshake with the
+`domain` the bundle names and requires the certificate served there to carry
+the same public key (SPKI SHA-256) as the bundle's enclave certificate, which
+the quote's report data binds. A bundle for a retired enclave is refused even
+when its measurement is still pinned.
+
+PPQ caches its bundle, so the first fetch can predate a router key rotation:
+on a mismatch the adapter fetches the bundle once more and then fails. The
+`domain` must be a bare DNS name; IP literals in any spelling are refused.
+
+This check assumes one enclave key answers at `domain` at a time. If PPQ
+served that name from several enclaves with distinct keys, the handshake could
+reach an instance other than the bundle's. The refusal is therefore reported
+as a retryable outage, so the SDK may retry or fail over, not as a verdict
+against the provider.
+
+Fetching PPQ evidence needs HTTPS egress (port 443) to the bundle's `domain`,
+today `inference.tinfoil.sh`, in addition to the route's API and evidence
+endpoints. A deployment with an egress allowlist must include it. The
+handshake also discloses the SDK host's address to that host.
+
+The handshake is made only after the bundle has been authenticated as far as
+that is possible offline. A SEV-SNP bundle carries its VCEK, so the adapter
+first verifies the report against the pinned AMD roots and checks that
+`report_data` binds the enclave certificate the `domain` was matched against;
+a bundle that fails is refused without any connection to the host it names.
+A TDX bundle needs Intel collateral and is authenticated only afterwards, so
+for TDX the handshake still precedes quote verification.
+
+This is a liveness check at evidence time, enforced by the adapter. It is not
+a per-request challenge: PPQ freshness stays bounded by the session evidence,
+and request confidentiality still rests on HPKE encryption to the quote-bound
+key, not on this handshake.
+## TDX TD attributes and XFAM
+
+After DCAP verification the TDX verifier checks two report fields that are not
+part of the pinned measurement, so a host cannot change them under an
+unchanged workload:
+
+- TDATTRIBUTES may set only SEPT_VE_DISABLE (bit 28). Debug, supervisor
+  protection keys (30), Key Locker (31), performance monitoring (63) and every
+  other bit are refused. That includes two protection features, ICSSD (16)
+  and LASS (27): a TD that enables either is refused until the allowed set is
+  extended.
+- XFAM may enable any subset of x87, SSE and AVX (bits 0-2), AVX-512 state
+  (5-7), PKRU (9) and AMX (17-18). Any other bit is refused.
+
+Both sets are compiled in. They were derived from the three TDX quotes in this
+repository: the two upstream dcap-qvl samples and one provider capture (the
+RedPill fixture). A provider that legitimately enables another feature, such
+as CET (XFAM 11-12), is refused on every request until the set is extended in
+code.
+
+The sets were compared with live providers on 2026-12-03. Every quote fit:
+
+| Source | TDX reports | TDATTRIBUTES | XFAM |
+| --- | --- | --- | --- |
+| NEAR gateway and model quotes, six models, read from the quotes | 16 | `0x10000000` | `0x602e7` |
+| Chutes instances, as listed by RedPill's ACI session index | 42 | `0x10000000` | `0x602e7` |
+| NEAR, as listed by RedPill | 3 | `0x10000000` | `0x602e7` |
+| Phala direct, as listed by RedPill | 20 | `0x10000000` | `0x602e7` (19), `0x207` (1) |
+
+The RedPill rows are fields RedPill reports for each session, not quotes this
+SDK verified. The Chutes live adapter test, which does verify the quote,
+passed on four models the same day. Tinfoil and PPQ served SEV-SNP evidence,
+so no TDX quote from either has been checked.
+## SEV-SNP certificate revocation
+
+AMD publishes one certificate revocation list per product at
+`https://kdsintf.amd.com/vcek/v1/{product}/crl`. It is issued by the ARK, so it
+covers the ASK that signs every VCEK; AMD publishes no per-VCEK revocation
+list, and none is checked.
+
+Live SEV-SNP verification (Tinfoil, PPQ, `pin tinfoil`, `pin ppq`) obtains the
+Genoa CRL from the configured `SevSnpVcekResolver` and refuses the report
+unless the CRL:
+
+- is issued by, and carries a valid RSASSA-PSS signature from, the pinned
+  Genoa ARK;
+- has a `nextUpdate` and is inside its `thisUpdate`..`nextUpdate` window;
+- revokes neither the pinned ASK nor the ARK.
+
+A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
+
+`AmdKdsSevSnpVcekResolver` asks KDS at most once an hour while it holds a
+verified CRL. If KDS is unreachable or returns something that does not verify,
+it keeps using the last verified CRL until that CRL's `nextUpdate`; after that
+there is no revocation information and verification fails closed. A failed
+lookup is not repeated for five minutes. A held CRL that passes its
+`nextUpdate` is refreshed on the next verification rather than at the next
+hourly refresh.
+
+The fallback never applies to a revocation. When KDS returns an authentic CRL
+that revokes the pinned ASK or ARK, the resolver discards the CRL it held and
+fails closed, because the older list is then known to be superseded. The
+revocation is reported whether or not the list is inside its validity window,
+and it does not expire: the resolver stops asking KDS and refuses every later
+lookup, since no later list can make a pinned certificate trustworthy again.
+The attestation crate reports it as `AttestationError::CertificateRevoked`;
+through the resolver it reaches the SDK as a non-retryable
+`ProviderError::Adapter` whose message names the revocation, not as a
+distinct status.
+
+A verified CRL does not replace one with a later `thisUpdate`: if KDS answers
+with an older list than the resolver already holds, the newer one stays in
+use and the answer counts as a failed attempt.
+
+`SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
+check revocation; they remain for callers that verify captured evidence
+offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
 
 What the guard establishes is limited to the release as signed. It does not
 show that a running enclave was given this configuration. Tinfoil's current
