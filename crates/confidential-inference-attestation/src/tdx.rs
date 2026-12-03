@@ -413,6 +413,43 @@ impl TinfoilQuoteVerifier for DcapTdxTinfoilQuoteVerifier {
     }
 }
 
+/// TDATTRIBUTES bits a verified TD may set, in report byte order: only
+/// SEPT_VE_DISABLE (bit 28), which the DCAP verifier already requires.
+const TD_ATTRIBUTES_ALLOWED: [u8; 8] = [0, 0, 0, 0x10, 0, 0, 0, 0];
+/// XFAM bits a verified TD may enable, in report byte order: x87, SSE and AVX
+/// (bits 0-2), AVX-512 state (5-7), PKRU (9) and AMX (17-18). A TD may enable
+/// any subset.
+const XFAM_ALLOWED: [u8; 8] = [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0];
+
+/// Refuse a TD whose attributes or extended features fall outside the
+/// allowed sets.
+///
+/// The DCAP verifier rejects debug and requires SEPT_VE_DISABLE, but it
+/// accepts a TD with supervisor protection keys (30), Key Locker (31),
+/// performance monitoring (63), ICSSD (16), LASS (27), TPA (62) or bits 18-22
+/// set, and does not constrain XFAM. All of those are refused here, the two
+/// protection features ICSSD and LASS included: no captured quote sets them,
+/// and the allowed set is what has been observed, not what would be safe. Neither field is part of
+/// the pinned measurement, so a host could otherwise switch such a feature on
+/// for an unchanged workload.
+fn verify_td_features(td_attributes: &[u8; 8], xfam: &[u8; 8]) -> Result<()> {
+    for (name, actual, allowed) in [
+        ("TDATTRIBUTES", td_attributes, &TD_ATTRIBUTES_ALLOWED),
+        ("XFAM", xfam, &XFAM_ALLOWED),
+    ] {
+        for (index, (actual, allowed)) in actual.iter().zip(allowed).enumerate() {
+            let outside = actual & !allowed;
+            if outside != 0 {
+                return Err(AttestationError::InvalidEvidence(format!(
+                    "TDX quote sets {name} bit {}, which is not allowed",
+                    index * 8 + outside.trailing_zeros() as usize
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_tcb_status(verified: &dcap_qvl::verify::VerifiedReport) -> Result<()> {
     if verified.status != "UpToDate" {
         return Err(AttestationError::InvalidEvidence(format!(
@@ -438,17 +475,25 @@ fn validate_tcb_status(verified: &dcap_qvl::verify::VerifiedReport) -> Result<()
     Ok(())
 }
 
+/// The TD report of a quote, for any supported report version.
+///
+/// The TD feature check lives here so that no caller can read a report's
+/// measurements without it having passed.
 fn tdx_report(quote: &Quote) -> Result<&TDReport10> {
-    match &quote.report {
-        Report::TD10(report) => Ok(report),
-        Report::TD15(report) => Ok(&report.base),
+    let report = match &quote.report {
+        Report::TD10(report) => report,
+        Report::TD15(report) => &report.base,
         // A TD 1.5ex quote carries the TDX 1.5 report followed by signed
         // (but not appraised) extension fields; the report 1.0 fields are base.
-        Report::TD15Ex(report) => Ok(&report.base.base),
-        Report::SgxEnclave(_) => Err(AttestationError::InvalidEvidence(
-            "TDX verifier received an SGX quote".into(),
-        )),
-    }
+        Report::TD15Ex(report) => &report.base.base,
+        Report::SgxEnclave(_) => {
+            return Err(AttestationError::InvalidEvidence(
+                "TDX verifier received an SGX quote".into(),
+            ))
+        }
+    };
+    verify_td_features(&report.td_attributes, &report.xfam)?;
+    Ok(report)
 }
 
 fn dcap_collateral_valid_until_epoch_millis(collateral: &QuoteCollateralV3) -> Result<u64> {
@@ -566,6 +611,78 @@ mod tests {
     enum DcapCollateralNestedJsonField {
         TcbInfo,
         QeIdentity,
+    }
+
+    #[test]
+    fn td_features_outside_the_allowed_sets_are_refused() {
+        // The values the three TDX quotes in this repository carry: the two
+        // upstream dcap-qvl samples (XFAM 0x602e7) and one provider capture
+        // (the RedPill fixture, XFAM 0x207).
+        let attributes = [0, 0, 0, 0x10, 0, 0, 0, 0];
+        for xfam in [
+            [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0],
+            [0x07, 0x02, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+        ] {
+            verify_td_features(&attributes, &xfam).unwrap();
+        }
+        verify_td_features(&[0; 8], &[0; 8]).unwrap();
+
+        // PKS (30), Key Locker (31) and PERFMON (63); debug (0) for completeness.
+        for bit in [0_usize, 30, 31, 63] {
+            let mut bad = attributes;
+            bad[bit / 8] |= 1 << (bit % 8);
+            let error = verify_td_features(&bad, &[0; 8]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("TDATTRIBUTES bit {bit},")),
+                "{error}"
+            );
+        }
+        // MPX (3, 4), processor trace (8), CET (11, 12) and bits with no
+        // allowed feature (16, 19, 62).
+        for bit in [3_usize, 4, 8, 11, 12, 16, 19, 62] {
+            let mut bad = [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0];
+            bad[bit / 8] |= 1 << (bit % 8);
+            let error = verify_td_features(&attributes, &bad)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(&format!("XFAM bit {bit},")), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_report_cannot_be_read_without_passing_the_feature_check() {
+        // TDATTRIBUTES is followed directly by XFAM in the TD report body,
+        // which starts 48 bytes into a v4 quote and 54 bytes into a v5 one.
+        let features = |quote: &[u8]| {
+            let needle = [TD_ATTRIBUTES_ALLOWED, [0xE7, 0x02, 0x06, 0, 0, 0, 0, 0]].concat();
+            let at = quote
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap();
+            assert!(at == 48 + 120 || at == 54 + 120, "{at}");
+            (at, at + 8)
+        };
+        let report = |quote: &[u8]| {
+            let quote = Quote::parse(quote).unwrap();
+            tdx_report(&quote).map(|report| (report.td_attributes, report.xfam))
+        };
+        for sample in [SAMPLE_QUOTE, SAMPLE_TD15EX_QUOTE] {
+            let (attributes, xfam) = report(sample).unwrap();
+            assert_eq!(attributes, TD_ATTRIBUTES_ALLOWED);
+            verify_td_features(&attributes, &xfam).unwrap();
+
+            let (td_attributes_at, xfam_at) = features(sample);
+            let mut pks = sample.to_vec();
+            pks[td_attributes_at + 3] |= 0x40;
+            let error = report(&pks).unwrap_err().to_string();
+            assert!(error.contains("TDATTRIBUTES bit 30,"), "{error}");
+
+            let mut mpx = sample.to_vec();
+            mpx[xfam_at] |= 0x08;
+            let error = report(&mpx).unwrap_err().to_string();
+            assert!(error.contains("XFAM bit 3,"), "{error}");
+        }
     }
 
     #[test]

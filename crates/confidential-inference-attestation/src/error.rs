@@ -19,6 +19,12 @@ pub enum AttestationError {
     #[error("invalid X.509 certificate: {0}")]
     InvalidCertificate(String),
 
+    /// A revocation list that verified names a certificate the verifier
+    /// relies on. Unlike a list that could not be fetched or verified, this
+    /// is an authentic answer and must never be replaced by an older list.
+    #[error("certificate revoked: {0}")]
+    CertificateRevoked(String),
+
     #[error("reference values are missing provider {provider}")]
     MissingProviderReference { provider: String },
 

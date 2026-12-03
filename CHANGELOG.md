@@ -19,7 +19,8 @@ JSON check set, and existing test expectations. That is acceptable because
   single floor (SNP `14`, microcode `72`) admitted Genoa hosts the bulletin
   rates as vulnerable. A v3+ report naming a variant without a published
   minimum is refused instead of being given a guessed one; a v2 report, which
-  carries no CPUID, must still meet the variant-independent SNP minimum.
+  carries no CPUID, must meet the variant-independent SNP minimum and the
+  highest microcode minimum of any variant (`0x54`).
 #### Signed Tinfoil releases that enable a router override are refused
 
 - `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
@@ -47,6 +48,36 @@ JSON check set, and existing test expectations. That is acceptable because
 - Fetching PPQ evidence now needs HTTPS egress to the bundle's `domain`
   (today `inference.tinfoil.sh`) as well as to PPQ's own endpoints. A
   mismatch is reported as a retryable outage.
+#### TDX quotes with unexpected TD attributes or XFAM bits are refused
+
+- The TDX verifier now refuses a quote whose TDATTRIBUTES set any bit other
+  than SEPT_VE_DISABLE, or whose XFAM enables a feature outside x87, SSE, AVX,
+  AVX-512, PKRU and AMX. The DCAP verifier already rejects debug, but accepted
+  supervisor protection keys, Key Locker and performance monitoring and did
+  not constrain XFAM; neither field is part of the pinned measurement.
+#### SEV-SNP verification checks AMD's revocation list
+
+- Live Tinfoil and PPQ verification, `pin tinfoil` and `pin ppq` now fetch
+  AMD's Genoa certificate revocation list from KDS and refuse the report when
+  the CRL is not issued and signed by the pinned Genoa ARK, is outside its
+  `thisUpdate`..`nextUpdate` window, or revokes the pinned ASK or ARK. The
+  SDK previously had no SEV-SNP revocation check.
+- `SevSnpVcekResolver` gains a required `resolve_crl` method; custom
+  implementations must provide AMD's CRL. `AmdKdsSevSnpVcekResolver` serves a
+  verified CRL from memory for an hour, keeps the last verified CRL until its
+  `nextUpdate` when KDS cannot be reached, and fails after that. A CRL that
+  revokes the pinned ASK or ARK is never answered with the older CRL: the
+  resolver drops the one it held and refuses every later lookup. The
+  attestation crate reports that case as the new
+  `AttestationError::CertificateRevoked`; the resolver surfaces it as a
+  non-retryable `ProviderError::Adapter`. A verified CRL issued before the
+  one already held is not accepted in its place.
+- New: `verify_genoa_crl_window_at`, which also returns `thisUpdate`.
+- A client with only PPQ routes now installs the AMD KDS resolver by default,
+  because PPQ bundles carry their own VCEK but not AMD's CRL.
+- New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
+  and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
+  still verifies without a revocation check.
 
 #### Dependency integration
 
