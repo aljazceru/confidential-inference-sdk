@@ -144,6 +144,8 @@ JSON check set, and existing test expectations. That is acceptable because
   and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
   still verifies without a revocation check.
 - Every Tinfoil and PPQ attestation now has a `tinfoil_launch_config` check:
+- Every quote-verified Tinfoil attestation and every PPQ attestation now
+  has a `tinfoil_launch_config` check:
   the SNP report's `HOST_DATA` or the TDX quote's `MRCONFIGID` must be all
   zero or equal the SHA-256 of the signed release's configuration. Newer
   Tinfoil CVM images take their configuration hash from that field, which

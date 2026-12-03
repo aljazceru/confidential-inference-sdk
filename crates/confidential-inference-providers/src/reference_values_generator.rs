@@ -285,6 +285,24 @@ pub fn generate_tinfoil_live_reference_values(
         ));
     }
 
+    // The hash is pinned in one form, and only next to a capture it accepts.
+    let release_config_sha256 = input
+        .release_config_sha256
+        .as_deref()
+        .map(|hash| normalize_sha256_hex(hash, "release_config_sha256"))
+        .transpose()?;
+    if release_config_sha256.is_some()
+        && !confidential_inference_attestation::tinfoil_launch_config_accepted(
+            input.verified_quote.launch_config_id.as_deref(),
+            release_config_sha256.as_deref(),
+        )
+    {
+        return Err(ProviderError::Compatibility(
+            "verified Tinfoil quote HOST_DATA/MRCONFIGID is neither zero nor the release config hash"
+                .into(),
+        ));
+    }
+
     let mut routes = BTreeMap::new();
     routes.insert(
         input.route.route_id.clone(),
@@ -296,7 +314,7 @@ pub fn generate_tinfoil_live_reference_values(
             trust_tier: input.route.trust_tier.clone(),
             accepted_cpu_tees: vec![input.verified_quote.hardware.cpu.clone()],
             accepted_snp_platform_info: input.verified_quote.snp_platform_info,
-            accepted_tinfoil_config_sha256: input.release_config_sha256.clone(),
+            accepted_tinfoil_config_sha256: release_config_sha256,
             e2ee_public_key_digest: NOT_APPLICABLE_KEY_DIGEST.into(),
             response_signing_key_digest: None,
             tls_spki_sha256: Some(format!("sha256:{spki_sha256}")),
@@ -861,6 +879,36 @@ mod tests {
         let route = &payload.providers["tinfoil-live"].routes[ROUTE_ID];
 
         assert_eq!(route.accepted_snp_platform_info, Some(0x26));
+    }
+
+    #[test]
+    fn tinfoil_reference_values_pin_a_normalised_release_config_hash() {
+        let hash = "AB".repeat(32);
+        let pinned = |launch_config_id: Option<String>, release: &str| {
+            let mut input = input();
+            input.verified_quote.launch_config_id = launch_config_id;
+            input.release_config_sha256 = Some(release.into());
+            generate_tinfoil_live_reference_values(input).map(|payload| {
+                payload.providers["tinfoil-live"].routes[ROUTE_ID]
+                    .accepted_tinfoil_config_sha256
+                    .clone()
+            })
+        };
+        let lower = Some(hash.to_ascii_lowercase());
+        // Prefix and case are normalised to what the verifier compares.
+        assert_eq!(
+            pinned(Some("00".repeat(48)), &format!("sha256:{hash}")).unwrap(),
+            lower
+        );
+        assert_eq!(
+            pinned(Some(format!("{hash}{}", "00".repeat(16))), &hash).unwrap(),
+            lower
+        );
+        // Not a digest, a capture launched with another config, and a
+        // capture whose verifier did not report the field.
+        assert!(pinned(Some("00".repeat(48)), "abcd").is_err());
+        assert!(pinned(Some("cd".repeat(48)), &hash).is_err());
+        assert!(pinned(None, &hash).is_err());
     }
 
     #[test]

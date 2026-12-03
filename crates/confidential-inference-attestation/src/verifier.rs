@@ -168,8 +168,28 @@ struct VerifiedProviderLiveEvidence {
     launch_config_id: Option<String>,
 }
 
-const TINFOIL_LAUNCH_CONFIG_ERROR: &str =
-    "enclave HOST_DATA/MRCONFIGID is neither zero nor the pinned release's config hash";
+/// Record the `tinfoil_launch_config` check for a Tinfoil-built enclave.
+fn push_tinfoil_launch_config_check(
+    checks: &mut BTreeMap<String, CheckResult>,
+    errors: &mut Vec<VerdictError>,
+    launch_config_id: Option<&str>,
+    route_reference: &crate::RouteReference,
+) {
+    push_check(
+        checks,
+        errors,
+        "tinfoil_launch_config",
+        crate::tinfoil_launch_config_accepted(
+            launch_config_id,
+            route_reference.accepted_tinfoil_config_sha256.as_deref(),
+        ),
+        if launch_config_id.is_none() {
+            "quote verifier did not report the enclave's HOST_DATA/MRCONFIGID"
+        } else {
+            "enclave HOST_DATA/MRCONFIGID is neither zero nor the pinned release's config hash"
+        },
+    );
+}
 
 struct LiveCaptureMetadata<'a> {
     provider: &'a str,
@@ -658,15 +678,14 @@ fn verify_provider_live_evidence(
             measurement_accepted,
             "PPQ TEE measurement is not pinned in reference values",
         );
-        push_check(
+    }
+    // PPQ enclaves are Tinfoil-built; so is any provider that reports the field.
+    if evidence.evidence_family == "ppq_ehbp" || evidence.launch_config_id.is_some() {
+        push_tinfoil_launch_config_check(
             &mut checks,
             &mut errors,
-            "tinfoil_launch_config",
-            crate::tinfoil_launch_config_accepted(
-                evidence.launch_config_id.as_deref(),
-                route_reference.accepted_tinfoil_config_sha256.as_deref(),
-            ),
-            TINFOIL_LAUNCH_CONFIG_ERROR,
+            evidence.launch_config_id.as_deref(),
+            route_reference,
         );
     }
     let hardware_verified = match &request.policy.hardware.cpu {
@@ -2298,15 +2317,11 @@ fn verify_tinfoil_verified_evidence(
 
     // Structured fixtures carry no quote; only a verified quote has the field.
     if evidence.cpu_quote_verified {
-        push_check(
+        push_tinfoil_launch_config_check(
             &mut checks,
             &mut errors,
-            "tinfoil_launch_config",
-            crate::tinfoil_launch_config_accepted(
-                evidence.launch_config_id.as_deref(),
-                route_reference.accepted_tinfoil_config_sha256.as_deref(),
-            ),
-            TINFOIL_LAUNCH_CONFIG_ERROR,
+            evidence.launch_config_id.as_deref(),
+            route_reference,
         );
     }
 
@@ -3262,7 +3277,11 @@ fn check_is_required(name: &str, state: &CheckResult, policy: &VerificationPolic
         || policy.provenance.source_attestation
         || policy.provenance.dependency_sbom;
     match name {
-        "route_metadata_binding" | "tcb_compose_hash" | "response_signing_key_binding" => true,
+        "route_metadata_binding"
+        | "tcb_compose_hash"
+        | "response_signing_key_binding"
+        | "snp_platform_info"
+        | "tinfoil_launch_config" => true,
         "cpu_tee" | "cpu_measurement_reference" => {
             !matches!(policy.hardware.cpu, CpuTeeRequirement::NotRequired)
         }
@@ -3322,6 +3341,8 @@ fn check_evidence_refs(name: &str) -> Vec<String> {
             | "image_provenance"
             | "model_artifact_provenance"
             | "response_signing_key_binding"
+            | "snp_platform_info"
+            | "tinfoil_launch_config"
             | "tls_binding"
     ) {
         refs.push("provider_registry_digest".into());
@@ -3714,6 +3735,46 @@ mod tests {
             verdict.checks.get("cpu_measurement_reference"),
             Some(&CheckResult::Failed)
         );
+        // The launch-config check runs for PPQ: zero passes, the pinned
+        // release's hash passes, another hash or an unreported field fails.
+        let launch_config = |observed: Option<String>, pinned: Option<String>| {
+            let mut request = request.clone();
+            let mut evidence = evidence.clone();
+            evidence.launch_config_id = observed;
+            request
+                .reference_values
+                .providers
+                .get_mut(&request.route.provider)
+                .unwrap()
+                .routes
+                .get_mut(&request.route.route_id)
+                .unwrap()
+                .accepted_tinfoil_config_sha256 = pinned;
+            let verdict =
+                verify_provider_live_evidence(request, evidence, &FailClosedGpuAttestationVerifier)
+                    .unwrap();
+            assert!(verdict.check_outcomes["tinfoil_launch_config"].required);
+            verdict.checks["tinfoil_launch_config"].clone()
+        };
+        let (hash, other) = ("ab".repeat(32), "cd".repeat(32));
+        assert_eq!(
+            verdict.checks.get("tinfoil_launch_config"),
+            Some(&CheckResult::Verified)
+        );
+        assert_eq!(
+            launch_config(Some("00".repeat(32)), Some(hash.clone())),
+            CheckResult::Verified
+        );
+        assert_eq!(
+            launch_config(Some(hash.clone()), Some(hash.clone())),
+            CheckResult::Verified
+        );
+        assert_eq!(
+            launch_config(Some(other), Some(hash.clone())),
+            CheckResult::Failed
+        );
+        assert_eq!(launch_config(Some(hash.clone()), None), CheckResult::Failed);
+        assert_eq!(launch_config(None, Some(hash)), CheckResult::Failed);
         request.policy.freshness = FreshnessPolicy::PerRequest;
         let verdict =
             verify_provider_live_evidence(request, evidence, &FailClosedGpuAttestationVerifier)

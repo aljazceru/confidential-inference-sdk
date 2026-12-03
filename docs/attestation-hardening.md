@@ -401,7 +401,8 @@ to that configuration depends on the CVM image:
   quote's `MRCONFIGID`. The host sets both at launch and the launch
   measurement covers neither.
 
-So every Tinfoil and PPQ attestation runs the `tinfoil_launch_config` check
+So every quote-verified Tinfoil attestation and every PPQ attestation runs
+the `tinfoil_launch_config` check
 (`tinfoil_launch_config_accepted`): `HOST_DATA` / `MRCONFIGID` must be all
 zero, or equal the SHA-256 of the release's configuration, which `pin tinfoil`
 and `pin ppq` record as `accepted_tinfoil_config_sha256` (followed by zeros
@@ -417,7 +418,9 @@ in the longer `MRCONFIGID`). `pin` applies the same test to its captures.
 
 The zero rule rests on Tinfoil's boot code (`cvmimage`, `tinfoil/cmd/boot`)
 as read on 2026-12-03, not on anything the SDK measures. Live router and PPQ
-enclaves reported a zero `HOST_DATA` on that date.
+enclaves reported a zero `HOST_DATA` on that date. Both served SEV-SNP
+evidence, and `pin` accepts only SEV-SNP releases, so the `MRCONFIGID` side
+of the rule has not been seen against a live Tinfoil TDX enclave.
 
 The 1 MiB limit bounds the configuration's bytes, not the parsed document:
 YAML aliases are expanded during parsing. The guard runs after the release
