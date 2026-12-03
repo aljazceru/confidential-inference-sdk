@@ -10,6 +10,20 @@ public capture of Tinfoil's attestation endpoint
 (`https://inference.tinfoil.sh/.well-known/tinfoil-attestation`: TLS leaf
 certificate and SEV-SNP attestation body) plus the matching AMD-issued VCEK
 certificate; it contains no credentials and exercises the real SNP verifier
+offline. `evidence/privatemode/` holds a real Privatemode (Edgeless Contrast
+v1.24.0) coordinator attestation captured on 2026-09-18 (~07:40Z) from
+`POST https://api.privatemode.ai/privatemode/v1/attest` with SDK
+`privatemode-ai@1.56.0`: `attest-request.json` is the request body with the
+32-byte nonce, and `attestation-document.json` is the base64-decoded
+`AttestationDoc` of the response (SEV-SNP report and AMD certificate chain,
+manifest history, coordinator root and mesh CA certificates). Its `policies`
+array was trimmed from nine documents to the one whose SHA-256 is the report's
+`host_data` (the coordinator's own policy), which shrinks the file from about
+2 MB to about 160 KB; policies are not covered by the report signature or
+`report_data`, so every cryptographic check still runs against unmodified
+captured bytes. It contains no credentials (the API key travels only in a
+request header, which was not recorded) and exercises the Privatemode verifier
+offline. The remaining evidence files model provider and failure scenarios and
 offline. `evidence/nvidia-nras/` holds a public NVIDIA NRAS v4 detached EAT for
 an eight-GPU host (`detached-eat.json`: the overall token and one token per
 GPU, captured 2026-10-17 by the confidentialinference.net verifier from a

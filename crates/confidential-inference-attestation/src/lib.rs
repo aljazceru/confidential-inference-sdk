@@ -12,6 +12,7 @@ mod evidence;
 mod gpu;
 mod policy;
 mod ppq;
+mod privatemode;
 mod redpill;
 mod reference_values;
 mod sev_snp;
@@ -57,6 +58,10 @@ pub use policy::{
     StaleVerdictPolicy, VerificationPolicy,
 };
 pub use ppq::{parse_ppq_ehbp_evidence, verify_ppq_ehbp_quote, ParsedPpqEvidence};
+pub use privatemode::{
+    verify_privatemode_attestation, verify_privatemode_attestation_at,
+    PrivatemodeAttestationRequest, VerifiedPrivatemodeAttestation,
+};
 pub use redpill::{
     redpill_aci_jcs_digest, redpill_aci_quote_bytes, redpill_aci_tee_measurement,
     verify_redpill_aci_capture, verify_redpill_aci_signature, VerifiedRedpillAciCapture,

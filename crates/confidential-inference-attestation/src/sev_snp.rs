@@ -10,13 +10,13 @@ use ring::signature::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use x509_cert::der::{Decode, Encode};
 
-const REPORT_LEN: usize = 1184;
+pub(crate) const REPORT_LEN: usize = 1184;
 const SIGNED_LEN: usize = 672;
-const CHIP_ID: std::ops::Range<usize> = 416..480;
-const REPORT_DATA: std::ops::Range<usize> = 80..144;
-const MEASUREMENT: std::ops::Range<usize> = 144..192;
-const REPORTED_TCB: std::ops::Range<usize> = 384..392;
-const GENOA_ASK_DER_B64: &str = concat!(
+pub(crate) const CHIP_ID: std::ops::Range<usize> = 416..480;
+pub(crate) const REPORT_DATA: std::ops::Range<usize> = 80..144;
+pub(crate) const MEASUREMENT: std::ops::Range<usize> = 144..192;
+pub(crate) const REPORTED_TCB: std::ops::Range<usize> = 384..392;
+pub(crate) const GENOA_ASK_DER_B64: &str = concat!(
     "MIIGiTCCBDigAwIBAgIDAgACMEYGCSqGSIb3DQEBCjA5oA8wDQYJYIZIAWUDBAICBQChHDAa",
     "BgkqhkiG9w0BAQgwDQYJYIZIAWUDBAICBQCiAwIBMKMDAgEBMHsxFDASBgNVBAsMC0VuZ2lu",
     "ZWVyaW5nMQswCQYDVQQGEwJVUzEUMBIGA1UEBwwLU2FudGEgQ2xhcmExCzAJBgNVBAgMAkNB",
@@ -50,7 +50,7 @@ const GENOA_ASK_DER_B64: &str = concat!(
     "kylyORlsaxOLKYOWjaDTSFaq1NIwodHp7X9fOG48uRuJWS8GmifD969sC4Ut2FJFoklceBVU",
     "NCHR"
 );
-const GENOA_ARK_DER_B64: &str = concat!(
+pub(crate) const GENOA_ARK_DER_B64: &str = concat!(
     "MIIGYzCCBBKgAwIBAgIDAgAAMEYGCSqGSIb3DQEBCjA5oA8wDQYJYIZIAWUDBAICBQChHDAa",
     "BgkqhkiG9w0BAQgwDQYJYIZIAWUDBAICBQCiAwIBMKMDAgEBMHsxFDASBgNVBAsMC0VuZ2lu",
     "ZWVyaW5nMQswCQYDVQQGEwJVUzEUMBIGA1UEBwwLU2FudGEgQ2xhcmExCzAJBgNVBAgMAkNB",
@@ -201,14 +201,7 @@ pub fn verify_tinfoil_quote_with_vcek_at(
     let cert = x509_cert::Certificate::from_der(vcek_der)
         .map_err(|err| AttestationError::InvalidCertificate(err.to_string()))?;
     verify_genoa_certificate_chain(&cert)?;
-    let spki = cert.tbs_certificate().subject_public_key_info();
-    let public_key = spki.subject_public_key.as_bytes().ok_or_else(|| {
-        AttestationError::InvalidCertificate("VCEK public key is not octet-aligned".into())
-    })?;
-    let signature = report_signature(report)?;
-    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, public_key)
-        .verify(&report[..SIGNED_LEN], &signature)
-        .map_err(|_| invalid("SEV-SNP report signature is invalid"))?;
+    verify_report_signature(report, &cert)?;
 
     verify_amd_vcek_extensions(&cert, &report[CHIP_ID], &report[REPORTED_TCB])?;
     let platform_info = verify_report_policy(report)?;
@@ -255,7 +248,27 @@ pub fn verify_tinfoil_quote_with_vcek_at(
     quote.snp_platform_info = Some(platform_info);
     Ok(quote)
 }
-fn ensure_vcek_validity(not_before_ms: u64, not_after_ms: u64, now_ms: u64) -> Result<()> {
+
+/// Verify the report's ECDSA P-384 signature over its signed prefix under the VCEK.
+///
+/// Shared with the Privatemode verifier; the caller must already have checked
+/// that `report` is exactly `REPORT_LEN` bytes.
+pub(crate) fn verify_report_signature(report: &[u8], vcek: &x509_cert::Certificate) -> Result<()> {
+    let spki = vcek.tbs_certificate().subject_public_key_info();
+    let public_key = spki.subject_public_key.as_bytes().ok_or_else(|| {
+        AttestationError::InvalidCertificate("VCEK public key is not octet-aligned".into())
+    })?;
+    let signature = report_signature(report)?;
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_FIXED, public_key)
+        .verify(&report[..SIGNED_LEN], &signature)
+        .map_err(|_| invalid("SEV-SNP report signature is invalid"))
+}
+
+pub(crate) fn ensure_vcek_validity(
+    not_before_ms: u64,
+    not_after_ms: u64,
+    now_ms: u64,
+) -> Result<()> {
     if now_ms < not_before_ms || now_ms >= not_after_ms {
         return Err(AttestationError::InvalidCertificate(
             "Genoa VCEK is outside its validity period".into(),
@@ -264,7 +277,7 @@ fn ensure_vcek_validity(not_before_ms: u64, not_after_ms: u64, now_ms: u64) -> R
     Ok(())
 }
 
-fn validate_report_version(report: &[u8]) -> Result<u32> {
+pub(crate) fn validate_report_version(report: &[u8]) -> Result<u32> {
     let version = le_u32(report, 0)?;
     if !(2..=5).contains(&version) {
         return Err(invalid(format!(
@@ -274,7 +287,7 @@ fn validate_report_version(report: &[u8]) -> Result<u32> {
     Ok(version)
 }
 
-fn verify_report_reserved_fields(report: &[u8], version: u32) -> Result<()> {
+pub(crate) fn verify_report_reserved_fields(report: &[u8], version: u32) -> Result<()> {
     let reserved_ranges = if version == 2 {
         [
             76..80,
@@ -418,7 +431,11 @@ const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
 /// it must meet the SNP firmware SPL, which is identical across the variants,
 /// and the highest microcode minimum of any variant, the only level that
 /// satisfies the bulletin whichever variant produced the report.
-fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8]) -> Result<()> {
+pub(crate) fn verify_amd_bulletin_tcb(
+    report: &[u8],
+    reported_tcb: &[u8],
+    current_tcb: &[u8],
+) -> Result<()> {
     let version = le_u32(report, 0)?;
     let (variant, snp, microcode) = if version >= 3 {
         let (family, model, stepping) = (report[392], report[393], report[394]);
@@ -464,13 +481,13 @@ fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8
     Ok(())
 }
 
-fn tcb_at_least(candidate: &[u8], minimum: &[u8]) -> bool {
+pub(crate) fn tcb_at_least(candidate: &[u8], minimum: &[u8]) -> bool {
     [0, 1, 6, 7]
         .into_iter()
         .all(|index| candidate[index] >= minimum[index])
 }
 
-fn verify_amd_vcek_extensions(
+pub(crate) fn verify_amd_vcek_extensions(
     cert: &x509_cert::Certificate,
     hwid: &[u8],
     tcb: &[u8],
@@ -567,7 +584,7 @@ fn decode_hex_32(value: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
-fn le_u32(bytes: &[u8], offset: usize) -> Result<u32> {
+pub(crate) fn le_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(
         bytes
             .get(offset..offset + 4)
@@ -577,7 +594,7 @@ fn le_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     ))
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -601,7 +618,7 @@ fn pinned_genoa_authorities() -> Result<(x509_cert::Certificate, x509_cert::Cert
     Ok((ask, ark, ark_der))
 }
 
-fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
+pub(crate) fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
     let (ask, ark, ark_der) = pinned_genoa_authorities()?;
     verify_genoa_chain_certs(vcek, &ask, &ark, &ark_der)
 }

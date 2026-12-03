@@ -31,8 +31,9 @@ pub use confidential_inference_attestation::TinfoilLiveCaptureEvidence;
 pub use contrast::{
     require_privatemode_contrast_images_verified, summarize_privatemode_contrast_initdata_texts,
     summarize_privatemode_contrast_manifest_bytes, verify_privatemode_contrast_active_evidence,
-    PrivatemodeContrastActiveEvidence, PrivatemodeContrastActiveVerification,
-    PrivatemodeContrastImageSummary, PrivatemodeContrastManifestSummary,
+    verify_privatemode_contrast_attested_evidence, PrivatemodeContrastActiveEvidence,
+    PrivatemodeContrastActiveVerification, PrivatemodeContrastImageSummary,
+    PrivatemodeContrastManifestSummary,
 };
 pub use dcap_tdx::{
     DcapTdxCollateralCacheEvent, DcapTdxCollateralCacheMetric, DcapTdxCollateralFetchEvent,
