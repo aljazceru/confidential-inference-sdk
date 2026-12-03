@@ -21,6 +21,7 @@ JSON check set, and existing test expectations. That is acceptable because
   minimum is refused instead of being given a guessed one; a v2 report, which
   carries no CPUID, must meet the variant-independent SNP minimum and the
   highest microcode minimum of any variant (`0x54`).
+
 #### Signed Tinfoil releases that enable a router override are refused
 
 - `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
@@ -39,10 +40,24 @@ JSON check set, and existing test expectations. That is acceptable because
   run a digest-pinned image of the repository that signed the release
   (new `verify_tinfoil_upstream_image`). A config that uses a YAML merge
   key anywhere is refused, and keys are matched whatever YAML tag they carry.
-- This is a pin-time check of the signed release only. The SDK does not
-  compare the configuration hash with a quote's `host_data` or
-  `mr_config_id`, so it does not show that a running enclave was launched
-  with the signed configuration.
+- Every quote-verified Tinfoil attestation and every PPQ attestation now
+  has a `tinfoil_launch_config` check:
+  the SNP report's `HOST_DATA` or the TDX quote's `MRCONFIGID` must be all
+  zero or equal the SHA-256 of the signed release's configuration. Newer
+  Tinfoil CVM images take their configuration hash from that field, which
+  the launch measurement does not cover, so a host could otherwise run the
+  pinned image with another configuration.
+  - `pin tinfoil` and `pin ppq` record the hash as
+    `RouteReference::accepted_tinfoil_config_sha256` and refuse captures
+    that fail the same test. A pin without the field accepts only a zero
+    value, so existing pins keep working for enclaves launched without one.
+  - New API: `tinfoil_launch_config_accepted`,
+    `verify_tinfoil_sigstore_release` / `TinfoilSignedRelease`,
+    `VerifiedTinfoilQuote::launch_config_id`, and
+    `TinfoilLiveReferenceValuesInput::release_config_sha256`.
+  - A custom `TinfoilQuoteVerifier` must set `launch_config_id`; a quote
+    without it fails the check.
+
 #### dstack compose images and MRCONFIGID are checked
 
 - `parse_dstack_workload_images` now reads the Compose file a dstack
@@ -67,6 +82,7 @@ JSON check set, and existing test expectations. That is acceptable because
 - `WorkloadImage::is_digest_pinned` now also rejects an all-zero digest and a
   `$` in the repository, so signed reference values carrying either fail
   validation as an unpinned workload image.
+
 #### NVIDIA GPU attestation appraises every GPU
 
 - `NvidiaNrasJwtVerifier` no longer accepts the overall NRAS token alone as
@@ -84,7 +100,6 @@ JSON check set, and existing test expectations. That is acceptable because
   one key for it, or a key marked for a use other than signing, is refused. A
   token whose `iat` or `nbf` is more than 60 seconds in the future is refused.
 - NRAS and JWKS response bodies are read with an 8 MiB cap.
-- `nbf` and `iat` may lie up to 60 seconds ahead of the verifier's clock.
 - The SDK refetches NVIDIA's JWKS, at most once a minute, when evidence names
   a signing key the cached JWKS lacks. A key rotation previously refused
   every GPU-gated request until the hourly cache expired.
@@ -97,6 +112,7 @@ JSON check set, and existing test expectations. That is acceptable because
   Blackwell and a Hopper (H100) eight-GPU host.
 - `NvidiaNrasRemoteClient::submit_gpu_evidence` still returns only the overall
   token; `attest_gpu_evidence` is the call that keeps the per-GPU tokens.
+
 #### PPQ evidence must name the enclave key the router is serving
 
 - `PpqPrivateHttpProvider::fetch_evidence` now handshakes with the `domain`
@@ -113,6 +129,7 @@ JSON check set, and existing test expectations. That is acceptable because
 - Fetching PPQ evidence now needs HTTPS egress to the bundle's `domain`
   (today `inference.tinfoil.sh`) as well as to PPQ's own endpoints. A
   mismatch is reported as a retryable outage.
+
 #### TDX quotes with unexpected TD attributes or XFAM bits are refused
 
 - The TDX verifier now refuses a quote whose TDATTRIBUTES set any bit other
@@ -120,6 +137,7 @@ JSON check set, and existing test expectations. That is acceptable because
   AVX-512, PKRU and AMX. The DCAP verifier already rejects debug, but accepted
   supervisor protection keys, Key Locker and performance monitoring and did
   not constrain XFAM; neither field is part of the pinned measurement.
+
 #### SEV-SNP verification checks AMD's revocation list
 
 - Live Tinfoil and PPQ verification, `pin tinfoil` and `pin ppq` now fetch
@@ -143,24 +161,6 @@ JSON check set, and existing test expectations. That is acceptable because
 - New: `verify_genoa_crl_at`, `verify_tinfoil_quote_with_vcek_and_crl[_at]`
   and `SevSnpTinfoilQuoteVerifier::with_crl`. `SevSnpTinfoilQuoteVerifier::new`
   still verifies without a revocation check.
-- Every Tinfoil and PPQ attestation now has a `tinfoil_launch_config` check:
-- Every quote-verified Tinfoil attestation and every PPQ attestation now
-  has a `tinfoil_launch_config` check:
-  the SNP report's `HOST_DATA` or the TDX quote's `MRCONFIGID` must be all
-  zero or equal the SHA-256 of the signed release's configuration. Newer
-  Tinfoil CVM images take their configuration hash from that field, which
-  the launch measurement does not cover, so a host could otherwise run the
-  pinned image with another configuration.
-  - `pin tinfoil` and `pin ppq` record the hash as
-    `RouteReference::accepted_tinfoil_config_sha256` and refuse captures
-    that fail the same test. A pin without the field accepts only a zero
-    value, so existing pins keep working for enclaves launched without one.
-  - New API: `tinfoil_launch_config_accepted`,
-    `verify_tinfoil_sigstore_release` / `TinfoilSignedRelease`,
-    `VerifiedTinfoilQuote::launch_config_id`, and
-    `TinfoilLiveReferenceValuesInput::release_config_sha256`.
-  - A custom `TinfoilQuoteVerifier` must set `launch_config_id`; a quote
-    without it fails the check.
 
 #### Dependency integration
 
