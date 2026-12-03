@@ -19,7 +19,8 @@ JSON check set, and existing test expectations. That is acceptable because
   single floor (SNP `14`, microcode `72`) admitted Genoa hosts the bulletin
   rates as vulnerable. A v3+ report naming a variant without a published
   minimum is refused instead of being given a guessed one; a v2 report, which
-  carries no CPUID, must still meet the variant-independent SNP minimum.
+  carries no CPUID, must meet the variant-independent SNP minimum and the
+  highest microcode minimum of any variant (`0x54`).
 #### Signed Tinfoil releases that enable a router override are refused
 
 - `verify_tinfoil_sigstore_bundle` (used by `pin tinfoil` and `pin ppq`) now
