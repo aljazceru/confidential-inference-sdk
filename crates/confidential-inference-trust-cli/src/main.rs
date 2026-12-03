@@ -503,6 +503,28 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
+/// The shared shape of every provider pin's `operator-config.json`. `policy` is
+/// always recorded: consumers fail closed on a pin that does not state the
+/// verification policy its artifacts were built and smoked under.
+pub(crate) fn operator_config<K: Serialize, R: Serialize, V: Serialize, M: Serialize>(
+    key_entry: &K,
+    registry: &R,
+    reference_values: &V,
+    compatibility_matrix: &M,
+    api_keys: serde_json::Value,
+    policy: &VerificationPolicy,
+) -> serde_json::Value {
+    serde_json::json!({
+        "demo_provider": false,
+        "trusted_ed25519_signing_keys": [key_entry],
+        "registry": registry,
+        "reference_values": reference_values,
+        "compatibility_matrix": compatibility_matrix,
+        "api_keys": api_keys,
+        "policy": policy,
+    })
+}
+
 async fn pin_chutes(options: PinOptions) -> Result<(), Box<dyn Error>> {
     let api_key = env::var("CHUTES_API_KEY")
         .ok()
@@ -605,6 +627,11 @@ async fn pin_chutes(options: PinOptions) -> Result<(), Box<dyn Error>> {
         payload: reference_values,
     };
 
+    // The policy this pin verifies under and records: exactly the builder
+    // default the self-check ran under before, now explicit so the two cannot
+    // drift apart.
+    let policy = VerificationPolicy::require_attested_e2ee();
+
     // Self-check: the artifacts must load through the same builder path any
     // integrator uses, with the operator key as the exclusive trust root.
     let client = ConfidentialInference::builder()
@@ -617,6 +644,7 @@ async fn pin_chutes(options: PinOptions) -> Result<(), Box<dyn Error>> {
         .reference_values(reference_envelope.clone())
         .compatibility_matrix(matrix_envelope.payload.clone())
         .api_key("chutes", api_key)
+        .policy(policy.clone())
         .build()
         .await?;
 
@@ -635,14 +663,14 @@ async fn pin_chutes(options: PinOptions) -> Result<(), Box<dyn Error>> {
     )?;
     write_json(
         &options.out.join("operator-config.json"),
-        &serde_json::json!({
-            "demo_provider": false,
-            "trusted_ed25519_signing_keys": [key_entry],
-            "registry": registry_envelope,
-            "reference_values": reference_envelope,
-            "compatibility_matrix": matrix_envelope,
-            "api_keys": {"chutes": {"env": "CHUTES_API_KEY"}},
-        }),
+        &operator_config(
+            &key_entry,
+            &registry_envelope,
+            &reference_envelope,
+            &matrix_envelope,
+            serde_json::json!({"chutes": {"env": "CHUTES_API_KEY"}}),
+            &policy,
+        ),
     )?;
     eprintln!(
         "WARNING: these artifacts pin observed, verified measurements (trust-on-first-use). \
@@ -1001,15 +1029,14 @@ async fn pin_tinfoil(options: PinOptions) -> Result<(), Box<dyn Error>> {
     )?;
     write_json(
         &options.out.join("operator-config.json"),
-        &serde_json::json!({
-            "demo_provider": false,
-            "trusted_ed25519_signing_keys": [key_entry],
-            "registry": registry_envelope,
-            "reference_values": reference_envelope,
-            "compatibility_matrix": matrix_envelope,
-            "api_keys": {"tinfoil": {"env": "TINFOIL_API_KEY"}},
-            "policy": policy,
-        }),
+        &operator_config(
+            &key_entry,
+            &registry_envelope,
+            &reference_envelope,
+            &matrix_envelope,
+            serde_json::json!({"tinfoil": {"env": "TINFOIL_API_KEY"}}),
+            &policy,
+        ),
     )?;
     Ok(())
 }
@@ -1169,5 +1196,30 @@ mod tinfoil_pin_tests {
         assert_eq!(written["v"], 2);
         assert!(!dir.join("artifact.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operator_config_records_the_verification_policy() {
+        let policy = VerificationPolicy::require_attested_e2ee();
+        let config = operator_config(
+            &serde_json::json!({"key_id": "test"}),
+            &serde_json::json!({"registry": true}),
+            &serde_json::json!({"reference_values": true}),
+            &serde_json::json!({"matrix": true}),
+            serde_json::json!({"chutes": {"env": "CHUTES_API_KEY"}}),
+            &policy,
+        );
+        assert_eq!(config["policy"], serde_json::to_value(&policy).unwrap());
+        for key in [
+            "demo_provider",
+            "trusted_ed25519_signing_keys",
+            "registry",
+            "reference_values",
+            "compatibility_matrix",
+            "api_keys",
+            "policy",
+        ] {
+            assert!(config.get(key).is_some(), "missing {key}");
+        }
     }
 }
