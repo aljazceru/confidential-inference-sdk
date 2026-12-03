@@ -147,8 +147,12 @@ model and stepping the report carries (report v3+):
 | Bergamo/Siena A2 | `0xA0` / 2 | `0x17` | `0x19` |
 
 A v3+ report naming any other variant is refused: no minimum is guessed. A v2
-report carries no CPUID, so only the SNP SPL, which is the same for every
-variant above, is enforced for it. These checks are in addition to the
+report carries no CPUID, so its variant is unknown. It must meet the SNP SPL,
+which is the same for every variant above, and the highest microcode minimum
+in the table (`0x54`), the only level that satisfies the bulletin whichever
+variant produced the report. A Genoa-X host that reports v2 with microcode
+between `0x4F` and `0x53` is therefore refused although it meets its own
+minimum. These checks are in addition to the
 existing bootloader, launch-TCB and firmware-version minimums.
 
 Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two
@@ -177,6 +181,120 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+## PPQ bundle liveness
+
+PPQ serves a session bundle with no verifier nonce, so the bundle alone does
+not show that the enclave it attests is still in service. When fetching
+evidence, the PPQ adapter makes a WebPKI-validated TLS handshake with the
+`domain` the bundle names and requires the certificate served there to carry
+the same public key (SPKI SHA-256) as the bundle's enclave certificate, which
+the quote's report data binds. A bundle for a retired enclave is refused even
+when its measurement is still pinned.
+
+PPQ caches its bundle, so the first fetch can predate a router key rotation:
+on a mismatch the adapter fetches the bundle once more and then fails. The
+`domain` must be a bare DNS name; IP literals in any spelling are refused.
+
+This check assumes one enclave key answers at `domain` at a time. If PPQ
+served that name from several enclaves with distinct keys, the handshake could
+reach an instance other than the bundle's. The refusal is therefore reported
+as a retryable outage, so the SDK may retry or fail over, not as a verdict
+against the provider.
+
+Fetching PPQ evidence needs HTTPS egress (port 443) to the bundle's `domain`,
+today `inference.tinfoil.sh`, in addition to the route's API and evidence
+endpoints. A deployment with an egress allowlist must include it. The
+handshake also discloses the SDK host's address to that host.
+
+The handshake is made only after the bundle has been authenticated as far as
+that is possible offline. A SEV-SNP bundle carries its VCEK, so the adapter
+first verifies the report against the pinned AMD roots and checks that
+`report_data` binds the enclave certificate the `domain` was matched against;
+a bundle that fails is refused without any connection to the host it names.
+A TDX bundle needs Intel collateral and is authenticated only afterwards, so
+for TDX the handshake still precedes quote verification.
+
+This is a liveness check at evidence time, enforced by the adapter. It is not
+a per-request challenge: PPQ freshness stays bounded by the session evidence,
+and request confidentiality still rests on HPKE encryption to the quote-bound
+key, not on this handshake.
+## TDX TD attributes and XFAM
+
+After DCAP verification the TDX verifier checks two report fields that are not
+part of the pinned measurement, so a host cannot change them under an
+unchanged workload:
+
+- TDATTRIBUTES may set only SEPT_VE_DISABLE (bit 28). Debug, supervisor
+  protection keys (30), Key Locker (31), performance monitoring (63) and every
+  other bit are refused. That includes two protection features, ICSSD (16)
+  and LASS (27): a TD that enables either is refused until the allowed set is
+  extended.
+- XFAM may enable any subset of x87, SSE and AVX (bits 0-2), AVX-512 state
+  (5-7), PKRU (9) and AMX (17-18). Any other bit is refused.
+
+Both sets are compiled in. They were derived from the three TDX quotes in this
+repository: the two upstream dcap-qvl samples and one provider capture (the
+RedPill fixture). A provider that legitimately enables another feature, such
+as CET (XFAM 11-12), is refused on every request until the set is extended in
+code.
+
+The sets were compared with live providers on 2026-12-03. Every quote fit:
+
+| Source | TDX reports | TDATTRIBUTES | XFAM |
+| --- | --- | --- | --- |
+| NEAR gateway and model quotes, six models, read from the quotes | 16 | `0x10000000` | `0x602e7` |
+| Chutes instances, as listed by RedPill's ACI session index | 42 | `0x10000000` | `0x602e7` |
+| NEAR, as listed by RedPill | 3 | `0x10000000` | `0x602e7` |
+| Phala direct, as listed by RedPill | 20 | `0x10000000` | `0x602e7` (19), `0x207` (1) |
+
+The RedPill rows are fields RedPill reports for each session, not quotes this
+SDK verified. The Chutes live adapter test, which does verify the quote,
+passed on four models the same day. Tinfoil and PPQ served SEV-SNP evidence,
+so no TDX quote from either has been checked.
+## SEV-SNP certificate revocation
+
+AMD publishes one certificate revocation list per product at
+`https://kdsintf.amd.com/vcek/v1/{product}/crl`. It is issued by the ARK, so it
+covers the ASK that signs every VCEK; AMD publishes no per-VCEK revocation
+list, and none is checked.
+
+Live SEV-SNP verification (Tinfoil, PPQ, `pin tinfoil`, `pin ppq`) obtains the
+Genoa CRL from the configured `SevSnpVcekResolver` and refuses the report
+unless the CRL:
+
+- is issued by, and carries a valid RSASSA-PSS signature from, the pinned
+  Genoa ARK;
+- has a `nextUpdate` and is inside its `thisUpdate`..`nextUpdate` window;
+- revokes neither the pinned ASK nor the ARK.
+
+A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
+
+`AmdKdsSevSnpVcekResolver` asks KDS at most once an hour while it holds a
+verified CRL. If KDS is unreachable or returns something that does not verify,
+it keeps using the last verified CRL until that CRL's `nextUpdate`; after that
+there is no revocation information and verification fails closed. A failed
+lookup is not repeated for five minutes. A held CRL that passes its
+`nextUpdate` is refreshed on the next verification rather than at the next
+hourly refresh.
+
+The fallback never applies to a revocation. When KDS returns an authentic CRL
+that revokes the pinned ASK or ARK, the resolver discards the CRL it held and
+fails closed, because the older list is then known to be superseded. The
+revocation is reported whether or not the list is inside its validity window,
+and it does not expire: the resolver stops asking KDS and refuses every later
+lookup, since no later list can make a pinned certificate trustworthy again.
+The attestation crate reports it as `AttestationError::CertificateRevoked`;
+through the resolver it reaches the SDK as a non-retryable
+`ProviderError::Adapter` whose message names the revocation, not as a
+distinct status.
+
+A verified CRL does not replace one with a later `thisUpdate`: if KDS answers
+with an older list than the resolver already holds, the newer one stays in
+use and the answer counts as a failed attempt.
+
+`SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
+check revocation; they remain for callers that verify captured evidence
+offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
 
 ## Verification commands
 

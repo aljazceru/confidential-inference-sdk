@@ -93,11 +93,27 @@ const GENOA_ARK_SHA256: &str = "4c6598d19c18719c5dfd4a7d335f674e5bfe1d8f800cea2c
 #[derive(Clone, Debug)]
 pub struct SevSnpTinfoilQuoteVerifier {
     vcek_der: Vec<u8>,
+    crl_der: Option<Vec<u8>>,
 }
 
 impl SevSnpTinfoilQuoteVerifier {
+    /// Verify against a VCEK without a revocation check.
+    ///
+    /// Use [`Self::with_crl`] wherever an AMD KDS CRL can be obtained: without
+    /// it a revoked AMD signing key still verifies.
     pub fn new(vcek_der: Vec<u8>) -> Self {
-        Self { vcek_der }
+        Self {
+            vcek_der,
+            crl_der: None,
+        }
+    }
+
+    /// Verify against a VCEK and the AMD KDS CRL for the Genoa chain.
+    pub fn with_crl(vcek_der: Vec<u8>, crl_der: Vec<u8>) -> Self {
+        Self {
+            vcek_der,
+            crl_der: Some(crl_der),
+        }
     }
 
     pub fn verify_tinfoil_quote_with_vcek(
@@ -113,8 +129,43 @@ impl TinfoilQuoteVerifier for SevSnpTinfoilQuoteVerifier {
         &self,
         request: &TinfoilQuoteVerificationRequest<'_>,
     ) -> Result<VerifiedTinfoilQuote> {
-        verify_tinfoil_quote_with_vcek(request, &self.vcek_der)
+        match &self.crl_der {
+            Some(crl_der) => {
+                verify_tinfoil_quote_with_vcek_and_crl(request, &self.vcek_der, crl_der)
+            }
+            None => verify_tinfoil_quote_with_vcek(request, &self.vcek_der),
+        }
     }
+}
+
+/// Verify a raw AMD SNP report against a Genoa VCEK and the AMD KDS CRL.
+pub fn verify_tinfoil_quote_with_vcek_and_crl(
+    request: &TinfoilQuoteVerificationRequest<'_>,
+    vcek_der: &[u8],
+    crl_der: &[u8],
+) -> Result<VerifiedTinfoilQuote> {
+    verify_tinfoil_quote_with_vcek_and_crl_at(request, vcek_der, crl_der, now_epoch_ms()?)
+}
+
+/// As [`verify_tinfoil_quote_with_vcek_and_crl`], at an explicit Unix
+/// timestamp in milliseconds.
+pub fn verify_tinfoil_quote_with_vcek_and_crl_at(
+    request: &TinfoilQuoteVerificationRequest<'_>,
+    vcek_der: &[u8],
+    crl_der: &[u8],
+    now_epoch_ms: u64,
+) -> Result<VerifiedTinfoilQuote> {
+    verify_genoa_crl_at(crl_der, now_epoch_ms)?;
+    verify_tinfoil_quote_with_vcek_at(request, vcek_der, now_epoch_ms)
+}
+
+fn now_epoch_ms() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid("system clock is before the Unix epoch"))?
+        .as_millis()
+        .try_into()
+        .map_err(|_| invalid("system time exceeds supported range"))
 }
 
 /// Verify a raw AMD SNP report against a pre-resolved Genoa VCEK certificate.
@@ -122,13 +173,7 @@ pub fn verify_tinfoil_quote_with_vcek(
     request: &TinfoilQuoteVerificationRequest<'_>,
     vcek_der: &[u8],
 ) -> Result<VerifiedTinfoilQuote> {
-    let now_epoch_ms: u64 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid("system clock is before the Unix epoch"))?
-        .as_millis()
-        .try_into()
-        .map_err(|_| invalid("system time exceeds supported range"))?;
-    verify_tinfoil_quote_with_vcek_at(request, vcek_der, now_epoch_ms)
+    verify_tinfoil_quote_with_vcek_at(request, vcek_der, now_epoch_ms()?)
 }
 
 /// Verify using an explicit Unix timestamp in milliseconds, for reproducible callers and tests.
@@ -337,8 +382,10 @@ const AMD_CPUID_FAMILY_ZEN4: u8 = 0x19;
 /// only bulletin value that does not depend on the CPU variant.
 const AMD_SB_3019_SNP_SPL: u8 = 0x17;
 /// AMD-SB-3019 (severity High) minimums for the variants the pinned Genoa
-/// ARK/ASK chain covers. Microcode patch levels are per variant, so a report
-/// must name its CPUID for the microcode minimum to apply.
+/// ARK/ASK chain covers. Microcode patch levels are per variant: a v3+ report
+/// selects its entry by CPUID, and a v2 report, which carries no CPUID, is
+/// held to the highest SNP and microcode values of any entry. Adding or
+/// raising an entry therefore moves the v2 floor too.
 const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
     AmdBulletinTcbMinimum {
         variant: "Genoa B1",
@@ -367,8 +414,10 @@ const AMD_SB_3019_MINIMUMS: [AmdBulletinTcbMinimum; 3] = [
 ///
 /// Report v3+ carries the CPUID family, model and stepping, which select the
 /// per-variant minimum; a variant without a published minimum is rejected, not
-/// given a guessed one. Report v2 carries no CPUID, so only the SNP firmware
-/// SPL — identical across the variants — can be enforced for it.
+/// given a guessed one. Report v2 carries no CPUID, so its variant is unknown:
+/// it must meet the SNP firmware SPL, which is identical across the variants,
+/// and the highest microcode minimum of any variant, the only level that
+/// satisfies the bulletin whichever variant produced the report.
 fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8]) -> Result<()> {
     let version = le_u32(report, 0)?;
     let (variant, snp, microcode) = if version >= 3 {
@@ -386,12 +435,25 @@ fn verify_amd_bulletin_tcb(report: &[u8], reported_tcb: &[u8], current_tcb: &[u8
                      stepping={stepping}, which has no AMD-published TCB minimum configured"
                 ))
             })?;
-        (minimum.variant, minimum.snp, Some(minimum.microcode))
+        (minimum.variant, minimum.snp, minimum.microcode)
     } else {
-        ("CPUID-less report", AMD_SB_3019_SNP_SPL, None)
+        // The highest minimum of any variant, for both fields. A table with
+        // no entries has no floor to offer, so nothing passes.
+        let highest = |field: fn(&AmdBulletinTcbMinimum) -> u8| {
+            AMD_SB_3019_MINIMUMS
+                .iter()
+                .map(field)
+                .max()
+                .ok_or_else(|| invalid("no AMD-published TCB minimum is configured"))
+        };
+        (
+            "a CPUID-less report",
+            highest(|minimum| minimum.snp)?,
+            highest(|minimum| minimum.microcode)?,
+        )
     };
     for (label, tcb) in [("reported", reported_tcb), ("current", current_tcb)] {
-        if tcb[6] < snp || microcode.is_some_and(|microcode| tcb[7] < microcode) {
+        if tcb[6] < snp || tcb[7] < microcode {
             return Err(invalid(format!(
                 "SEV-SNP {label} TCB is below the AMD-SB-3019 minimum for {variant} \
                  (snp={:#04x} microcode={:#04x})",
@@ -525,7 +587,7 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
+fn pinned_genoa_authorities() -> Result<(x509_cert::Certificate, x509_cert::Certificate, Vec<u8>)> {
     let ask_der = base64::engine::general_purpose::STANDARD
         .decode(GENOA_ASK_DER_B64)
         .map_err(|err| AttestationError::InvalidCertificate(err.to_string()))?;
@@ -536,7 +598,101 @@ fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
         .map_err(|err| AttestationError::InvalidCertificate(err.to_string()))?;
     let ark = x509_cert::Certificate::from_der(&ark_der)
         .map_err(|err| AttestationError::InvalidCertificate(err.to_string()))?;
+    Ok((ask, ark, ark_der))
+}
+
+fn verify_genoa_certificate_chain(vcek: &x509_cert::Certificate) -> Result<()> {
+    let (ask, ark, ark_der) = pinned_genoa_authorities()?;
     verify_genoa_chain_certs(vcek, &ask, &ark, &ark_der)
+}
+
+/// Verify the AMD KDS certificate revocation list for the pinned Genoa chain.
+///
+/// The CRL must be issued and signed by the pinned Genoa ARK, be within its
+/// `thisUpdate`..`nextUpdate` window at `now_epoch_ms`, and revoke neither the
+/// pinned ASK nor the ARK. Returns `nextUpdate` in Unix milliseconds.
+///
+/// AMD publishes this CRL per product at `/vcek/v1/{product}/crl`. It is
+/// issued by the ARK, so it covers the ASK that signs every VCEK; AMD
+/// publishes no per-VCEK revocation list.
+pub fn verify_genoa_crl_at(crl_der: &[u8], now_epoch_ms: u64) -> Result<u64> {
+    verify_genoa_crl_window_at(crl_der, now_epoch_ms).map(|(_, next_update_ms)| next_update_ms)
+}
+
+/// [`verify_genoa_crl_at`], returning `(thisUpdate, nextUpdate)` in Unix
+/// milliseconds. `thisUpdate` orders two CRLs: a cache must not replace a
+/// list with one issued earlier.
+///
+/// A CRL that revokes the pinned ASK or ARK is reported as
+/// [`AttestationError::CertificateRevoked`] whether or not it is inside its
+/// validity window: a signed revocation does not stop being true when the
+/// list that carries it is early or stale.
+pub fn verify_genoa_crl_window_at(crl_der: &[u8], now_epoch_ms: u64) -> Result<(u64, u64)> {
+    let (ask, ark, ark_der) = pinned_genoa_authorities()?;
+    if crate::sha256_digest(&ark_der) != format!("sha256:{GENOA_ARK_SHA256}") {
+        return Err(AttestationError::InvalidCertificate(
+            "AMD Genoa ARK does not match its pin".into(),
+        ));
+    }
+    let crl = x509_cert::crl::CertificateList::from_der(crl_der).map_err(|err| {
+        AttestationError::InvalidCertificate(format!("AMD KDS CRL is not a DER CRL: {err}"))
+    })?;
+    let authority_serials = [
+        ask.tbs_certificate().serial_number().as_bytes(),
+        ark.tbs_certificate().serial_number().as_bytes(),
+    ];
+    verify_amd_crl(&crl, &ark, &authority_serials, now_epoch_ms)
+}
+
+fn verify_amd_crl(
+    crl: &x509_cert::crl::CertificateList,
+    ark: &x509_cert::Certificate,
+    authority_serials: &[&[u8]],
+    now_epoch_ms: u64,
+) -> Result<(u64, u64)> {
+    let tbs = &crl.tbs_cert_list;
+    if &tbs.issuer != ark.tbs_certificate().subject() {
+        return Err(AttestationError::InvalidCertificate(
+            "AMD KDS CRL is not issued by the pinned AMD Genoa ARK".into(),
+        ));
+    }
+    if crl.signature_algorithm.oid.to_string() != RSASSA_PSS_OID {
+        return Err(AttestationError::InvalidCertificate(
+            "AMD KDS CRL is not RSASSA-PSS".into(),
+        ));
+    }
+    let tbs_der = tbs
+        .to_der()
+        .map_err(|err| AttestationError::InvalidCertificate(err.to_string()))?;
+    let signature = crl.signature.as_bytes().ok_or_else(|| {
+        AttestationError::InvalidCertificate("AMD KDS CRL signature is not octet-aligned".into())
+    })?;
+    verify_rsa_pss_signature(ark, &tbs_der, signature).map_err(|_| {
+        AttestationError::InvalidCertificate("AMD KDS CRL signature is invalid".into())
+    })?;
+    // Before the validity window: an authentic revocation holds even when
+    // this verifier's clock puts the list outside its window.
+    let revoked = tbs.revoked_certificates.as_deref().unwrap_or_default();
+    if revoked
+        .iter()
+        .any(|entry| authority_serials.contains(&entry.serial_number.as_bytes()))
+    {
+        return Err(AttestationError::CertificateRevoked(
+            "AMD KDS CRL revokes a certificate in the pinned Genoa chain".into(),
+        ));
+    }
+    let millis =
+        |time: &x509_cert::time::Time| time.to_unix_duration().as_secs().saturating_mul(1_000);
+    let this_update_ms = millis(&tbs.this_update);
+    let next_update_ms = tbs.next_update.as_ref().map(millis).ok_or_else(|| {
+        AttestationError::InvalidCertificate("AMD KDS CRL carries no nextUpdate".into())
+    })?;
+    if now_epoch_ms < this_update_ms || now_epoch_ms >= next_update_ms {
+        return Err(AttestationError::InvalidCertificate(
+            "AMD KDS CRL is outside its validity period".into(),
+        ));
+    }
+    Ok((this_update_ms, next_update_ms))
 }
 
 fn verify_genoa_chain_certs(
@@ -559,24 +715,17 @@ fn verify_genoa_chain_certs(
     verify_rsa_pss_certificate_signature(vcek, ask)
 }
 
+const RSASSA_PSS_OID: &str = "1.2.840.113549.1.1.10";
+
 fn verify_rsa_pss_certificate_signature(
     certificate: &x509_cert::Certificate,
     issuer: &x509_cert::Certificate,
 ) -> Result<()> {
-    if certificate.signature_algorithm().oid.to_string() != "1.2.840.113549.1.1.10" {
+    if certificate.signature_algorithm().oid.to_string() != RSASSA_PSS_OID {
         return Err(AttestationError::InvalidCertificate(
             "AMD certificate is not RSASSA-PSS".into(),
         ));
     }
-    let key = issuer
-        .tbs_certificate()
-        .subject_public_key_info()
-        .subject_public_key
-        .as_bytes()
-        .ok_or_else(|| {
-            AttestationError::InvalidCertificate("AMD RSA key is not octet-aligned".into())
-        })?;
-    let (modulus, exponent) = parse_rsa_public_key(key)?;
     let tbs_der = certificate
         .tbs_certificate()
         .to_der()
@@ -586,11 +735,29 @@ fn verify_rsa_pss_certificate_signature(
             "AMD certificate signature is not octet-aligned".into(),
         )
     })?;
+    verify_rsa_pss_signature(issuer, &tbs_der, signature)
+}
+
+/// Verify an RSASSA-PSS SHA-384 signature under an AMD authority's key.
+fn verify_rsa_pss_signature(
+    issuer: &x509_cert::Certificate,
+    message: &[u8],
+    signature: &[u8],
+) -> Result<()> {
+    let key = issuer
+        .tbs_certificate()
+        .subject_public_key_info()
+        .subject_public_key
+        .as_bytes()
+        .ok_or_else(|| {
+            AttestationError::InvalidCertificate("AMD RSA key is not octet-aligned".into())
+        })?;
+    let (modulus, exponent) = parse_rsa_public_key(key)?;
     RsaPublicKeyComponents {
         n: modulus,
         e: exponent,
     }
-    .verify(&RSA_PSS_2048_8192_SHA384, &tbs_der, signature)
+    .verify(&RSA_PSS_2048_8192_SHA384, message, signature)
     .map_err(|_| {
         AttestationError::InvalidCertificate("AMD certificate signature is invalid".into())
     })
@@ -671,7 +838,7 @@ mod tests {
         report[..4].copy_from_slice(&2_u32.to_le_bytes());
         report[8..16].copy_from_slice(&((1_u64 << 16) | (1_u64 << 17)).to_le_bytes());
         report[64..72].copy_from_slice(&3_u64.to_le_bytes());
-        let tcb = 7_u64 | (0x17_u64 << 48) | (72_u64 << 56);
+        let tcb = 7_u64 | (0x17_u64 << 48) | (0x54_u64 << 56);
         report[56..64].copy_from_slice(&tcb.to_le_bytes());
         report[384..392].copy_from_slice(&tcb.to_le_bytes());
         report[480..488].copy_from_slice(&tcb.to_le_bytes());
@@ -730,6 +897,22 @@ mod tests {
     }
 
     #[test]
+    fn bergamo_siena_microcode_minimum_is_its_own() {
+        // The Tinfoil microcode floor (72) is above Bergamo/Siena's bulletin
+        // level (0x19), so that boundary is only reachable on the bulletin
+        // check itself.
+        let check = |microcode: u8| {
+            let report = report_v3(0xA0, 2, 0x17, microcode);
+            verify_amd_bulletin_tcb(&report, &report[REPORTED_TCB], &report[56..64])
+        };
+        assert!(check(0x19).is_ok());
+        assert!(check(0x18).is_err());
+        // The same level is far below Genoa B1's minimum.
+        let genoa = report_v3(0x11, 1, 0x17, 0x19);
+        assert!(verify_amd_bulletin_tcb(&genoa, &genoa[REPORTED_TCB], &genoa[56..64]).is_err());
+    }
+
+    #[test]
     fn bulletin_minimum_applies_to_reported_and_current_tcb() {
         // CURRENT_TCB may exceed REPORTED_TCB, so each is checked on its own.
         let mut report = report_v3(0x11, 1, 0x17, 0x60);
@@ -753,14 +936,30 @@ mod tests {
     }
 
     #[test]
-    fn cpuid_less_report_enforces_the_variant_independent_snp_minimum() {
-        let mut report = compliant_report();
-        assert!(verify_report_policy(&report).is_ok());
+    fn cpuid_less_report_must_meet_the_highest_variant_minimum() {
+        let compliant = compliant_report();
+        assert_eq!(le_u32(&compliant, 0).unwrap(), 2);
+        assert!(verify_report_policy(&compliant).is_ok());
+        // Below the SNP SPL every variant shares.
+        let mut report = compliant;
         for offset in [56, 384, 480, 496] {
             report[offset + 6] = 0x16;
         }
         let error = verify_report_policy(&report).unwrap_err().to_string();
         assert!(error.contains("AMD-SB-3019"), "{error}");
+        // A v2 report does not say which variant it is, so the Genoa-X
+        // microcode level (0x4F) is not enough: Genoa B1 needs 0x54.
+        for microcode in [0x48, 0x4F, 0x53] {
+            let mut report = compliant;
+            for offset in [56, 384, 480, 496] {
+                report[offset + 7] = microcode;
+            }
+            let error = verify_report_policy(&report).unwrap_err().to_string();
+            assert!(
+                error.contains("AMD-SB-3019 minimum for a CPUID-less report"),
+                "{microcode:#x}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -930,6 +1129,100 @@ mod tests {
         assert_eq!(verified.expires_at_epoch_ms, vcek_not_after);
         assert_eq!(verified.hardware.cpu, CpuTeeKind::SevSnp);
         assert!(verified.tee_measurement.starts_with("sev-snp:measurement:"));
+    }
+
+    // AMD's Genoa CRL from https://kdsintf.amd.com/vcek/v1/Genoa/crl, fetched
+    // 2026-12-02: thisUpdate 2026-11-24T03:56:04Z, nextUpdate
+    // 2027-01-09T01:00:00Z, revoking serial 0x020001 (a superseded ASK).
+    const GENOA_CRL: &[u8] = include_bytes!("../../../fixtures/evidence/sev-snp/genoa-crl.der");
+    const CRL_THIS_UPDATE_MS: u64 = 1_795_492_564_000;
+    const CRL_NEXT_UPDATE_MS: u64 = 1_799_456_400_000;
+    const CRL_VALID_AT_MS: u64 = 1_796_083_200_000;
+
+    #[test]
+    fn real_genoa_crl_verifies_inside_its_validity_window_only() {
+        assert_eq!(
+            verify_genoa_crl_at(GENOA_CRL, CRL_VALID_AT_MS).unwrap(),
+            CRL_NEXT_UPDATE_MS
+        );
+        assert!(verify_genoa_crl_at(GENOA_CRL, CRL_THIS_UPDATE_MS).is_ok());
+        assert!(verify_genoa_crl_at(GENOA_CRL, CRL_THIS_UPDATE_MS - 1).is_err());
+        assert!(verify_genoa_crl_at(GENOA_CRL, CRL_NEXT_UPDATE_MS - 1).is_ok());
+        let error = verify_genoa_crl_at(GENOA_CRL, CRL_NEXT_UPDATE_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("outside its validity period"), "{error}");
+    }
+
+    #[test]
+    fn genoa_crl_must_be_signed_by_the_pinned_ark() {
+        // Any change to the signed content or the signature breaks it.
+        for offset in [40, GENOA_CRL.len() / 2, GENOA_CRL.len() - 1] {
+            let mut tampered = GENOA_CRL.to_vec();
+            tampered[offset] ^= 0x01;
+            assert!(
+                verify_genoa_crl_at(&tampered, CRL_VALID_AT_MS).is_err(),
+                "offset {offset}"
+            );
+        }
+        assert!(verify_genoa_crl_at(&GENOA_CRL[..GENOA_CRL.len() - 1], CRL_VALID_AT_MS).is_err());
+        assert!(verify_genoa_crl_at(b"", CRL_VALID_AT_MS).is_err());
+
+        // The ASK is not the CRL's issuer, and its key did not sign it.
+        let (ask, ark, _) = genoa_chain();
+        let crl = x509_cert::crl::CertificateList::from_der(GENOA_CRL).unwrap();
+        assert!(verify_amd_crl(&crl, &ark, &[], CRL_VALID_AT_MS).is_ok());
+        let error = verify_amd_crl(&crl, &ask, &[], CRL_VALID_AT_MS)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not issued by the pinned"), "{error}");
+        let tbs_der = crl.tbs_cert_list.to_der().unwrap();
+        let signature = crl.signature.as_bytes().unwrap();
+        assert!(verify_rsa_pss_signature(&ark, &tbs_der, signature).is_ok());
+        assert!(verify_rsa_pss_signature(&ask, &tbs_der, signature).is_err());
+    }
+
+    #[test]
+    fn genoa_crl_revoking_a_chain_certificate_fails() {
+        let (ask, ark, _) = genoa_chain();
+        let crl = x509_cert::crl::CertificateList::from_der(GENOA_CRL).unwrap();
+        // The pinned ASK is serial 0x020002; the CRL revokes 0x020001.
+        assert_eq!(ask.tbs_certificate().serial_number().as_bytes(), [2, 0, 2]);
+        let revoked: &[u8] = &[2, 0, 1];
+        let error = verify_amd_crl(&crl, &ark, &[revoked], CRL_VALID_AT_MS).unwrap_err();
+        // Callers tell a revocation apart from a CRL they could not verify.
+        assert!(matches!(error, AttestationError::CertificateRevoked(_)));
+        let error = error.to_string();
+        assert!(error.contains("revokes a certificate"), "{error}");
+        // A revocation is reported as one even outside the list's window.
+        for now_ms in [1, CRL_NEXT_UPDATE_MS] {
+            assert!(matches!(
+                verify_amd_crl(&crl, &ark, &[revoked], now_ms).unwrap_err(),
+                AttestationError::CertificateRevoked(_)
+            ));
+        }
+        let unrelated: &[u8] = &[2, 0, 3];
+        assert!(verify_amd_crl(&crl, &ark, &[unrelated], CRL_VALID_AT_MS).is_ok());
+    }
+
+    #[test]
+    fn real_tinfoil_evidence_verifies_with_the_crl_and_fails_without_a_valid_one() {
+        let parsed = crate::parse_tinfoil_live_capture(LIVE_CAPTURE).unwrap();
+        let request = TinfoilQuoteVerificationRequest {
+            capture: &parsed.capture,
+            attestation_format: parsed.attestation_format,
+            quote_bytes: &parsed.quote_bytes,
+            live_tls_leaf_certificate_der: &parsed.live_tls_leaf_certificate_der,
+            live_tls_spki_sha256: &parsed.capture.live_tls_spki_sha256,
+        };
+        let verify = |crl: &[u8], now_ms: u64| {
+            verify_tinfoil_quote_with_vcek_and_crl_at(&request, LIVE_VCEK, crl, now_ms)
+        };
+        assert!(verify(GENOA_CRL, CRL_VALID_AT_MS).is_ok());
+        // A stale CRL fails even though the report and VCEK still verify.
+        assert!(verify_tinfoil_quote_with_vcek_at(&request, LIVE_VCEK, CRL_NEXT_UPDATE_MS).is_ok());
+        assert!(verify(GENOA_CRL, CRL_NEXT_UPDATE_MS).is_err());
+        assert!(verify(b"not a crl", CRL_VALID_AT_MS).is_err());
     }
 
     #[test]

@@ -22,6 +22,11 @@ evidence in NEAR AI's public attestation report
 to NRAS v4 on 2026-12-02, and the NVIDIA JWKS key that signed the answer. The
 remaining evidence files model provider and failure scenarios and do not
 establish trust in any live deployment.
+certificate, and AMD's Genoa certificate revocation list
+(`genoa-crl.der`, fetched from `https://kdsintf.amd.com/vcek/v1/Genoa/crl` on
+2026-12-02, valid 2026-11-24 to 2027-01-09); it contains no credentials and
+exercises the real SNP verifier offline. The remaining evidence files model provider and failure scenarios and
+do not establish trust in any live deployment.
 
 ## Layout
 

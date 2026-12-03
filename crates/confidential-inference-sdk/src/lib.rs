@@ -2574,7 +2574,23 @@ impl ConfidentialInference {
                         .await
                 }
                 TinfoilAttestationFormat::SevSnpGuestV2 => {
-                    Ok(Arc::new(SevSnpTinfoilQuoteVerifier::new(parsed.vcek)))
+                    // The bundle supplies its own VCEK; revocation still
+                    // comes from AMD, never from the provider.
+                    let resolver = self
+                        .inner
+                        .tinfoil_sev_snp_vcek_resolver
+                        .as_ref()
+                        .ok_or_else(|| {
+                            AttestationError::InvalidEvidence(
+                                "SEV-SNP live verification requires a configured VCEK resolver"
+                                    .into(),
+                            )
+                        })?;
+                    let crl = resolver.resolve_crl("Genoa").await?;
+                    Ok(Arc::new(SevSnpTinfoilQuoteVerifier::with_crl(
+                        parsed.vcek,
+                        crl,
+                    )))
                 }
             };
         }
@@ -2664,7 +2680,8 @@ impl ConfidentialInference {
                     .into());
                 }
                 let vcek = resolver.resolve_vcek("Genoa", &hwid, tcb).await?;
-                Ok(Arc::new(SevSnpTinfoilQuoteVerifier::new(vcek)))
+                let crl = resolver.resolve_crl("Genoa").await?;
+                Ok(Arc::new(SevSnpTinfoilQuoteVerifier::with_crl(vcek, crl)))
             }
         }
     }
@@ -3990,7 +4007,10 @@ impl LiveCollateralNeeds {
                         | "redpill_aci_verified_tls"
                 ) || live_tinfoil(route)
             }),
-            snp_vcek: has_active(&live_tinfoil),
+            // PPQ bundles carry their own VCEK but still need AMD's CRL.
+            snp_vcek: has_active(&|route| {
+                live_tinfoil(route) || route.evidence_family == "ppq_ehbp"
+            }),
         }
     }
 }
@@ -8613,6 +8633,25 @@ mod tests {
 
         set_tinfoil_routes(&mut registry, RouteLifecycle::VerificationOnly);
         assert_eq!(LiveCollateralNeeds::for_registry(&registry), none);
+
+        // A PPQ route carries its own VCEK but still needs AMD's CRL, so a
+        // PPQ-only client gets the KDS resolver too.
+        let route = registry
+            .models
+            .values_mut()
+            .flat_map(|model| model.routes.iter_mut())
+            .next()
+            .unwrap();
+        route.provider = "ppq".into();
+        route.evidence_family = "ppq_ehbp".into();
+        route.route_status = RouteLifecycle::Active;
+        assert_eq!(
+            LiveCollateralNeeds::for_registry(&registry),
+            LiveCollateralNeeds {
+                tdx: true,
+                snp_vcek: true,
+            }
+        );
     }
 
     #[test]
