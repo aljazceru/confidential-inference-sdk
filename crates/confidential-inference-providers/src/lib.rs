@@ -51,8 +51,9 @@ pub use http::{
 pub use near::NearHttpProvider;
 #[allow(deprecated)]
 pub use nvidia::{
-    extract_nras_token, NvidiaNrasRemoteClient, NVIDIA_NRAS_ATTEST_GPU_V3_URL,
-    NVIDIA_NRAS_ATTEST_GPU_V4_URL, NVIDIA_NRAS_CLAIMS_VERSION, NVIDIA_NRAS_JWKS_URL,
+    extract_nras_gpu_tokens, extract_nras_token, NvidiaNrasRemoteClient,
+    NVIDIA_NRAS_ATTEST_GPU_V3_URL, NVIDIA_NRAS_ATTEST_GPU_V4_URL, NVIDIA_NRAS_CLAIMS_VERSION,
+    NVIDIA_NRAS_JWKS_URL,
 };
 pub use phase2_fixtures::{TinfoilFixtureProvider, VeniceFixtureProvider};
 pub use ppq::PpqPrivateHttpProvider;

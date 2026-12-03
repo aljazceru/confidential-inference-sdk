@@ -24,6 +24,22 @@ array was trimmed from nine documents to the one whose SHA-256 is the report's
 captured bytes. It contains no credentials (the API key travels only in a
 request header, which was not recorded) and exercises the Privatemode verifier
 offline. The remaining evidence files model provider and failure scenarios and
+offline. `evidence/nvidia-nras/` holds a public NVIDIA NRAS v4 detached EAT for
+an eight-GPU host (`detached-eat.json`: the overall token and one token per
+GPU, captured 2026-10-17 by the confidentialinference.net verifier from a
+provider's attestation endpoint) and the single NVIDIA JWKS key that signed it
+(`jwks.json`); it contains no credentials and exercises the per-GPU appraisal
+against NVIDIA-signed claims. `detached-eat-hopper.json` and
+`jwks-hopper.json` are the same for an eight-GPU Hopper (H100) host: the GPU
+evidence in NEAR AI's public attestation report
+(`https://cloud-api.near.ai/v1/attestation/report`, no credentials) submitted
+to NRAS v4 on 2026-12-02, and the NVIDIA JWKS key that signed the answer. The
+remaining evidence files model provider and failure scenarios and do not
+establish trust in any live deployment.
+certificate, and AMD's Genoa certificate revocation list
+(`genoa-crl.der`, fetched from `https://kdsintf.amd.com/vcek/v1/Genoa/crl` on
+2026-12-02, valid 2026-11-24 to 2027-01-09); it contains no credentials and
+exercises the real SNP verifier offline. The remaining evidence files model provider and failure scenarios and
 do not establish trust in any live deployment.
 
 ## Layout

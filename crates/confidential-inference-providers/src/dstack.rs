@@ -552,6 +552,122 @@ mod tests {
         assert!(error.contains("gateway image is not pinned"));
     }
 
+    fn app_compose(docker_compose_file: &str) -> String {
+        serde_json::json!({
+            "manifest_version": 2,
+            "docker_compose_file": docker_compose_file,
+            "pre_launch_script": "image: not-a-service",
+        })
+        .to_string()
+    }
+
+    const PINNED: &str =
+        "example/worker@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[test]
+    fn reads_images_from_the_embedded_docker_compose_file() {
+        let compose = format!(
+            "x-image: &worker {PINNED}\nservices:\n  worker:\n    image: *worker\n  gateway:\n    image: {PINNED}\n"
+        );
+
+        let images = parse_dstack_workload_images(&app_compose(&compose)).unwrap();
+
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().all(WorkloadImage::is_digest_pinned));
+    }
+
+    #[test]
+    fn rejects_embedded_compose_that_does_not_fix_every_image() {
+        let digest = &PINNED[PINNED.len() - 64..];
+        for (compose, needle) in [
+            ("services:\n  worker:\n    image: example/worker:latest\n".to_owned(), "not pinned"),
+            (
+                format!("services:\n  worker:\n    image: ${{REGISTRY}}/worker@sha256:{digest}\n"),
+                "invalid sha256 image digest",
+            ),
+            (
+                format!("services:\n  worker:\n    image: example/worker@sha256:{}\n", "0".repeat(64)),
+                "invalid sha256 image digest",
+            ),
+            ("services:\n  worker:\n    build: .\n".to_owned(), "no digest-pinned image"),
+            (
+                format!("include:\n  - other.yml\nservices:\n  worker:\n    image: {PINNED}\n"),
+                "uses include",
+            ),
+            (
+                format!("services:\n  worker:\n    image: {PINNED}\n    extends:\n      service: base\n"),
+                "uses extends",
+            ),
+            // The same keys arriving through a YAML merge key or behind a tag.
+            (
+                format!("x-more: &more\n  include:\n    - /var/tmp/extra.yml\n<<: *more\nservices:\n  worker:\n    image: {PINNED}\n"),
+                "uses include",
+            ),
+            (
+                format!("x-base: &base\n  extends:\n    service: base\nservices:\n  worker:\n    <<: *base\n    image: {PINNED}\n"),
+                "uses extends",
+            ),
+            (
+                format!("!x include:\n  - /var/tmp/extra.yml\nservices:\n  worker:\n    image: {PINNED}\n"),
+                "YAML tag",
+            ),
+            (
+                format!("services:\n  worker:\n    image: {PINNED}\n    !x extends:\n      service: base\n"),
+                "YAML tag",
+            ),
+            (
+                format!("services:\n  worker: !override\n    image: {PINNED}\n"),
+                "YAML tag",
+            ),
+            ("volumes: {}\n".to_owned(), "no services section"),
+            ("just a string".to_owned(), "no services section"),
+        ] {
+            let error = parse_dstack_workload_images(&app_compose(&compose))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(needle), "{compose:?}: {error}");
+        }
+        // A document that is itself a Compose file gets the same treatment.
+        let merged = format!(
+            "x-more: &more\n  include:\n    - extra.yml\n<<: *more\nservices:\n  worker:\n    image: {PINNED}\n"
+        );
+        let error = parse_dstack_workload_images(&merged)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uses include"), "{error}");
+        // `services` itself arriving only through the merge key.
+        let merged_services = format!(
+            "x-shared: &shared\n  include:\n    - /var/tmp/extra.yml\n  services:\n    worker:\n      image: {PINNED}\n<<: *shared\n"
+        );
+        let error = parse_dstack_workload_images(&merged_services)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("uses include"), "{error}");
+        // A merge key inside a merged anchor is not resolved; refuse it.
+        let chained = format!(
+            "x-inner: &inner\n  extends:\n    service: base\nx-outer: &outer\n  <<: *inner\nservices:\n  worker:\n    <<: *outer\n    image: {PINNED}\n"
+        );
+        let error = parse_dstack_workload_images(&app_compose(&chained))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("uses extends") || error.contains("nests YAML merge keys"),
+            "{error}"
+        );
+        // A merge key that brings in nothing forbidden still parses.
+        let harmless = format!(
+            "x-env: &env\n  restart: always\nservices:\n  worker:\n    <<: *env\n    image: {PINNED}\n"
+        );
+        assert_eq!(
+            parse_dstack_workload_images(&app_compose(&harmless))
+                .unwrap()
+                .len(),
+            1
+        );
+        let not_a_string = r#"{"docker_compose_file": {"services": {}}}"#;
+        assert!(parse_dstack_workload_images(not_a_string).is_err());
+    }
+
     #[test]
     fn rejects_compose_service_without_an_image() {
         let compose = "services:\n  worker:\n    build: .\n";

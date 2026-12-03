@@ -116,6 +116,7 @@ impl NearHttpProvider {
             payload_sha256: Some(sha256_digest(&payload_bytes)),
             raw_payload_base64: Some(STANDARD.encode(payload_bytes)),
             nras_token: None,
+            nras_gpu_tokens: None,
         };
         match &self.nras_client {
             Some(client) => client.attest_gpu_evidence(&evidence).await.map(Some),

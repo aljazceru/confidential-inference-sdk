@@ -46,6 +46,7 @@ async fn verified_capture(
     provider: &PpqPrivateHttpProvider,
     route: &RouteDefinition,
     tdx_resolver: &DcapTdxCollateralResolver,
+    snp_resolver: &AmdKdsSevSnpVcekResolver,
     latest_digest: &str,
 ) -> Result<(VerifiedTinfoilQuote, String), Box<dyn Error>> {
     let policy_digest = "sha256:operator-pin-capture";
@@ -86,7 +87,9 @@ async fn verified_capture(
     let parsed = parse_ppq_ehbp_evidence(&capture)?;
     let quote = match parsed.format {
         TinfoilAttestationFormat::SevSnpGuestV2 => {
-            let verifier = SevSnpTinfoilQuoteVerifier::new(parsed.vcek.clone());
+            // The bundle supplies its own VCEK; revocation comes from AMD.
+            let crl = snp_resolver.resolve_crl("Genoa").await?;
+            let verifier = SevSnpTinfoilQuoteVerifier::with_crl(parsed.vcek.clone(), crl);
             verify_ppq_ehbp_quote(&capture, &parsed, &verifier)?
         }
         TinfoilAttestationFormat::TdxGuestV2 => {
@@ -132,6 +135,7 @@ pub(crate) async fn pin(
     }
     let provider = PpqPrivateHttpProvider::new(routes.clone(), api_key.clone())?;
     let tdx_resolver = DcapTdxCollateralResolver::with_phala_pccs()?;
+    let snp_resolver = AmdKdsSevSnpVcekResolver::new()?;
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
     let version = format!("operator-pin-{now_ms}");
@@ -142,10 +146,22 @@ pub(crate) async fn pin(
     let mut valid_until_ms = u64::MAX;
 
     for ((_, canonical_model), route) in models.iter().zip(&routes) {
-        let (first, first_digest) =
-            verified_capture(&provider, route, &tdx_resolver, &latest_digest).await?;
-        let (second, second_digest) =
-            verified_capture(&provider, route, &tdx_resolver, &latest_digest).await?;
+        let (first, first_digest) = verified_capture(
+            &provider,
+            route,
+            &tdx_resolver,
+            &snp_resolver,
+            &latest_digest,
+        )
+        .await?;
+        let (second, second_digest) = verified_capture(
+            &provider,
+            route,
+            &tdx_resolver,
+            &snp_resolver,
+            &latest_digest,
+        )
+        .await?;
         if first_digest != second_digest
             || release_digest
                 .as_ref()
