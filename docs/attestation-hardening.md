@@ -184,6 +184,7 @@ Not enforced: AMD-SB-3027 (severity Low) raises the microcode minimum by two
 patch levels per variant, and later bulletins (AMD-SB-3037, -3038, -3054,
 -3058, -3059) publish higher SNP SPLs. The table is compiled in, so adopting a
 new bulletin needs a release.
+
 ## Tinfoil release deployment configuration
 
 A Tinfoil router measurement fixes the router image, not the model enclaves it
@@ -223,6 +224,44 @@ non-production overrides.
 This runs when an operator pins a route (`pin tinfoil`, `pin ppq`), not per
 request: requests are gated on the measurement the pin signed. The guard does
 not verify the model enclaves themselves; model binding stays unsupported.
+
+The guard itself covers the release as signed. What ties a running enclave
+to that configuration depends on the CVM image:
+
+- Older images, including the one the router release in this repository's
+  fixture was built with, read the configuration hash from the kernel command
+  line. The launch measurement covers the command line, so the pinned
+  measurement fixes the configuration. The SDK takes the command line from
+  the signed predicate and does not recompute the measurement from it.
+- Newer images read the hash from the SNP report's `HOST_DATA` or the TDX
+  quote's `MRCONFIGID`. The host sets both at launch and the launch
+  measurement covers neither.
+
+So every quote-verified Tinfoil attestation and every PPQ attestation runs
+the `tinfoil_launch_config` check
+(`tinfoil_launch_config_accepted`): `HOST_DATA` / `MRCONFIGID` must be all
+zero, or equal the SHA-256 of the release's configuration, which `pin tinfoil`
+and `pin ppq` record as `accepted_tinfoil_config_sha256` (followed by zeros
+in the longer `MRCONFIGID`). `pin` applies the same test to its captures.
+
+- A zero field is accepted because an image that reads its hash from the
+  field refuses to boot when the field is zero; a running enclave with a zero
+  field therefore took the hash from the measured command line.
+- A non-zero field that is not the pinned hash is a host-chosen
+  configuration and is refused. A pin made before this check carries no hash
+  and accepts only a zero field.
+- A quote verifier that does not report the field fails the check.
+
+The zero rule rests on Tinfoil's boot code (`cvmimage`, `tinfoil/cmd/boot`)
+as read on 2026-12-03, not on anything the SDK measures. Live router and PPQ
+enclaves reported a zero `HOST_DATA` on that date. Both served SEV-SNP
+evidence, and `pin` accepts only SEV-SNP captures, so the `MRCONFIGID` side
+of the rule has not been seen against a live Tinfoil TDX enclave.
+
+The 1 MiB limit bounds the configuration's bytes, not the parsed document:
+YAML aliases are expanded during parsing. The guard runs after the release
+signature has been verified.
+
 ## Privatemode Coordinator attestation
 
 `verify_privatemode_attestation` verifies the Contrast attestation document
@@ -274,6 +313,7 @@ trusts a caller-supplied `coordinator_attestation_verified` flag. The image chec
 images each policy names in its CRI image-name annotations. It does not cover
 the pause image, which Privatemode's policies let the guest pull by tag
 (`image_guest_pull` sources and `pause_container_image` carry no digest).
+
 ## PPQ bundle liveness
 
 PPQ serves a session bundle with no verifier nonce, so the bundle alone does
@@ -311,6 +351,7 @@ This is a liveness check at evidence time, enforced by the adapter. It is not
 a per-request challenge: PPQ freshness stays bounded by the session evidence,
 and request confidentiality still rests on HPKE encryption to the quote-bound
 key, not on this handshake.
+
 ## TDX TD attributes and XFAM
 
 After DCAP verification the TDX verifier checks two report fields that are not
@@ -344,6 +385,7 @@ The RedPill rows are fields RedPill reports for each session, not quotes this
 SDK verified. The Chutes live adapter test, which does verify the quote,
 passed on four models the same day. Tinfoil and PPQ served SEV-SNP evidence,
 so no TDX quote from either has been checked.
+
 ## SEV-SNP certificate revocation
 
 AMD publishes one certificate revocation list per product at
@@ -388,43 +430,6 @@ use and the answer counts as a failed attempt.
 `SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
 check revocation; they remain for callers that verify captured evidence
 offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
-
-The guard itself covers the release as signed. What ties a running enclave
-to that configuration depends on the CVM image:
-
-- Older images, including the one the router release in this repository's
-  fixture was built with, read the configuration hash from the kernel command
-  line. The launch measurement covers the command line, so the pinned
-  measurement fixes the configuration. The SDK takes the command line from
-  the signed predicate and does not recompute the measurement from it.
-- Newer images read the hash from the SNP report's `HOST_DATA` or the TDX
-  quote's `MRCONFIGID`. The host sets both at launch and the launch
-  measurement covers neither.
-
-So every quote-verified Tinfoil attestation and every PPQ attestation runs
-the `tinfoil_launch_config` check
-(`tinfoil_launch_config_accepted`): `HOST_DATA` / `MRCONFIGID` must be all
-zero, or equal the SHA-256 of the release's configuration, which `pin tinfoil`
-and `pin ppq` record as `accepted_tinfoil_config_sha256` (followed by zeros
-in the longer `MRCONFIGID`). `pin` applies the same test to its captures.
-
-- A zero field is accepted because an image that reads its hash from the
-  field refuses to boot when the field is zero; a running enclave with a zero
-  field therefore took the hash from the measured command line.
-- A non-zero field that is not the pinned hash is a host-chosen
-  configuration and is refused. A pin made before this check carries no hash
-  and accepts only a zero field.
-- A quote verifier that does not report the field fails the check.
-
-The zero rule rests on Tinfoil's boot code (`cvmimage`, `tinfoil/cmd/boot`)
-as read on 2026-12-03, not on anything the SDK measures. Live router and PPQ
-enclaves reported a zero `HOST_DATA` on that date. Both served SEV-SNP
-evidence, and `pin` accepts only SEV-SNP captures, so the `MRCONFIGID` side
-of the rule has not been seen against a live Tinfoil TDX enclave.
-
-The 1 MiB limit bounds the configuration's bytes, not the parsed document:
-YAML aliases are expanded during parsing. The guard runs after the release
-signature has been verified.
 
 ## Verification commands
 
