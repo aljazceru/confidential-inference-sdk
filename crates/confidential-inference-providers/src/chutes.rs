@@ -330,6 +330,7 @@ fn extract_gpu_attestation(
                 ],
             )
         }),
+        nras_gpu_tokens: None,
     }))
 }
 

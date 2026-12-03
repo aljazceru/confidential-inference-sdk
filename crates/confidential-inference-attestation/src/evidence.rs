@@ -284,6 +284,10 @@ pub struct NvidiaGpuAttestationEvidence {
     pub raw_payload_base64: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nras_token: Option<String>,
+    /// Detached per-GPU NRAS tokens keyed by submodule name (`GPU-0`, ...),
+    /// as NRAS returns them beside the overall token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nras_gpu_tokens: Option<std::collections::BTreeMap<String, String>>,
 }
 
 impl NvidiaGpuAttestationEvidence {
