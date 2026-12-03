@@ -127,6 +127,67 @@ dependency graph, and `x25519-dalek` 3.0.0's 5.x requirement resolved
 unchanged. `Cargo.lock` hash refreshed in this manifest accordingly; no
 Cargo.toml version floor was affected.
 
+### 2026-12-03 — dcap-qvl 0.7.0 → 0.7.1
+
+Trigger: resolved `dcap-qvl` version change.
+
+Resolved dependency graph after the upgrade:
+
+- `dcap-qvl` 0.7.1 (registry checksum
+  `c5f6e38c49510fd608390d02882bb1872d309c31325a120de1eed6c7160ba7e2`),
+  upstream commit `05c200b752ecb824b73e5b1ae63cc047f1702ab2` (tag `v0.7.1`);
+- no other package moved in `Cargo.lock` or `fuzz/Cargo.lock`.
+  `dcap-qvl-webpki` stays at 0.103.15+dcap.1 and `chrono` is still a
+  dependency, so the RUSTSEC-2026-0543 ignore stays.
+
+The `Cargo.toml` requirement in the attestation, providers and fuzz crates is
+raised to `0.7.1`, so a build cannot resolve the version without the signer
+check below.
+
+Reviewed upstream changes (source diff of the published 0.7.0 and 0.7.1
+crates; `src/lib.rs`, `src/tcb_info.rs` and `src/verify.rs` are the only Rust
+sources that differ):
+
+- **Collateral signers must be issued directly by the root CA** (upstream
+  #254). `verify_tcb_info` and `verify_qe_identity` now require the verified
+  path of the TCB Info and QE Identity signing certificates to have length
+  one. In 0.7.0 any chain to the pinned root was accepted, so the signer
+  could sit under an intermediate CA. Whether a real certificate from Intel's
+  PCK hierarchy would have passed the other chain checks was not tested
+  here. When the
+  QE Identity chain equals the TCB Info chain the path is not rebuilt and the
+  TCB Info check covers both. This is the security-relevant change; no
+  RustSec advisory has been published for it.
+- **TCB level matching moved into `TcbLevel::shortfalls`** (upstream #257),
+  with new public types `SvnComponent` and `SvnShortfall`, and
+  `tdx_module_identity` moved onto `TcbInfo`. The comparison is the same:
+  every CPU SVN, the PCE SVN and, for TDX, every TEE TCB SVN must meet the
+  level, with TDX components 0 and 1 left to the module identity when the
+  module version is non-zero. One difference on malformed collateral: a
+  level whose component count is wrong is now an error even when its PCE SVN
+  is above the platform's, where 0.7.0 skipped that level first. The SDK
+  calls none of the new API.
+- `serde-json-core` 0.6 → 0.7 is an optional dependency behind a feature the
+  SDK does not enable; it does not appear in either lockfile.
+- The remaining differences are the JavaScript binding, its tests, and a
+  certificate-generation script for upstream's tests.
+
+No SDK code changed. The existing real-quote fixtures, the malformed corpus
+and the mutation sweep pass unchanged, which shows the two Intel collateral
+chains in the fixtures have a signer issued directly by the root. No SDK
+test constructs a TCB Info signed under an intermediate CA; that case is
+covered by upstream's `collateral_signer_must_be_issued_by_root` test only.
+
+Live check on 2026-12-03: the ignored Chutes adapter test
+(`live_chutes_near`), which verifies a live TDX quote against collateral
+fetched from Intel PCS through the Phala PCCS, passed on 0.7.1 for two
+models. Intel's current TCB Info and QE Identity signer therefore passes the
+new check.
+
+This records technical review scope only. Independent human security review
+of the upstream diff remains outstanding, as for 0.7.0; no review attestation
+is claimed here.
+
 ## Triggers
 
 Run this review before each production release and whenever:
