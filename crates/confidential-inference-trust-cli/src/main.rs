@@ -8,7 +8,7 @@ use base64::{
 use confidential_inference_attestation::{
     canonical_json, certificate_spki_sha256_hex, chutes_live_tee_measurement,
     format_utc_timestamp_millis, parse_tinfoil_live_capture,
-    verify_chutes_live_report_data_binding, verify_tinfoil_quote_with_vcek,
+    verify_chutes_live_report_data_binding, verify_tinfoil_quote_with_vcek_and_crl,
     verify_tinfoil_release_measurement, verify_tinfoil_sigstore_bundle, AliasConfidence,
     ArtifactSignature, BoundDataRequirement, ChannelBindingKind, CheckResult, ChutesLiveEvidence,
     ChutesLiveReportDataBinding, FreshnessClass, GpuAttestationVerifier, GpuTeeKind,
@@ -798,7 +798,8 @@ async fn verified_tinfoil_capture(
                 return Err("SEV-SNP report chip_id or TCB is empty".into());
             }
             let vcek = snp_resolver.resolve_vcek("Genoa", &chip_id, tcb).await?;
-            verify_tinfoil_quote_with_vcek(&request, &vcek)?
+            let crl = snp_resolver.resolve_crl("Genoa").await?;
+            verify_tinfoil_quote_with_vcek_and_crl(&request, &vcek, &crl)?
         }
     };
     Ok((quote, parsed.capture.live_tls_spki_sha256))

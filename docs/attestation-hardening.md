@@ -180,6 +180,50 @@ The RedPill rows are fields RedPill reports for each session, not quotes this
 SDK verified. The Chutes live adapter test, which does verify the quote,
 passed on four models the same day. Tinfoil and PPQ served SEV-SNP evidence,
 so no TDX quote from either has been checked.
+## SEV-SNP certificate revocation
+
+AMD publishes one certificate revocation list per product at
+`https://kdsintf.amd.com/vcek/v1/{product}/crl`. It is issued by the ARK, so it
+covers the ASK that signs every VCEK; AMD publishes no per-VCEK revocation
+list, and none is checked.
+
+Live SEV-SNP verification (Tinfoil, PPQ, `pin tinfoil`, `pin ppq`) obtains the
+Genoa CRL from the configured `SevSnpVcekResolver` and refuses the report
+unless the CRL:
+
+- is issued by, and carries a valid RSASSA-PSS signature from, the pinned
+  Genoa ARK;
+- has a `nextUpdate` and is inside its `thisUpdate`..`nextUpdate` window;
+- revokes neither the pinned ASK nor the ARK.
+
+A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
+
+`AmdKdsSevSnpVcekResolver` asks KDS at most once an hour while it holds a
+verified CRL. If KDS is unreachable or returns something that does not verify,
+it keeps using the last verified CRL until that CRL's `nextUpdate`; after that
+there is no revocation information and verification fails closed. A failed
+lookup is not repeated for five minutes. A held CRL that passes its
+`nextUpdate` is refreshed on the next verification rather than at the next
+hourly refresh.
+
+The fallback never applies to a revocation. When KDS returns an authentic CRL
+that revokes the pinned ASK or ARK, the resolver discards the CRL it held and
+fails closed, because the older list is then known to be superseded. The
+revocation is reported whether or not the list is inside its validity window,
+and it does not expire: the resolver stops asking KDS and refuses every later
+lookup, since no later list can make a pinned certificate trustworthy again.
+The attestation crate reports it as `AttestationError::CertificateRevoked`;
+through the resolver it reaches the SDK as a non-retryable
+`ProviderError::Adapter` whose message names the revocation, not as a
+distinct status.
+
+A verified CRL does not replace one with a later `thisUpdate`: if KDS answers
+with an older list than the resolver already holds, the newer one stays in
+use and the answer counts as a failed attempt.
+
+`SevSnpTinfoilQuoteVerifier::new` and `verify_tinfoil_quote_with_vcek` do not
+check revocation; they remain for callers that verify captured evidence
+offline. Use `with_crl` / `verify_tinfoil_quote_with_vcek_and_crl` otherwise.
 
 ## Verification commands
 
