@@ -403,6 +403,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -416,6 +417,7 @@ dependencies = [
  "confidential-inference-trust",
  "serde_json",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

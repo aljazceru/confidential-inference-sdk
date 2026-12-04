@@ -302,7 +302,11 @@ pub async fn pin(
             .into());
         }
         measurements.insert(first);
-        println!("verified two RedPill captures for {}", route.provider_model);
+        tracing::info!(
+            provider_model = %route.provider_model,
+            captures = 2,
+            "RedPill captures verified"
+        );
     }
 
     let now_ms = now_epoch_ms()?;

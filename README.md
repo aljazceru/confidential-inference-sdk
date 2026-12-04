@@ -301,11 +301,12 @@ keygen("keys".as_ref())?;
 let signer: ArtifactSigner = load_signing_key("keys".as_ref())?;
 
 // Capture, verify, sign, and validate a bundle in memory.
-let pinned = pin_chutes(
+let (pinned, observations) = pin_chutes(
     &[("deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE".into(), "deepseek-v4-1-flash".into())],
     std::env::var("CHUTES_API_KEY")?,
     3,   // verified captures per model
     7,   // artifact validity, days
+    &[], // observations from earlier runs; none on the first
     &signer,
 )
 .await?;
@@ -321,6 +322,17 @@ through `ConfidentialInference::builder` exactly like the CLI output. Signing
 with a key held by the node makes the artifacts integrity- and
 rollback-protected, not independently operator-reviewed: choose the trust
 model deliberately.
+
+Chutes rotates the enclaves behind a model, so a pin trusts every measurement
+in the observation history, not only the ones it just captured. Persist the
+returned `ChutesObservation` list and pass it back as `prior`; a measurement
+no run has verified for
+30 days (`CHUTES_OBSERVATION_RETENTION_MS`) is retired. The CLI keeps no
+history between runs.
+
+Progress is reported as `tracing` events (`Sigstore release verified`,
+`capture verified`, `wrote trust artifact`), so a service logs it through its
+own subscriber. The CLI installs a plain-text one.
 
 ## Documentation
 

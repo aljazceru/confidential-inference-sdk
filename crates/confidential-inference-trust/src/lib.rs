@@ -179,10 +179,10 @@ pub fn keygen(out: &Path) -> Result<(), Box<dyn Error>> {
         options.mode(0o600);
     }
     #[cfg(windows)]
-    eprintln!(
-        "warning: {} is not access-restricted on Windows; protect {} manually",
-        PRIVATE_KEY_FILE,
-        out.display()
+    tracing::warn!(
+        file = PRIVATE_KEY_FILE,
+        directory = %out.display(),
+        "the operator signing key is not access-restricted on Windows; protect it manually"
     );
     use std::io::Write;
     let mut private_file = options.open(out.join(PRIVATE_KEY_FILE))?;
@@ -190,7 +190,7 @@ pub fn keygen(out: &Path) -> Result<(), Box<dyn Error>> {
     private_file.sync_all()?;
     let public_path = out.join(PUBLIC_KEY_FILE);
     fs::write(&public_path, serde_json::to_vec_pretty(&signer.entry)?)?;
-    println!("Public key entry: {}", public_path.display());
+    tracing::info!(path = %public_path.display(), "wrote public key entry");
     Ok(())
 }
 
@@ -359,7 +359,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Box<dyn Error>
     let tmp_path = PathBuf::from(tmp);
     fs::write(&tmp_path, serde_json::to_vec_pretty(value)?)?;
     fs::rename(&tmp_path, path)?;
-    println!("wrote {}", path.display());
+    tracing::info!(path = %path.display(), "wrote trust artifact");
     Ok(())
 }
 
@@ -464,14 +464,79 @@ async fn finish_pin(
     Ok(PinnedProvider { bundle, client })
 }
 
+/// One verified Chutes enclave measurement, with when it was first and last observed.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChutesObservation {
+    pub canonical_model: String,
+    pub measurement: String,
+    pub first_seen_epoch_ms: u64,
+    pub last_seen_epoch_ms: u64,
+}
+
+/// A measurement no refresh has verified for this long is retired.
+pub const CHUTES_OBSERVATION_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Merge a fresh capture into the prior observations at `now_epoch_ms`.
+///
+/// A fresh measurement updates `last_seen` or starts a new entry; a prior entry
+/// last seen before the retention window is dropped. The result is sorted, so
+/// equal inputs produce equal bundles.
+pub fn merge_chutes_observations(
+    prior: Vec<ChutesObservation>,
+    fresh: impl IntoIterator<Item = (String, String)>,
+    now_epoch_ms: u64,
+) -> Vec<ChutesObservation> {
+    let mut merged: BTreeMap<(String, String), (u64, u64)> = prior
+        .into_iter()
+        .filter(|observation| {
+            now_epoch_ms.saturating_sub(observation.last_seen_epoch_ms)
+                <= CHUTES_OBSERVATION_RETENTION_MS
+        })
+        .map(|observation| {
+            (
+                (observation.canonical_model, observation.measurement),
+                (
+                    observation.first_seen_epoch_ms,
+                    observation.last_seen_epoch_ms,
+                ),
+            )
+        })
+        .collect();
+    for (canonical_model, measurement) in fresh {
+        merged
+            .entry((canonical_model, measurement))
+            .and_modify(|(_, last_seen)| *last_seen = now_epoch_ms)
+            .or_insert((now_epoch_ms, now_epoch_ms));
+    }
+    merged
+        .into_iter()
+        .map(
+            |((canonical_model, measurement), (first_seen_epoch_ms, last_seen_epoch_ms))| {
+                ChutesObservation {
+                    canonical_model,
+                    measurement,
+                    first_seen_epoch_ms,
+                    last_seen_epoch_ms,
+                }
+            },
+        )
+        .collect()
+}
+
 /// Capture, verify and sign Chutes artifacts without touching the filesystem.
+///
+/// Chutes rotates the enclaves behind a model, so one refresh does not meet every
+/// measurement. The verified captures are merged into `prior` (see
+/// `merge_chutes_observations`) and the signed reference values trust the merged set.
+/// Persist the returned observations and pass them back as `prior` next time.
 pub async fn pin_chutes(
     models: &[(String, String)],
     api_key: String,
     captures: u64,
     valid_days: u64,
+    prior: &[ChutesObservation],
     signer: &ArtifactSigner,
-) -> Result<PinnedProvider, Box<dyn Error>> {
+) -> Result<(PinnedProvider, Vec<ChutesObservation>), Box<dyn Error>> {
     if models.is_empty() || captures == 0 || valid_days == 0 {
         return Err("Chutes pin requires models and positive capture/validity values".into());
     }
@@ -481,21 +546,22 @@ pub async fn pin_chutes(
         .collect();
     let provider = ChutesHttpProvider::new("chutes", routes.clone(), api_key.clone())?;
     let nras = NvidiaNrasRemoteClient::with_default_http()?;
-    let mut all_measurements = Vec::new();
-    for route in &routes {
-        let mut measurements = BTreeSet::new();
+    let mut fresh = Vec::new();
+    for (route, (_, canonical)) in routes.iter().zip(models) {
         for capture in 1..=captures {
             let measurement = verified_chutes_measurement(&provider, route, &nras).await?;
-            println!(
-                "{} capture {capture}/{}: verified",
-                route.provider_model, captures
+            tracing::info!(
+                provider_model = %route.provider_model,
+                capture,
+                of = captures,
+                "capture verified"
             );
-            measurements.insert(measurement);
+            fresh.push((canonical.clone(), measurement));
         }
-        all_measurements.push(measurements.into_iter().collect::<Vec<_>>());
     }
 
     let now_ms = now_epoch_ms()?;
+    let observations = merge_chutes_observations(prior.to_vec(), fresh, now_ms);
     let now = format_utc_timestamp_millis(now_ms);
     let valid_until_epoch_ms = now_ms + valid_days * 24 * 60 * 60 * 1000;
     let version = format!("operator-pin-{now_ms}");
@@ -533,21 +599,22 @@ pub async fn pin_chutes(
         models
             .iter()
             .zip(routes)
-            .zip(all_measurements)
-            .map(
-                |(((_, canonical), route), measurements)| ChutesLiveReferenceValuesInput {
-                    version: version.clone(),
-                    issuer: ISSUER.into(),
-                    valid_from: now.clone(),
-                    revocation_epoch: 0,
-                    minimum_acceptable_version: version.clone(),
-                    valid_until: format_utc_timestamp_millis(valid_until_epoch_ms),
-                    valid_until_epoch_ms,
-                    canonical_model: canonical.clone(),
-                    route,
-                    verified_measurements: measurements,
-                },
-            )
+            .map(|((_, canonical), route)| ChutesLiveReferenceValuesInput {
+                version: version.clone(),
+                issuer: ISSUER.into(),
+                valid_from: now.clone(),
+                revocation_epoch: 0,
+                minimum_acceptable_version: version.clone(),
+                valid_until: format_utc_timestamp_millis(valid_until_epoch_ms),
+                valid_until_epoch_ms,
+                canonical_model: canonical.clone(),
+                route,
+                verified_measurements: observations
+                    .iter()
+                    .filter(|observation| observation.canonical_model == *canonical)
+                    .map(|observation| observation.measurement.clone())
+                    .collect(),
+            })
             .collect(),
     )?;
 
@@ -555,7 +622,7 @@ pub async fn pin_chutes(
     // default the self-check ran under before, now explicit so the two cannot
     // drift apart.
     let policy = VerificationPolicy::require_attested_e2ee();
-    finish_pin(
+    let pinned = finish_pin(
         signer,
         PinParts {
             provider: "chutes",
@@ -568,7 +635,8 @@ pub async fn pin_chutes(
             snp_resolver: None,
         },
     )
-    .await
+    .await?;
+    Ok((pinned, observations))
 }
 
 fn tinfoil_route(canonical_model: &str, provider_model: &str) -> RouteDefinition {
@@ -717,7 +785,12 @@ pub async fn pin_tinfoil(
     let release_measurement = release.snp_measurement;
     let release_config_sha256 = release.config_sha256;
     let provenance = release_provenance(&digest);
-    println!("Sigstore verified: repo={TINFOIL_SIGSTORE_REPO} digest=sha256:{digest} measurement={release_measurement}");
+    tracing::info!(
+        repo = TINFOIL_SIGSTORE_REPO,
+        digest = %digest,
+        measurement = %release_measurement,
+        "Sigstore release verified"
+    );
     let routes: Vec<_> = models
         .iter()
         .map(|(provider, canonical)| tinfoil_route(canonical, provider))
@@ -730,10 +803,20 @@ pub async fn pin_tinfoil(
     for route in &routes {
         let (first_quote, first_spki) =
             verified_tinfoil_capture(&provider, route, &resolver, &snp_resolver).await?;
-        println!("{} capture 1/2: verified", route.provider_model);
+        tracing::info!(
+            provider_model = %route.provider_model,
+            capture = 1,
+            of = 2,
+            "capture verified"
+        );
         let (second_quote, second_spki) =
             verified_tinfoil_capture(&provider, route, &resolver, &snp_resolver).await?;
-        println!("{} capture 2/2: verified", route.provider_model);
+        tracing::info!(
+            provider_model = %route.provider_model,
+            capture = 2,
+            of = 2,
+            "capture verified"
+        );
         verify_tinfoil_release_measurement(&release_measurement, &first_quote)?;
         verify_tinfoil_release_measurement(&release_measurement, &second_quote)?;
         for quote in [&first_quote, &second_quote] {
@@ -829,6 +912,78 @@ pub async fn pin_tinfoil(
 
 #[cfg(test)]
 mod finish_pin_tests;
+
+#[cfg(test)]
+mod chutes_observation_tests {
+    use super::*;
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn observation(model: &str, measurement: &str, first: u64, last: u64) -> ChutesObservation {
+        ChutesObservation {
+            canonical_model: model.into(),
+            measurement: measurement.into(),
+            first_seen_epoch_ms: first,
+            last_seen_epoch_ms: last,
+        }
+    }
+
+    #[test]
+    fn fresh_capture_updates_last_seen_and_adds_new_measurements() {
+        let now = 100 * DAY_MS;
+        let merged = merge_chutes_observations(
+            vec![observation("m", "old", 10 * DAY_MS, 90 * DAY_MS)],
+            vec![("m".into(), "old".into()), ("m".into(), "new".into())],
+            now,
+        );
+        assert_eq!(
+            merged,
+            vec![
+                observation("m", "new", now, now),
+                observation("m", "old", 10 * DAY_MS, now),
+            ]
+        );
+    }
+
+    #[test]
+    fn measurements_unseen_for_the_retention_window_are_retired() {
+        let now = 100 * DAY_MS;
+        let last_kept = now - CHUTES_OBSERVATION_RETENTION_MS;
+        let merged = merge_chutes_observations(
+            vec![
+                observation("m", "kept", 0, last_kept),
+                observation("m", "retired", 0, last_kept - 1),
+                // A clock that moved backwards never retires an observation.
+                observation("m", "future", 0, now + DAY_MS),
+            ],
+            [],
+            now,
+        );
+        assert_eq!(
+            merged
+                .into_iter()
+                .map(|observation| observation.measurement)
+                .collect::<Vec<_>>(),
+            vec!["future".to_string(), "kept".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_retired_measurement_seen_again_starts_a_new_observation() {
+        let now = 100 * DAY_MS;
+        let merged = merge_chutes_observations(
+            vec![observation(
+                "m",
+                "returned",
+                0,
+                now - CHUTES_OBSERVATION_RETENTION_MS - 1,
+            )],
+            vec![("m".into(), "returned".into())],
+            now,
+        );
+        assert_eq!(merged, vec![observation("m", "returned", now, now)]);
+    }
+}
 
 #[cfg(test)]
 mod tinfoil_pin_tests {

@@ -27,6 +27,8 @@ pin redpill reads REDPILL_API_KEY. Tinfoil and PPQ pins require Sigstore-verifie
 Chutes pins observed verified evidence.";
 
 fn main() {
+    // The library reports progress as `tracing` events; print them for the CLI.
+    tracing_subscriber::fmt().with_target(false).init();
     if let Err(error) = run() {
         eprintln!("confidential-inference-trust: {error}");
         std::process::exit(1);
@@ -99,14 +101,17 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
     let signer = load_signing_key(&options.key_dir)?;
     let pinned = match provider {
         "chutes" => {
+            // The CLI keeps no observation history between runs.
             pin_chutes(
                 &options.models,
                 api_key,
                 options.captures,
                 options.valid_days,
+                &[],
                 &signer,
             )
             .await?
+            .0
         }
         "tinfoil" => pin_tinfoil(&options.models, api_key, &signer).await?,
         "ppq" => ppq::pin(&options.models, api_key, &signer).await?,

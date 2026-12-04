@@ -195,10 +195,12 @@ lockfile hash.
 
 The live pinning logic moved from the `confidential-inference-trust-cli`
 binary into a new library crate, `confidential-inference-trust`, which the
-CLI now consumes. The library declares only dependencies the CLI already
-declared, so no package version, source, or checksum moved in `Cargo.lock`:
-the lockfile gained the new workspace member and the CLI's dependency list
-shrank. No `dcap-qvl`, `dcap-qvl-webpki`, or TDX/DCAP evidence change; no
+CLI now consumes. The library declares the dependencies the CLI already
+declared plus the workspace `tracing` facade, and the CLI adds the workspace
+`tracing-subscriber`, both already resolved in `Cargo.lock` for progress
+reporting. No package version, source, or checksum moved in `Cargo.lock`: the
+lockfile gained the new workspace member and the two crates' dependency lists
+changed. No `dcap-qvl`, `dcap-qvl-webpki`, or TDX/DCAP evidence change; no
 Cargo.toml version floor was affected. `Cargo.lock` hash refreshed in this
 manifest accordingly.
 

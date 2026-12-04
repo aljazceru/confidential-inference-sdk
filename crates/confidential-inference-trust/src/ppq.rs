@@ -99,7 +99,13 @@ async fn verified_capture(
     };
     verify_tinfoil_release_measurement(&release_measurement, &quote)?;
     crate::require_release_launch_config(&quote, &release.config_sha256)?;
-    println!("Sigstore verified: repo={TINFOIL_SIGSTORE_REPO} digest=sha256:{digest} measurement={release_measurement}");
+    tracing::info!(
+        repo = TINFOIL_SIGSTORE_REPO,
+        provider_model = %route.provider_model,
+        digest = %digest,
+        measurement = %release_measurement,
+        "Sigstore release verified"
+    );
     Ok((quote, digest, release.config_sha256))
 }
 
@@ -214,7 +220,11 @@ pub async fn pin(
                 routes: vec![route.clone()],
             },
         );
-        println!("{canonical_model}: two captures verified");
+        tracing::info!(
+            canonical_model = %canonical_model,
+            captures = 2,
+            "PPQ captures verified"
+        );
     }
     let provenance = release_provenance(&release_digest.ok_or("missing PPQ release digest")?);
     let registry = ProviderRegistry {
