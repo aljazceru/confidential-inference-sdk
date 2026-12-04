@@ -99,24 +99,24 @@ async fn verified_capture(
     };
     verify_tinfoil_release_measurement(&release_measurement, &quote)?;
     crate::require_release_launch_config(&quote, &release.config_sha256)?;
-    println!("Sigstore verified: repo={TINFOIL_SIGSTORE_REPO} digest=sha256:{digest} measurement={release_measurement}");
+    tracing::info!(
+        repo = TINFOIL_SIGSTORE_REPO,
+        provider_model = %route.provider_model,
+        digest = %digest,
+        measurement = %release_measurement,
+        "Sigstore release verified"
+    );
     Ok((quote, digest, release.config_sha256))
 }
 
-pub(crate) async fn pin(
+pub async fn pin(
     models: &[(String, String)],
-    key_dir: &Path,
-    out: &Path,
-    smoke_chat: Option<String>,
-) -> Result<(), Box<dyn Error>> {
+    api_key: String,
+    signer: &ArtifactSigner,
+) -> Result<PinnedProvider, Box<dyn Error>> {
     if models.is_empty() {
         return Err("at least one PPQ model is required".into());
     }
-    let api_key = env::var("PPQ_API_KEY")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .ok_or("PPQ_API_KEY must be set in the environment")?;
-    let (pair, key_entry) = load_signing_key(key_dir)?;
     let (latest_digest, _) = tinfoil_release().await?;
     let mut routes = Vec::with_capacity(models.len());
     let mut canonical_names = BTreeSet::new();
@@ -220,7 +220,11 @@ pub(crate) async fn pin(
                 routes: vec![route.clone()],
             },
         );
-        println!("{canonical_model}: two captures verified");
+        tracing::info!(
+            canonical_model = %canonical_model,
+            captures = 2,
+            "PPQ captures verified"
+        );
     }
     let provenance = release_provenance(&release_digest.ok_or("missing PPQ release digest")?);
     let registry = ProviderRegistry {
@@ -272,88 +276,20 @@ pub(crate) async fn pin(
     matrix.validate()?;
     matrix.validate_registry_routes(&registry)?;
     let policy = VerificationPolicy::require_attested_e2ee();
-    let registry_envelope = ProviderRegistryEnvelope {
-        schema: ProviderRegistryEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &registry)?,
-        payload: registry,
-    };
-    let reference_envelope = ReferenceValuesEnvelope {
-        schema: ReferenceValuesEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &reference_values)?,
-        payload: reference_values,
-    };
-    let matrix_envelope = ProviderCompatibilityMatrixEnvelope {
-        schema: ProviderCompatibilityMatrixEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &matrix)?,
-        payload: matrix,
-    };
-    let client = ConfidentialInference::builder()
-        .exclusive_trusted_artifact_signing_keys(vec![TrustedSigningKey::new(
-            key_entry.signer.clone(),
-            key_entry.key_id.clone(),
-            key_entry.public_key_base64url.clone(),
-        )])
-        .registry(registry_envelope.clone())
-        .reference_values(reference_envelope.clone())
-        .compatibility_matrix(matrix_envelope.payload.clone())
-        .api_key("ppq", api_key)
-        .policy(policy.clone())
-        .build()
-        .await?;
-    if let Some(prompt) = smoke_chat {
-        for (_, canonical_model) in models {
-            let result = client
-                .chat_completions()
-                .model(canonical_model.clone())
-                .message(ChatMessage::user(prompt.clone()))
-                .max_tokens(256)
-                .send()
-                .await?;
-            println!(
-                "{canonical_model} smoke chat verdict: {:?}",
-                result.verdict.status
-            );
-            if result.verdict.status
-                != confidential_inference_attestation::VerificationStatus::Verified
-            {
-                return Err("PPQ smoke chat was not verified".into());
-            }
-            let choice = result
-                .response
-                .choices
-                .first()
-                .ok_or("smoke chat returned no choices")?;
-            let content = choice
-                .message
-                .content
-                .text()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or("smoke chat returned empty content")?;
-            println!("smoke chat response: {content}");
-        }
-    }
-    fs::create_dir_all(out)?;
-    write_json(&out.join("registry.envelope.json"), &registry_envelope)?;
-    write_json(
-        &out.join("reference-values.envelope.json"),
-        &reference_envelope,
-    )?;
-    write_json(
-        &out.join("compatibility-matrix.envelope.json"),
-        &matrix_envelope,
-    )?;
-    write_json(
-        &out.join("operator-config.json"),
-        &operator_config(
-            &key_entry,
-            &registry_envelope,
-            &reference_envelope,
-            &matrix_envelope,
-            serde_json::json!({"ppq": {"env": "PPQ_API_KEY"}}),
-            &policy,
-        ),
-    )?;
-    Ok(())
+    finish_pin(
+        signer,
+        PinParts {
+            provider: "ppq",
+            api_key,
+            api_key_env: "PPQ_API_KEY",
+            registry,
+            reference_values,
+            matrix,
+            policy,
+            snp_resolver: None,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

@@ -243,6 +243,7 @@ DCAP review artifacts described in
 | `confidential-inference-openai` | Provider-neutral OpenAI request and response types |
 | `confidential-inference-proxy` | Optional OpenAI-compatible proxy primitives |
 | `confidential-inference-ffi` | C ABI used by the language bindings |
+| `confidential-inference-trust` | Library: live evidence capture, verification and signing of provider trust artifacts |
 | `confidential-inference-trust-cli` | `confidential-inference-trust` operator CLI for pinning live provider trust artifacts |
 
 TDX verification uses upstream `dcap-qvl` with default features disabled and
@@ -285,6 +286,53 @@ the same `ConfidentialInference::builder` path before they are written, and
 are labeled `sigstore-verified-release` (Tinfoil, PPQ) or
 `operator-pinned-observed` (Chutes, RedPill). Consumers that serve several
 providers load one `operator-config.json` per provider (see GA-18).
+
+The same capture, verification, signing and validation code is available as
+the `confidential-inference-trust` library, so a service can refresh its own
+provider trust on a schedule without shelling out to the CLI. Provider
+credentials and the signing identity are explicit arguments; nothing is read
+from the environment and no file is written unless you call `write_to`:
+
+```rust
+use confidential_inference_trust::{keygen, load_signing_key, pin_chutes, ArtifactSigner};
+
+// One-time identity: a 32-byte seed file (0600) plus its public entry.
+keygen("keys".as_ref())?;
+let signer: ArtifactSigner = load_signing_key("keys".as_ref())?;
+
+// Capture, verify, sign, and validate a bundle in memory.
+let (pinned, observations) = pin_chutes(
+    &[("deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE".into(), "deepseek-v4-1-flash".into())],
+    std::env::var("CHUTES_API_KEY")?,
+    3,   // verified captures per model
+    7,   // artifact validity, days
+    &[], // observations from earlier runs; none on the first
+    &signer,
+)
+.await?;
+let client = &pinned.client;            // built and verified from the signed artifacts
+let bundle = &pinned.bundle;             // registry, reference values, matrix, policy
+bundle.write_to("pinned/chutes".as_ref())?; // optional: the CLI's file layout
+```
+
+`pin_tinfoil`, `confidential_inference_trust::ppq::pin` and
+`confidential_inference_trust::redpill::pin` share the same signature and
+return the same `PinnedProvider`. A `TrustBundle::operator_config` value loads
+through `ConfidentialInference::builder` exactly like the CLI output. Signing
+with a key held by the node makes the artifacts integrity- and
+rollback-protected, not independently operator-reviewed: choose the trust
+model deliberately.
+
+Chutes rotates the enclaves behind a model, so a pin trusts every measurement
+in the observation history, not only the ones it just captured. Persist the
+returned `ChutesObservation` list and pass it back as `prior`; a measurement
+no run has verified for
+30 days (`CHUTES_OBSERVATION_RETENTION_MS`) is retired. The CLI keeps no
+history between runs.
+
+Progress is reported as `tracing` events (`Sigstore release verified`,
+`capture verified`, `wrote trust artifact`), so a service logs it through its
+own subscriber. The CLI installs a plain-text one.
 
 ## Documentation
 

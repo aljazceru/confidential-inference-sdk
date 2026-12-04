@@ -188,6 +188,22 @@ This records technical review scope only. Independent human security review
 of the upstream diff remains outstanding, as for 0.7.0; no review attestation
 is claimed here.
 
+### 2026-12-04 — workspace member added: `confidential-inference-trust` (no dependency change)
+
+Trigger: `Cargo.lock` content change covered by the audit manifest's
+lockfile hash.
+
+The live pinning logic moved from the `confidential-inference-trust-cli`
+binary into a new library crate, `confidential-inference-trust`, which the
+CLI now consumes. The library declares the dependencies the CLI already
+declared plus the workspace `tracing` facade, and the CLI adds the workspace
+`tracing-subscriber`, both already resolved in `Cargo.lock` for progress
+reporting. No package version, source, or checksum moved in `Cargo.lock`: the
+lockfile gained the new workspace member and the two crates' dependency lists
+changed. No `dcap-qvl`, `dcap-qvl-webpki`, or TDX/DCAP evidence change; no
+Cargo.toml version floor was affected. `Cargo.lock` hash refreshed in this
+manifest accordingly.
+
 ## Triggers
 
 Run this review before each production release and whenever:

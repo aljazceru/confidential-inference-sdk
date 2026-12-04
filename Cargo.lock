@@ -389,7 +389,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "confidential-inference-trust-cli"
+name = "confidential-inference-trust"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
@@ -403,7 +403,21 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "confidential-inference-trust-cli"
+version = "0.1.0"
+dependencies = [
+ "confidential-inference-attestation",
+ "confidential-inference-openai",
+ "confidential-inference-sdk",
+ "confidential-inference-trust",
+ "serde_json",
+ "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

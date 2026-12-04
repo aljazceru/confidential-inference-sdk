@@ -123,7 +123,8 @@ Publish order (each crate waits for its predecessors to appear on crates.io):
 4. `confidential-inference-sdk`
 5. `confidential-inference-proxy`
 6. `confidential-inference-ffi`
-7. `confidential-inference-trust-cli`
+7. `confidential-inference-trust`
+8. `confidential-inference-trust-cli`
 
 Then tag:
 
