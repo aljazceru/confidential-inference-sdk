@@ -411,7 +411,7 @@ fn verify_gpu_tokens(
         let (_, claims) =
             verify_jwt_signature(token, jwks).map_err(|error| fail(error.to_string()))?;
         let ueid = appraise_gpu_claims(&claims, expected_nonce, expected_issuer, now_secs)
-            .map_err(&fail)?;
+            .map_err(fail)?;
         if !identities.insert(ueid.clone()) {
             return Err(fail("repeats another GPU's device identity".into()));
         }
