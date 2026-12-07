@@ -11,12 +11,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
-use crate::http::{checked_response_bytes, https_or_test_loopback, require_tls_peer, LiveTlsPeer};
+use crate::http::{
+    checked_response_bytes, checked_stream_response, https_or_test_loopback, require_tls_peer,
+    sse_body_stream, LiveTlsPeer,
+};
 use crate::nvidia::NvidiaNrasRemoteClient;
 use crate::provider::EvidenceStateStore;
 use crate::tls::FETCH_REQUEST_TIMEOUT;
 use crate::{
-    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderError,
+    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderChatStream, ProviderError,
     ProviderRequestConfidentiality, Result, RouteDefinition,
 };
 
@@ -226,6 +229,49 @@ impl ProviderAdapter for NearHttpProvider {
         }
         let body = checked_response_bytes(response, "NEAR chat completions").await?;
         serde_json::from_slice(&body).map_err(Into::into)
+    }
+
+    /// Streams over the same SPKI-pinned, evidence-bound channel as `chat`.
+    /// The stream is plain OpenAI SSE inside that channel — the same
+    /// end-of-input completion rule NEAR's own SDKs apply to chat streams.
+    async fn chat_stream(
+        &self,
+        route: &RouteDefinition,
+        request: ProviderChatRequest,
+    ) -> Result<ProviderChatStream> {
+        ensure_near_route(route, &self.provider_id)?;
+        if request.confidentiality() != &ProviderRequestConfidentiality::Plaintext {
+            return Err(ProviderError::Compatibility(
+                "NEAR direct-endpoint chat must use the attested TLS channel".into(),
+            ));
+        }
+        let expected_tls = self
+            .attested_tls
+            .lock()
+            .map_err(|_| ProviderError::Adapter("NEAR TLS state lock is poisoned".into()))?
+            .lookup_for_request(route, &request, "NEAR TLS identity")?
+            .clone();
+        let client = self.pinned_clients.client(&expected_tls.spki_sha256)?;
+        let mut body = request.body().clone();
+        body["stream"] = serde_json::Value::Bool(true);
+        let url = format!(
+            "{}/chat/completions",
+            route.api_base_url.trim_end_matches('/')
+        );
+        let response = self
+            .authorize(client.post(url).json(&body))
+            .send()
+            .await
+            .map_err(|error| crate::http::map_send_error(&route.route_id, error))?;
+        let observed_tls = require_tls_peer(&response, "NEAR chat stream")?;
+        if observed_tls.spki_sha256 != expected_tls.spki_sha256 {
+            return Err(ProviderError::Adapter(format!(
+                "route {} NEAR TLS SPKI changed between attestation and chat stream despite the handshake pin",
+                route.route_id
+            )));
+        }
+        let response = checked_stream_response(response, "NEAR chat stream").await?;
+        Ok(sse_body_stream(response))
     }
 }
 

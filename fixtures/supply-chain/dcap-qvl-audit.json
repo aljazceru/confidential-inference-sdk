@@ -74,7 +74,7 @@
     },
     {
       "path": "Cargo.lock",
-      "sha256": "dd1c0dda5df7f07d9e8517f12cbb940aa6523ffb6b0b91d1d01798fc4879a237",
+      "sha256": "c4451d898c4a73b5e94daf6bc2d7698cdaf712b9094bc04b7cf41820b34ddad9",
       "reason": "Exact upstream dependency resolution used by release verification."
     }
   ],

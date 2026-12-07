@@ -213,7 +213,9 @@ fn chutes_route(canonical_model: &str, provider_model: &str) -> RouteDefinition 
         accepted_gpu_tees: vec![GpuTeeKind::NvidiaCc],
         request_encryption: EncryptionRequirement::Required,
         response_decryption: EncryptionRequirement::Required,
-        streaming: StreamingSupport::Unsupported,
+        // Streams through the E2EE layer: per-frame AEAD and a sealed
+        // terminator, no ordering/completeness binding across frames.
+        streaming: StreamingSupport::SupportedIfEncryptionSupportsStreaming,
         alias_confidence: AliasConfidence::ProviderDeclared,
     }
 }
@@ -592,8 +594,7 @@ pub async fn pin_chutes(
             })
             .collect(),
     };
-    let mut matrix = ProviderCompatibilityMatrix::bundled()?;
-    matrix.providers.retain(|provider, _| provider == "chutes");
+    let matrix = chutes_compatibility_matrix()?;
     matrix.validate_registry_routes(&registry)?;
     let reference_values = generate_chutes_live_reference_values_for_routes(
         models
@@ -661,6 +662,26 @@ fn tinfoil_route(canonical_model: &str, provider_model: &str) -> RouteDefinition
         streaming: StreamingSupport::Supported,
         alias_confidence: AliasConfidence::ProviderDeclared,
     }
+}
+
+/// The compatibility profile the Chutes pin ships: the bundled fixture
+/// profile, adapted to the pinned reality — the routes stream through the
+/// E2EE layer (per-frame AEAD and a sealed terminator, no ordering or
+/// completeness binding across frames).
+fn chutes_compatibility_matrix() -> Result<ProviderCompatibilityMatrix, Box<dyn Error>> {
+    let mut matrix = ProviderCompatibilityMatrix::bundled()?;
+    let mut profile = matrix
+        .providers
+        .remove("chutes")
+        .ok_or("bundled compatibility matrix has no Chutes profile")?;
+    matrix.providers.clear();
+    profile.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
+    profile
+        .known_unsupported_modes
+        .retain(|mode| mode != "streaming");
+    matrix.providers.insert("chutes".into(), profile);
+    matrix.validate()?;
+    Ok(matrix)
 }
 
 fn tinfoil_compatibility_matrix(

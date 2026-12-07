@@ -9,6 +9,7 @@ use confidential_inference_attestation::{
 };
 use confidential_inference_openai::ChatCompletionResponse;
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use futures_util::Stream;
 use hkdf::Hkdf;
 use ml_kem::{
     kem::{Decapsulate, Encapsulate, Kem, KeyExport, TryKeyInit},
@@ -28,7 +29,7 @@ use crate::nvidia::NvidiaNrasRemoteClient;
 use crate::provider::EvidenceStateStore;
 use crate::tls::{reqwest_client_builder, CONNECT_TIMEOUT, FETCH_REQUEST_TIMEOUT, READ_TIMEOUT};
 use crate::{
-    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderError,
+    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderChatStream, ProviderError,
     ProviderRequestConfidentiality, Result, RouteDefinition,
 };
 
@@ -39,6 +40,10 @@ const CHACHA_TAG_BYTES: usize = 16;
 const MAX_DECRYPTED_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const E2EE_REQUEST_INFO: &[u8] = b"e2e-req-v1";
 const E2EE_RESPONSE_INFO: &[u8] = b"e2e-resp-v1";
+const E2EE_STREAM_INFO: &[u8] = b"e2e-stream-v1";
+/// Cap on one outer SSE event line: the envelope comes from the relay and a
+/// legitimate sealed frame carries one small OpenAI SSE line.
+const STREAM_LINE_MAX_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 struct ChutesApiKey(Zeroizing<String>);
@@ -367,6 +372,260 @@ impl ProviderAdapter for ChutesHttpProvider {
         let plaintext = decrypt_response(&body, &encrypted.response_decapsulation_key)?;
         serde_json::from_slice(&plaintext).map_err(Into::into)
     }
+
+    /// Streams a Chutes E2EE response: one `e2e_init` keys the stream and every
+    /// `e2e` frame decrypts to one OpenAI SSE line. What the stream guarantees
+    /// is what the wire gives — per-frame AEAD and a sealed terminator, no
+    /// ordering or completeness binding across frames. Usage rides the sealed
+    /// frames; the relay's plaintext `usage` events are billing-side and read
+    /// only by Chutes.
+    async fn chat_stream(
+        &self,
+        route: &RouteDefinition,
+        request: ProviderChatRequest,
+    ) -> Result<ProviderChatStream> {
+        ensure_chutes_route(route, &self.provider_id)?;
+        if request.confidentiality() != &ProviderRequestConfidentiality::AdapterManagedEncrypted {
+            return Err(ProviderError::Compatibility(
+                "Chutes live chat requires adapter-managed E2EE".into(),
+            ));
+        }
+        let (instance, invocation_nonce) = self.take_attested_invocation(route, &request)?;
+        let mut body = request.body().clone();
+        body["stream"] = Value::Bool(true);
+        let encrypted = encrypt_request(&instance.e2e_public_key_base64, &body)?;
+        let control_base = control_api_base(&route.evidence_endpoint)?;
+        let response = self
+            .authorize(
+                self.client
+                    .post(format!("{}/e2e/invoke", control_base.trim_end_matches('/')))
+                    .header("X-Chute-Id", &instance.chute_id)
+                    .header("X-Instance-Id", &instance.instance_id)
+                    .header("X-E2E-Nonce", invocation_nonce)
+                    .header("X-E2E-Stream", "true")
+                    .header("X-E2E-Path", "/v1/chat/completions")
+                    .header("Content-Type", "application/octet-stream")
+                    .body(encrypted.blob),
+            )
+            .send()
+            .await
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        let response = crate::http::checked_stream_response(response, "Chutes E2EE stream").await?;
+        Ok(chutes_stream(
+            response,
+            encrypted.response_decapsulation_key,
+        ))
+    }
+}
+
+/// Decodes the outer SSE envelope of a Chutes E2EE stream into normalized
+/// OpenAI SSE events. Feed raw response bytes, then `finish` at end of source.
+struct ChutesStreamDecoder {
+    decap_key: <MlKem768 as Kem>::DecapsulationKey,
+    stream_key: Option<[u8; 32]>,
+    sealed_done: bool,
+    line: Vec<u8>,
+    out: VecDeque<Result<Vec<u8>>>,
+    failed: bool,
+}
+
+impl ChutesStreamDecoder {
+    fn new(decap_key: <MlKem768 as Kem>::DecapsulationKey) -> Self {
+        Self {
+            decap_key,
+            stream_key: None,
+            sealed_done: false,
+            line: Vec::new(),
+            out: VecDeque::new(),
+            failed: false,
+        }
+    }
+
+    fn fail(&mut self, error: ProviderError) {
+        self.failed = true;
+        self.out.push_back(Err(error));
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.failed {
+                return;
+            }
+            if byte == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                self.handle_line(&line);
+            } else {
+                self.line.push(byte);
+                if self.line.len() > STREAM_LINE_MAX_BYTES {
+                    self.fail(ProviderError::Adapter(
+                        "Chutes E2EE stream event exceeds the size cap".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.failed {
+            return;
+        }
+        if !self.line.is_empty() {
+            let line = std::mem::take(&mut self.line);
+            self.handle_line(&line);
+        }
+        if !self.failed && !self.sealed_done {
+            // Only the sealed terminator proves the completion ended where the
+            // enclave said; a truncated stream must not look like success.
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE stream ended without a sealed [DONE]".into(),
+            ));
+        }
+    }
+
+    fn handle_line(&mut self, line: &[u8]) {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(payload) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        let payload = payload.strip_prefix(b" ").unwrap_or(payload);
+        if payload == b"[DONE]" {
+            // The plaintext terminator is forgeable by the relay; the sealed
+            // one inside the encrypted channel is authoritative. Ignored.
+            return;
+        }
+        let Ok(event) = serde_json::from_slice::<Value>(payload) else {
+            return;
+        };
+        if let Some(init) = event.get("e2e_init").and_then(Value::as_str) {
+            self.handle_init(init);
+        } else if let Some(frame) = event.get("e2e").and_then(Value::as_str) {
+            self.handle_frame(frame);
+        } else if let Some(error) = event.get("e2e_error") {
+            self.fail(ProviderError::Adapter(format!("Chutes e2e_error: {error}")));
+        }
+        // `usage`-only and unknown plaintext events are billing-side relays.
+    }
+
+    fn handle_init(&mut self, init: &str) {
+        if self.stream_key.is_some() {
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE stream sent a second e2e_init".into(),
+            ));
+            return;
+        }
+        let Ok(decoded) = STANDARD.decode(init) else {
+            self.fail(ProviderError::Adapter(
+                "Chutes e2e_init is not base64".into(),
+            ));
+            return;
+        };
+        let Ok(ciphertext) = decoded.as_slice().try_into() else {
+            self.fail(ProviderError::Adapter(
+                "Chutes e2e_init ciphertext has wrong size".into(),
+            ));
+            return;
+        };
+        let secret = self.decap_key.decapsulate(&ciphertext);
+        match derive_key(
+            secret.as_ref(),
+            &ciphertext[..ML_KEM_768_CIPHERTEXT_BYTES],
+            E2EE_STREAM_INFO,
+        ) {
+            Ok(key) => self.stream_key = Some(key),
+            Err(error) => self.fail(error),
+        }
+    }
+
+    fn handle_frame(&mut self, frame: &str) {
+        let Some(key) = self.stream_key else {
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE frame arrived before e2e_init".into(),
+            ));
+            return;
+        };
+        let Ok(raw) = STANDARD.decode(frame) else {
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE frame is not base64".into(),
+            ));
+            return;
+        };
+        if raw.len() < CHACHA_NONCE_BYTES + CHACHA_TAG_BYTES {
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE frame is truncated".into(),
+            ));
+            return;
+        }
+        let (nonce, sealed) = raw.split_at(CHACHA_NONCE_BYTES);
+        let Ok(plaintext) = ChaCha20Poly1305::new_from_slice(&key)
+            .map_err(|_| ())
+            .and_then(|cipher| {
+                cipher
+                    .decrypt(
+                        <&Nonce>::try_from(nonce).expect("validated Chutes nonce length"),
+                        sealed,
+                    )
+                    .map_err(|_| ())
+            })
+        else {
+            self.fail(ProviderError::Adapter(
+                "Chutes E2EE frame authentication failed".into(),
+            ));
+            return;
+        };
+        self.emit_sealed(&plaintext);
+    }
+
+    /// A sealed frame carries one OpenAI SSE line (per the wire, sometimes bare
+    /// JSON); re-emit it as one well-formed event for the shared SSE parser.
+    fn emit_sealed(&mut self, plaintext: &[u8]) {
+        for line in plaintext.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if line.is_empty() {
+                continue;
+            }
+            let payload = line
+                .strip_prefix(b"data: ")
+                .or_else(|| line.strip_prefix(b"data:"))
+                .unwrap_or(line);
+            if payload == b"[DONE]" {
+                self.sealed_done = true;
+                self.out.push_back(Ok(b"data: [DONE]\n\n".to_vec()));
+                continue;
+            }
+            let mut event = b"data: ".to_vec();
+            event.extend_from_slice(payload);
+            event.extend_from_slice(b"\n\n");
+            self.out.push_back(Ok(event));
+        }
+    }
+}
+
+fn chutes_stream(
+    response: reqwest::Response,
+    decap_key: <MlKem768 as Kem>::DecapsulationKey,
+) -> ProviderChatStream {
+    let mut source = Box::pin(response.bytes_stream());
+    let mut decoder = ChutesStreamDecoder::new(decap_key);
+    let mut ended = false;
+    Box::pin(futures_util::stream::poll_fn(move |cx| loop {
+        if let Some(item) = decoder.out.pop_front() {
+            return std::task::Poll::Ready(Some(item));
+        }
+        if ended || decoder.failed {
+            return std::task::Poll::Ready(None);
+        }
+        match source.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(bytes))) => decoder.push(&bytes),
+            std::task::Poll::Ready(Some(Err(error))) => {
+                decoder.fail(ProviderError::Http(error.to_string()));
+            }
+            std::task::Poll::Ready(None) => {
+                ended = true;
+                decoder.finish();
+            }
+            std::task::Poll::Pending => return std::task::Poll::Pending,
+        }
+    }))
 }
 
 struct EncryptedChutesRequest {
@@ -634,5 +893,148 @@ mod tests {
             decrypt_response(&response_blob, &request.response_decapsulation_key).unwrap(),
             response_plaintext
         );
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    struct Wire {
+        decap_key: <MlKem768 as Kem>::DecapsulationKey,
+        stream_key: [u8; 32],
+        init: String,
+    }
+
+    /// Emulates the enclave side of the stream key exchange against a fresh
+    /// client response keypair.
+    fn wire() -> Wire {
+        let (decap_key, response_public) = MlKem768::generate_keypair();
+        let (ciphertext, shared) = response_public.encapsulate();
+        let stream_key = derive_key(shared.as_ref(), ciphertext.as_ref(), E2EE_STREAM_INFO)
+            .expect("derive stream key");
+        Wire {
+            decap_key,
+            stream_key,
+            init: STANDARD.encode(&ciphertext[..ML_KEM_768_CIPHERTEXT_BYTES]),
+        }
+    }
+
+    fn seal(key: &[u8; 32], plaintext: &[u8]) -> String {
+        let mut nonce = [0_u8; CHACHA_NONCE_BYTES];
+        getrandom::fill(&mut nonce).expect("os randomness");
+        let sealed = ChaCha20Poly1305::new_from_slice(key)
+            .expect("stream key")
+            .encrypt((&nonce).into(), plaintext)
+            .expect("frame encryption");
+        let mut frame = nonce.to_vec();
+        frame.extend_from_slice(&sealed);
+        STANDARD.encode(frame)
+    }
+
+    fn feed(decoder: &mut ChutesStreamDecoder, events: &[String]) {
+        for event in events {
+            let mut wire_line = format!("data: {event}\n\n");
+            decoder.push(wire_line.as_bytes());
+            wire_line.clear();
+        }
+        decoder.finish();
+    }
+
+    fn outputs(decoder: ChutesStreamDecoder) -> (Vec<String>, Vec<String>) {
+        let mut ok = Vec::new();
+        let mut errors = Vec::new();
+        for item in decoder.out {
+            match item {
+                Ok(bytes) => ok.push(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(error) => errors.push(error.to_string()),
+            }
+        }
+        (ok, errors)
+    }
+
+    #[test]
+    fn a_sealed_stream_decodes_to_sse_events_and_needs_the_sealed_terminator() {
+        let wire = wire();
+        let mut decoder = ChutesStreamDecoder::new(wire.decap_key);
+        feed(
+            &mut decoder,
+            &[
+                format!(r#"{{"e2e_init":"{}"}}"#, wire.init),
+                format!(
+                    r#"{{"e2e":"{}"}}"#,
+                    seal(&wire.stream_key, b"data: {\"id\":\"c1\"}\n")
+                ),
+                format!(r#"{{"e2e":"{}"}}"#, seal(&wire.stream_key, b"\n")),
+                r#"{"usage":{"prompt_tokens":3}}"#.to_string(),
+                format!(r#"{{"e2e":"{}"}}"#, seal(&wire.stream_key, b"data: [DONE]")),
+                "[DONE]".to_string(),
+            ],
+        );
+        let (ok, errors) = outputs(decoder);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            ok,
+            vec![
+                "data: {\"id\":\"c1\"}\n\n".to_string(),
+                "data: [DONE]\n\n".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_frame_before_the_key_exchange_fails_closed() {
+        let wire = wire();
+        let mut decoder = ChutesStreamDecoder::new(wire.decap_key);
+        feed(
+            &mut decoder,
+            &[format!(
+                r#"{{"e2e":"{}"}}"#,
+                seal(&wire.stream_key, b"data: {}\n")
+            )],
+        );
+        let (ok, errors) = outputs(decoder);
+        assert!(ok.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("before e2e_init"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_tampered_frame_fails_closed() {
+        let wire = wire();
+        let mut decoder = ChutesStreamDecoder::new(wire.decap_key);
+        let other = [7_u8; 32];
+        feed(
+            &mut decoder,
+            &[
+                format!(r#"{{"e2e_init":"{}"}}"#, wire.init),
+                format!(r#"{{"e2e":"{}"}}"#, seal(&other, b"data: {}\n")),
+            ],
+        );
+        let (ok, errors) = outputs(decoder);
+        assert!(ok.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("authentication failed"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_plaintext_terminator_is_not_a_clean_end() {
+        let wire = wire();
+        let mut decoder = ChutesStreamDecoder::new(wire.decap_key);
+        feed(
+            &mut decoder,
+            &[
+                format!(r#"{{"e2e_init":"{}"}}"#, wire.init),
+                format!(
+                    r#"{{"e2e":"{}"}}"#,
+                    seal(&wire.stream_key, b"data: {\"id\":\"c1\"}\n")
+                ),
+                "[DONE]".to_string(),
+            ],
+        );
+        let (ok, errors) = outputs(decoder);
+        assert_eq!(ok, vec!["data: {\"id\":\"c1\"}\n\n".to_string()]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("without a sealed [DONE]"), "{errors:?}");
     }
 }

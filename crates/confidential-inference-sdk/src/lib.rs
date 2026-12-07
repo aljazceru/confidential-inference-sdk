@@ -180,11 +180,11 @@ impl ConfidentialInference {
             });
         }
         let first_candidate = candidates.first().cloned();
-        candidates.retain(|(definition, route)| {
-            route.streaming_allowed
-                && definition.request_encryption != EncryptionRequirement::Required
-                && definition.response_decryption != EncryptionRequirement::Required
-        });
+        // Streaming is decided by the route's declaration alone: an encrypted
+        // route streams whenever its adapter's encryption layer supports it
+        // (`StreamingSupport::SupportedIfEncryptionSupportsStreaming`). What the
+        // stream guarantees is a property of that layer, documented per adapter.
+        candidates.retain(|(_definition, route)| route.streaming_allowed);
         if candidates.is_empty() {
             if let Some((definition, route)) = first_candidate {
                 self.record_streaming_fail_closed(&definition, &route);
@@ -1812,10 +1812,7 @@ impl ConfidentialInference {
         if request.streaming() {
             let first_candidate = candidates.first().cloned();
             candidates.retain(|(route_definition, route)| {
-                route_definition.streaming.allows_streaming()
-                    && route_definition.request_encryption != EncryptionRequirement::Required
-                    && route_definition.response_decryption != EncryptionRequirement::Required
-                    && route.streaming_allowed
+                route_definition.streaming.allows_streaming() && route.streaming_allowed
             });
             if candidates.is_empty() {
                 if let Some((route_definition, attested_route)) = first_candidate {
@@ -4257,15 +4254,6 @@ impl VerifiedRoute {
         &self,
         request: ChatCompletionRequest,
     ) -> Result<ConfidentialChatStream> {
-        if self.route_definition.request_encryption == EncryptionRequirement::Required
-            || self.route_definition.response_decryption == EncryptionRequirement::Required
-        {
-            self.client
-                .record_streaming_fail_closed(&self.route_definition, &self.route);
-            return Err(ClientError::StreamingNotSupported {
-                route_id: self.route.route_id.clone(),
-            });
-        }
         if request.model != self.route.requested_model {
             return Err(ClientError::VerifiedRouteModelMismatch {
                 route_id: self.route.route_id.clone(),
@@ -5474,6 +5462,32 @@ mod tests {
                 extra: Default::default(),
             })
         }
+
+        async fn chat_stream(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<crate::ProviderChatStream, ProviderError> {
+            if request.confidentiality() != &ProviderRequestConfidentiality::SdkEncrypted {
+                return Err(ProviderError::Adapter(
+                    "SDK-encrypted demo provider requires SDK-encrypted request metadata".into(),
+                ));
+            }
+            self.encrypted_bodies
+                .lock()
+                .unwrap()
+                .push(request.body().clone());
+            let (request, _session) =
+                request.to_sdk_decrypted_openai_request(route, &self.secret_key)?;
+            let decrypted = serde_json::to_value(&request)?;
+            self.decrypted_bodies.lock().unwrap().push(decrypted);
+            Ok(Box::pin(futures_util::stream::iter(vec![Ok(chunk_json(
+                "ok",
+                Some("stop"),
+                true,
+            )
+            .into_bytes())])))
+        }
     }
 
     #[derive(Clone, Debug)]
@@ -5726,7 +5740,7 @@ mod tests {
             .get_mut("gpt-oss-120b")
             .unwrap()
             .routes[0];
-        route.streaming = StreamingSupport::Supported;
+        route.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
         registry.signature = custom_artifact_signature(&registry.payload);
         registry
     }
@@ -5734,7 +5748,7 @@ mod tests {
     fn streaming_demo_compatibility_matrix() -> ProviderCompatibilityMatrix {
         let mut compatibility_matrix = ProviderCompatibilityMatrix::bundled().unwrap();
         let compatibility = compatibility_matrix.providers.get_mut("demo").unwrap();
-        compatibility.streaming = StreamingSupport::Supported;
+        compatibility.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
         compatibility
             .known_unsupported_modes
             .retain(|mode| mode != "streaming");
@@ -8870,13 +8884,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e2ee_chat_streaming_fails_closed_without_provider_dispatch() {
-        let fetches = Arc::new(AtomicUsize::new(0));
+    async fn an_encrypted_route_streams_when_the_route_declares_it() {
+        let secret_key =
+            SdkAppE2eeSecretKey::from_private_key_bytes("client-e2ee-key", [17_u8; 32]);
+        let encrypted_bodies = Arc::new(Mutex::new(Vec::new()));
+        let decrypted_bodies = Arc::new(Mutex::new(Vec::new()));
+        let mut compatibility = streaming_demo_compatibility_matrix();
+        let demo = compatibility.providers.get_mut("demo").unwrap();
+        demo.route_execution_status = RouteExecutionStatus::Executable;
+        demo.sdk_app_e2ee = Some(secret_key.public_config().unwrap());
         let client = ConfidentialInference::builder()
             .with_demo_provider()
             .registry(custom_signed_streaming_demo_registry())
             .trusted_artifact_signing_key(custom_trusted_signing_key())
-            .compatibility_matrix(streaming_demo_compatibility_matrix())
+            .compatibility_matrix(compatibility)
+            .with_provider(SdkEncryptedDemoProvider {
+                inner: DemoProvider::valid(),
+                secret_key,
+                encrypted_bodies: encrypted_bodies.clone(),
+                decrypted_bodies: decrypted_bodies.clone(),
+            })
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap();
+
+        let mut stream = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("an encrypted route may stream"))
+            .stream(true)
+            .streaming()
+            .await
+            .expect("the route declares streaming");
+        assert!(stream.next().await.is_some(), "a chunk arrives");
+        {
+            let encrypted = encrypted_bodies.lock().unwrap();
+            assert_eq!(encrypted.len(), 1, "the request went out encrypted");
+            assert!(
+                !encrypted[0]
+                    .to_string()
+                    .contains("an encrypted route may stream"),
+                "the prompt is not on the wire in plaintext"
+            );
+        }
+        assert_eq!(
+            decrypted_bodies.lock().unwrap().len(),
+            1,
+            "the adapter opened the request"
+        );
+
+        // The non-streaming path still refuses a stream it cannot parse or bill.
+        let error = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("wrong path"))
+            .stream(true)
+            .send()
+            .await
+            .expect_err("stream:true must not ride the non-streaming path");
+        assert!(matches!(error, ClientError::StreamingPathRequired));
+    }
+
+    #[tokio::test]
+    async fn e2ee_streaming_fails_closed_on_a_route_that_declares_no_streaming() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .registry(custom_signed_registry())
+            .trusted_artifact_signing_key(custom_trusted_signing_key())
+            .compatibility_matrix(ProviderCompatibilityMatrix::bundled().unwrap())
             .with_provider(CountingProvider::valid(fetches.clone()))
             .policy(VerificationPolicy::require_attested_e2ee())
             .build()
@@ -8886,26 +8963,26 @@ mod tests {
         match client
             .chat_completions()
             .model("gpt-oss-120b")
-            .message(ChatMessage::user("E2EE streaming is unsupported"))
+            .message(ChatMessage::user("the demo route declares no streaming"))
             .stream(true)
             .streaming()
             .await
         {
             Err(ClientError::StreamingNotSupported { .. }) => {}
             Err(other) => panic!("unexpected error: {other:?}"),
-            Ok(_) => panic!("E2EE streaming should fail closed"),
+            Ok(_) => panic!("a route that declares no streaming must fail closed"),
         }
-        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(fetches.load(Ordering::SeqCst), 0, "nothing was dispatched");
         let error = client
             .chat_completions()
             .model("gpt-oss-120b")
-            .message(ChatMessage::user("E2EE streaming is unsupported"))
+            .message(ChatMessage::user("the demo route declares no streaming"))
             .stream(true)
             .send()
             .await
-            .expect_err("E2EE streaming should fail closed");
+            .expect_err("streaming is refused before any dispatch");
         assert!(matches!(error, ClientError::StreamingNotSupported { .. }));
-        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(fetches.load(Ordering::SeqCst), 0, "nothing was dispatched");
     }
     #[test]
     fn verification_cache_key_includes_route_encryption_modes() {

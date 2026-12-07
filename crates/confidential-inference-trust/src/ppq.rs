@@ -28,7 +28,10 @@ fn route(canonical_model: &str, provider_model: &str) -> RouteDefinition {
         accepted_gpu_tees: Vec::new(),
         request_encryption: EncryptionRequirement::Required,
         response_decryption: EncryptionRequirement::Required,
-        streaming: StreamingSupport::Unsupported,
+        // Streams through the E2EE layer: sequenced AEAD chunks (replay,
+        // reorder and tampering fail) with the sealed `[DONE]` required before
+        // EOF, since EHBP allows truncation at any chunk boundary.
+        streaming: StreamingSupport::SupportedIfEncryptionSupportsStreaming,
         alias_confidence: AliasConfidence::ProviderDeclared,
     }
 }
@@ -268,10 +271,11 @@ pub async fn pin(
     profile.required_credentials = vec![CredentialKind::BearerToken];
     profile
         .known_unsupported_modes
-        .retain(|mode| mode != "live_execution");
+        .retain(|mode| mode != "live_execution" && mode != "streaming");
     profile.route_execution_status = RouteExecutionStatus::Executable;
     profile.adapter_managed_encryption = true;
     profile.model_binding_support = ModelBindingSupport::Unsupported;
+    profile.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
     matrix.providers.insert("ppq".into(), profile);
     matrix.validate()?;
     matrix.validate_registry_routes(&registry)?;

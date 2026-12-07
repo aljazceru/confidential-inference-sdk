@@ -46,7 +46,10 @@ fn route(canonical: &str, model: &str) -> RouteDefinition {
         accepted_gpu_tees: vec![GpuTeeKind::NvidiaCc],
         request_encryption: EncryptionRequirement::NotRequired,
         response_decryption: EncryptionRequirement::NotRequired,
-        streaming: StreamingSupport::Unsupported,
+        // Plain SSE over the attested, SPKI-pinned TLS channel; the stream
+        // succeeds only after the signed receipt over the exact streamed bytes
+        // verifies (the after-delivery audit RedPill's own verifier prescribes).
+        streaming: StreamingSupport::Supported,
         alias_confidence: AliasConfidence::ProviderDeclared,
     }
 }
@@ -70,6 +73,7 @@ fn compatibility_matrix() -> Result<ProviderCompatibilityMatrix, Box<dyn Error>>
     profile.freshness_class = FreshnessClass::PerRequest;
     profile.expected_trust_tier = TrustTier::HwVerifiedTls;
     profile.model_binding_support = ModelBindingSupport::Unsupported;
+    profile.streaming = StreamingSupport::Supported;
     profile.known_unsupported_modes.clear();
     matrix.providers.insert("redpill".into(), profile);
     matrix.validate()?;
