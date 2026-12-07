@@ -1,8 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs,
-    path::Path,
 };
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -10,22 +8,19 @@ use confidential_inference_attestation::{
     format_utc_timestamp_millis, parse_dstack_workload_images, redpill_aci_quote_bytes,
     sha256_digest, verify_redpill_aci_capture, AliasConfidence, BoundDataRequirement,
     ChannelBindingKind, CpuTeeKind, CpuTeeRequirement, FreshnessClass, GpuTeeKind,
-    GpuTeeRequirement, ProviderReference, RedpillAciLiveEvidence, ReferenceValuesEnvelope,
-    ReferenceValuesPayload, ResponseIntegrityRequirement, RouteReference, TrustTier,
-    TrustedSigningKey, VerificationPolicy, VerifiedRedpillAciCapture,
+    GpuTeeRequirement, ProviderReference, RedpillAciLiveEvidence, ReferenceValuesPayload,
+    ResponseIntegrityRequirement, RouteReference, TrustTier, VerificationPolicy,
+    VerifiedRedpillAciCapture,
 };
-use confidential_inference_openai::ChatMessage;
 use confidential_inference_providers::{
     CredentialKind, DcapTdxCollateralResolver, EncryptionRequirement, EvidenceRequest,
     ModelBindingSupport, NvidiaNrasRemoteClient, ProviderAdapter, ProviderCompatibilityMatrix,
-    ProviderCompatibilityMatrixEnvelope, ProviderRegistry, ProviderRegistryEnvelope,
-    RedpillHttpProvider, RegistryModel, RouteDefinition, RouteExecutionStatus, RouteLifecycle,
-    SourceSyncRun, StreamingSupport,
+    ProviderRegistry, RedpillHttpProvider, RegistryModel, RouteDefinition, RouteExecutionStatus,
+    RouteLifecycle, SourceSyncRun, StreamingSupport,
 };
-use confidential_inference_sdk::ConfidentialInference;
 
 use crate::{
-    load_signing_key, now_epoch_ms, operator_config, random_nonce_hex, sign, write_json, ISSUER,
+    finish_pin, now_epoch_ms, random_nonce_hex, ArtifactSigner, PinParts, PinnedProvider, ISSUER,
 };
 
 const API_BASE: &str = "https://tee.redpill.ai/v1";
@@ -271,12 +266,11 @@ fn enforce_compose_policy(
     Ok(())
 }
 
-pub(crate) async fn pin(
+pub async fn pin(
     models: &[(String, String)],
-    key_dir: &Path,
-    out: &Path,
-    smoke_chat: Option<String>,
-) -> Result<(), Box<dyn Error>> {
+    api_key: String,
+    signer: &ArtifactSigner,
+) -> Result<PinnedProvider, Box<dyn Error>> {
     if models.is_empty() {
         return Err("at least one RedPill model is required".into());
     }
@@ -289,11 +283,6 @@ pub(crate) async fn pin(
             return Err("model names must be nonempty and canonical names must be unique".into());
         }
     }
-    let api_key = std::env::var("REDPILL_API_KEY")
-        .ok()
-        .filter(|key| !key.is_empty())
-        .ok_or("REDPILL_API_KEY must be set in the environment")?;
-    let (pair, key_entry) = load_signing_key(key_dir)?;
     let routes: Vec<_> = models
         .iter()
         .map(|(model, canonical)| route(canonical, model))
@@ -313,7 +302,11 @@ pub(crate) async fn pin(
             .into());
         }
         measurements.insert(first);
-        println!("verified two RedPill captures for {}", route.provider_model);
+        tracing::info!(
+            provider_model = %route.provider_model,
+            captures = 2,
+            "RedPill captures verified"
+        );
     }
 
     let now_ms = now_epoch_ms()?;
@@ -388,85 +381,27 @@ pub(crate) async fn pin(
     };
     let matrix = compatibility_matrix()?;
     matrix.validate_registry_routes(&registry)?;
-    let registry_envelope = ProviderRegistryEnvelope {
-        schema: ProviderRegistryEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &registry)?,
-        payload: registry,
-    };
-    let reference_envelope = ReferenceValuesEnvelope {
-        schema: ReferenceValuesEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &reference_values)?,
-        payload: reference_values,
-    };
-    let matrix_envelope = ProviderCompatibilityMatrixEnvelope {
-        schema: ProviderCompatibilityMatrixEnvelope::SCHEMA.into(),
-        signature: sign(&pair, &key_entry, &matrix)?,
-        payload: matrix,
-    };
     let mut policy = VerificationPolicy::require_hw_verified_tls();
     policy.hardware.cpu = CpuTeeRequirement::one_of(vec![CpuTeeKind::Tdx]);
     policy.hardware.gpu = GpuTeeRequirement::one_of(vec![GpuTeeKind::NvidiaCc]);
-    let client = ConfidentialInference::builder()
-        .exclusive_trusted_artifact_signing_keys(vec![TrustedSigningKey::new(
-            key_entry.signer.clone(),
-            key_entry.key_id.clone(),
-            key_entry.public_key_base64url.clone(),
-        )])
-        .registry(registry_envelope.clone())
-        .reference_values(reference_envelope.clone())
-        .compatibility_matrix(matrix_envelope.payload.clone())
-        .api_key("redpill", api_key)
-        .policy(policy.clone())
-        .build()
-        .await?;
+    let pinned = finish_pin(
+        signer,
+        PinParts {
+            provider: "redpill",
+            api_key,
+            api_key_env: "REDPILL_API_KEY",
+            registry,
+            reference_values,
+            matrix,
+            policy,
+            snp_resolver: None,
+        },
+    )
+    .await?;
     for (_, canonical) in models {
-        client.verify_route("redpill", canonical).await?;
+        pinned.client.verify_route("redpill", canonical).await?;
     }
-
-    fs::create_dir_all(out)?;
-    write_json(&out.join("registry.envelope.json"), &registry_envelope)?;
-    write_json(
-        &out.join("reference-values.envelope.json"),
-        &reference_envelope,
-    )?;
-    write_json(
-        &out.join("compatibility-matrix.envelope.json"),
-        &matrix_envelope,
-    )?;
-    write_json(
-        &out.join("operator-config.json"),
-        &operator_config(
-            &key_entry,
-            &registry_envelope,
-            &reference_envelope,
-            &matrix_envelope,
-            serde_json::json!({"redpill": {"env": "REDPILL_API_KEY"}}),
-            &policy,
-        ),
-    )?;
-    eprintln!("WARNING: these artifacts pin observed, verified RedPill measurements (trust-on-first-use), not provider-published production reference values.");
-    if let Some(prompt) = smoke_chat {
-        for (_, canonical) in models {
-            let result = client
-                .chat_completions()
-                .model(canonical.clone())
-                .message(ChatMessage::user(prompt.clone()))
-                .max_tokens(32)
-                .send()
-                .await?;
-            let choice = result
-                .response
-                .choices
-                .first()
-                .ok_or("smoke chat returned no choices")?;
-            println!(
-                "{canonical}: smoke chat verdict {:?}; response: {}",
-                result.verdict.status,
-                choice.message.content.text().unwrap_or_default()
-            );
-        }
-    }
-    Ok(())
+    Ok(pinned)
 }
 
 #[cfg(test)]
