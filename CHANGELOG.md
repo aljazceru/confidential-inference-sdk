@@ -18,8 +18,17 @@ what the wire gives: per-frame AEAD and a sealed terminator, with no ordering
 or completeness binding across frames. The plaintext terminator is ignored, a
 stream that ends without the sealed one is an error, and token usage is read
 from the sealed frames (the relay's plaintext `usage` events are billing-side).
-The PPQ, RedPill and NEAR adapters do not implement streaming; their routes
-stay `unsupported`.
+The same rule reaches the other providers, each with the guarantee its wire
+supports: PPQ streams through EHBP (sequenced AEAD chunks — replay, reorder
+and tampering fail — with the sealed `data: [DONE]` required before
+end-of-input, because the protocol allows truncation at any chunk boundary);
+RedPill streams over its pinned TLS channel and completes only after the
+signed receipt for the exact streamed bytes verifies (the after-delivery audit
+RedPill's own verifier prescribes), so a stream that cannot be audited ends in
+an error; Tinfoil and NEAR stream plain OpenAI SSE inside the attested,
+SPKI-pinned channel, `[DONE]` or end-of-input ending the stream as NEAR's own
+SDKs allow. `pin ppq` and `pin redpill` stamp their routes and profiles to
+match.
 
 ### Breaking changes
 

@@ -75,10 +75,13 @@ CI fixture signing key cannot satisfy that production gate.
 - The checked-in provider compatibility profiles include executable Chutes and
   NEAR transport profiles, but they are not substitutes for a signed live
   provider registry and signed deployment reference values.
-- Streaming is decided per route: Tinfoil (SPKI-pinned TLS) and Chutes (E2EE
-  frames: per-frame AEAD and a sealed terminator, no ordering or completeness
-  binding across frames) stream; the PPQ, RedPill and NEAR adapters do not
-  implement it and their pinned routes stay non-streaming.
+- Streaming is decided per route and implemented by each adapter where its
+  wire supports it: Tinfoil and NEAR stream over the attested, SPKI-pinned TLS
+  channel; Chutes over its per-frame-AEAD E2EE protocol (sealed terminator, no
+  ordering or completeness binding across frames); PPQ over EHBP (sequenced
+  AEAD chunks, sealed `[DONE]` required before EOF since the protocol allows
+  truncation at chunk boundaries); RedPill over the pinned channel with
+  completion deferred to the signed receipt for the exact streamed bytes.
 - `pin tinfoil` and `pin ppq` check SNP measurements against Tinfoil's
   Sigstore-signed release (TDX pins fail closed). `pin chutes` and
   `pin redpill` pin observed measurements (trust on first use), and their

@@ -136,53 +136,170 @@ pub(crate) fn decrypt(
     response_nonce: &[u8],
     body: &[u8],
 ) -> Result<Vec<u8>> {
-    if response_nonce.len() != 32 {
-        return Err(error("response nonce must be 32 bytes"));
-    }
-    let mut salt = [0; 64];
-    salt[..32].copy_from_slice(request_enc);
-    salt[32..].copy_from_slice(response_nonce);
-    let prk = Zeroizing::new(mac(&salt, &[exported_secret]));
-    let key = Zeroizing::new(mac(&*prk, &[b"key", &[1]]));
-    let nonce_base = mac(&*prk, &[b"nonce", &[1]]);
-    let key = aead::LessSafeKey::new(
-        aead::UnboundKey::new(&aead::AES_256_GCM, &*key)
-            .map_err(|_| error("invalid response key"))?,
-    );
+    let mut stream = EhbpResponseStream::new(exported_secret, request_enc, response_nonce)?;
+    stream.push(body)?;
+    stream.finish()?;
     let mut plaintext = Vec::new();
-    let mut remaining = body;
-    let mut seq = 0_u64;
-    while !remaining.is_empty() {
-        if remaining.len() < 4 {
-            return Err(error("truncated chunk length"));
+    while let Some(chunk) = stream.next_plaintext() {
+        plaintext.extend_from_slice(&chunk);
+    }
+    Ok(plaintext)
+}
+
+/// The derived AES-256-GCM opener for one EHBP response body. Chunk `i`
+/// (non-empty chunks only) is opened with `nonce_base XOR i`, so chunks are
+/// ordered and cannot be replayed across positions. A body may end at any
+/// chunk boundary (the protocol has no terminator), so an application that
+/// must detect truncation needs its own end marker inside the sealed bytes.
+pub(crate) struct EhbpResponseStream {
+    key: aead::LessSafeKey,
+    nonce_base: [u8; 12],
+    seq: u64,
+    buffered: Vec<u8>,
+    plaintext: std::collections::VecDeque<Vec<u8>>,
+    finished: bool,
+}
+
+impl EhbpResponseStream {
+    pub(crate) fn new(
+        exported_secret: &[u8; 32],
+        request_enc: &[u8; 32],
+        response_nonce: &[u8],
+    ) -> Result<Self> {
+        if response_nonce.len() != 32 {
+            return Err(error("response nonce must be 32 bytes"));
         }
-        let len = u32::from_be_bytes(remaining[..4].try_into().expect("length checked")) as usize;
-        remaining = &remaining[4..];
-        if len == 0 {
-            continue;
+        let mut salt = [0; 64];
+        salt[..32].copy_from_slice(request_enc);
+        salt[32..].copy_from_slice(response_nonce);
+        let prk = Zeroizing::new(mac(&salt, &[exported_secret]));
+        let key = Zeroizing::new(mac(&*prk, &[b"key", &[1]]));
+        let nonce_base = mac(&*prk, &[b"nonce", &[1]]);
+        let key = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_256_GCM, &*key)
+                .map_err(|_| error("invalid response key"))?,
+        );
+        Ok(Self {
+            key,
+            nonce_base: nonce_bytes(&nonce_base),
+            seq: 0,
+            buffered: Vec::new(),
+            plaintext: std::collections::VecDeque::new(),
+            finished: false,
+        })
+    }
+
+    /// Feed wire bytes and open every complete chunk they contain.
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.finished {
+            return Err(error("data after end of response"));
         }
-        if remaining.len() < len {
-            return Err(error("truncated ciphertext chunk"));
+        self.buffered.extend_from_slice(bytes);
+        loop {
+            if self.buffered.len() < 4 {
+                return Ok(());
+            }
+            let len =
+                u32::from_be_bytes(self.buffered[..4].try_into().expect("length checked")) as usize;
+            if self.buffered.len() < 4 + len {
+                return Ok(());
+            }
+            let mut chunk: Vec<u8> = self.buffered.drain(..4 + len).skip(4).collect();
+            if len == 0 {
+                // An empty write is skipped and does not advance the sequence.
+                continue;
+            }
+            let mut nonce = self.nonce_base;
+            for (byte, seq_byte) in nonce[4..].iter_mut().zip(self.seq.to_be_bytes()) {
+                *byte ^= seq_byte;
+            }
+            let opened = self
+                .key
+                .open_in_place(
+                    aead::Nonce::assume_unique_for_key(nonce),
+                    aead::Aad::empty(),
+                    &mut chunk,
+                )
+                .map_err(|_| error("response authentication failed"))?
+                .to_vec();
+            self.plaintext.push_back(opened);
+            self.seq = self
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| error("too many response chunks"))?;
         }
-        let mut chunk = remaining[..len].to_vec();
-        remaining = &remaining[len..];
-        let mut nonce = nonce_bytes(&nonce_base);
-        for (byte, seq_byte) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+    }
+
+    /// End of wire input: a partial length prefix or chunk is truncation.
+    pub(crate) fn finish(&mut self) -> Result<()> {
+        self.finished = true;
+        if !self.buffered.is_empty() {
+            return Err(if self.buffered.len() < 4 {
+                error("truncated chunk length")
+            } else {
+                error("truncated ciphertext chunk")
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn next_plaintext(&mut self) -> Option<Vec<u8>> {
+        self.plaintext.pop_front()
+    }
+}
+
+/// Test-only sealer mirroring the server side of the response framing.
+#[cfg(test)]
+pub(crate) struct EhbpResponseSealer {
+    key: aead::LessSafeKey,
+    nonce_base: [u8; 12],
+    seq: u64,
+}
+
+#[cfg(test)]
+impl EhbpResponseSealer {
+    pub(crate) fn new(
+        exported_secret: &[u8; 32],
+        request_enc: &[u8; 32],
+        response_nonce: &[u8],
+    ) -> Self {
+        let mut salt = [0; 64];
+        salt[..32].copy_from_slice(request_enc);
+        salt[32..].copy_from_slice(response_nonce);
+        let prk = Zeroizing::new(mac(&salt, &[exported_secret]));
+        let key = Zeroizing::new(mac(&*prk, &[b"key", &[1]]));
+        let nonce_base = mac(&*prk, &[b"nonce", &[1]]);
+        Self {
+            key: aead::LessSafeKey::new(
+                aead::UnboundKey::new(&aead::AES_256_GCM, &*key).expect("valid response key"),
+            ),
+            nonce_base: nonce_bytes(&nonce_base),
+            seq: 0,
+        }
+    }
+
+    /// Seal one length-prefixed chunk, exactly as the server frames a body.
+    pub(crate) fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let mut nonce = self.nonce_base;
+        for (byte, seq_byte) in nonce[4..].iter_mut().zip(self.seq.to_be_bytes()) {
             *byte ^= seq_byte;
         }
-        let opened = key
-            .open_in_place(
+        let mut chunk = plaintext.to_vec();
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(
                 aead::Nonce::assume_unique_for_key(nonce),
                 aead::Aad::empty(),
                 &mut chunk,
             )
-            .map_err(|_| error("response authentication failed"))?;
-        plaintext.extend_from_slice(opened);
-        seq = seq
-            .checked_add(1)
-            .ok_or_else(|| error("too many response chunks"))?;
+            .expect("sealing succeeds");
+        chunk.extend_from_slice(tag.as_ref());
+        self.seq += 1;
+        let mut frame = Vec::with_capacity(4 + chunk.len());
+        frame.extend_from_slice(&(chunk.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&chunk);
+        frame
     }
-    Ok(plaintext)
 }
 
 #[cfg(test)]
@@ -281,5 +398,58 @@ mod tests {
         assert!(decrypt(&secret, &enc, &[0x33; 32], &response[..response.len() - 1]).is_err());
         assert!(encrypt_with_seed(&[0; 32], b"request", &[0x22; 32]).is_err());
         assert!(encrypt_with_seed(&enc, b"", &[0x22; 32]).is_err());
+    }
+
+    #[test]
+    fn response_stream_opens_chunks_split_byte_by_byte_and_refuses_bad_order() {
+        let public_key: [u8; 32] =
+            hex("1a239249ea74403babc01f32df9931a16f71ac8972c461d69fed15640e310639")
+                .try_into()
+                .unwrap();
+        let request = encrypt_with_seed(&public_key, b"request plaintext", &[0x22; 32]).unwrap();
+        let response_nonce = [0x33_u8; 32];
+        let mut sealer =
+            EhbpResponseSealer::new(&request.exported_secret, &request.enc, &response_nonce);
+        let mut body = Vec::new();
+        body.extend_from_slice(&sealer.seal(b"data: one\n\n"));
+        body.extend_from_slice(&sealer.seal(b"data: [DONE]\n\n"));
+
+        let mut stream =
+            EhbpResponseStream::new(&request.exported_secret, &request.enc, &response_nonce)
+                .unwrap();
+        for byte in &body {
+            stream.push(&[*byte]).unwrap();
+        }
+        stream.finish().unwrap();
+        let mut plaintext = Vec::new();
+        while let Some(fragment) = stream.next_plaintext() {
+            plaintext.push(String::from_utf8(fragment).unwrap());
+        }
+        assert_eq!(plaintext, vec!["data: one\n\n", "data: [DONE]\n\n"]);
+
+        // A body cut inside a chunk is truncation, not completion.
+        let mut stream =
+            EhbpResponseStream::new(&request.exported_secret, &request.enc, &response_nonce)
+                .unwrap();
+        stream.push(&body[..body.len() - 1]).unwrap();
+        let error = stream.finish().unwrap_err().to_string();
+        assert!(error.contains("truncated"), "{error}");
+
+        // A tampered ciphertext byte fails authentication.
+        let mut tampered = body.clone();
+        tampered[6] ^= 1;
+        let mut stream =
+            EhbpResponseStream::new(&request.exported_secret, &request.enc, &response_nonce)
+                .unwrap();
+        assert!(stream.push(&tampered).is_err());
+
+        // Reordered chunks do not open under swapped sequence numbers.
+        let first_len = u32::from_be_bytes(body[..4].try_into().unwrap()) as usize + 4;
+        let mut reordered = body[first_len..].to_vec();
+        reordered.extend_from_slice(&body[..first_len]);
+        let mut stream =
+            EhbpResponseStream::new(&request.exported_secret, &request.enc, &response_nonce)
+                .unwrap();
+        assert!(stream.push(&reordered).is_err());
     }
 }

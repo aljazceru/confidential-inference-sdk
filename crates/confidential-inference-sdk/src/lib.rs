@@ -5320,19 +5320,6 @@ mod tests {
             }
             self.inner.chat(route, request).await
         }
-
-        async fn chat_stream(
-            &self,
-            _route: &RouteDefinition,
-            _request: ProviderChatRequest,
-        ) -> std::result::Result<ProviderChatStream, ProviderError> {
-            Ok(Box::pin(futures_util::stream::iter(vec![Ok(chunk_json(
-                "ok",
-                Some("stop"),
-                true,
-            )
-            .into_bytes())])))
-        }
     }
 
     #[derive(Clone)]
@@ -5474,6 +5461,32 @@ mod tests {
                 }),
                 extra: Default::default(),
             })
+        }
+
+        async fn chat_stream(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<crate::ProviderChatStream, ProviderError> {
+            if request.confidentiality() != &ProviderRequestConfidentiality::SdkEncrypted {
+                return Err(ProviderError::Adapter(
+                    "SDK-encrypted demo provider requires SDK-encrypted request metadata".into(),
+                ));
+            }
+            self.encrypted_bodies
+                .lock()
+                .unwrap()
+                .push(request.body().clone());
+            let (request, _session) =
+                request.to_sdk_decrypted_openai_request(route, &self.secret_key)?;
+            let decrypted = serde_json::to_value(&request)?;
+            self.decrypted_bodies.lock().unwrap().push(decrypted);
+            Ok(Box::pin(futures_util::stream::iter(vec![Ok(chunk_json(
+                "ok",
+                Some("stop"),
+                true,
+            )
+            .into_bytes())])))
         }
     }
 
@@ -5727,7 +5740,7 @@ mod tests {
             .get_mut("gpt-oss-120b")
             .unwrap()
             .routes[0];
-        route.streaming = StreamingSupport::Supported;
+        route.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
         registry.signature = custom_artifact_signature(&registry.payload);
         registry
     }
@@ -5735,7 +5748,7 @@ mod tests {
     fn streaming_demo_compatibility_matrix() -> ProviderCompatibilityMatrix {
         let mut compatibility_matrix = ProviderCompatibilityMatrix::bundled().unwrap();
         let compatibility = compatibility_matrix.providers.get_mut("demo").unwrap();
-        compatibility.streaming = StreamingSupport::Supported;
+        compatibility.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
         compatibility
             .known_unsupported_modes
             .retain(|mode| mode != "streaming");
@@ -8872,13 +8885,25 @@ mod tests {
 
     #[tokio::test]
     async fn an_encrypted_route_streams_when_the_route_declares_it() {
-        let fetches = Arc::new(AtomicUsize::new(0));
+        let secret_key =
+            SdkAppE2eeSecretKey::from_private_key_bytes("client-e2ee-key", [17_u8; 32]);
+        let encrypted_bodies = Arc::new(Mutex::new(Vec::new()));
+        let decrypted_bodies = Arc::new(Mutex::new(Vec::new()));
+        let mut compatibility = streaming_demo_compatibility_matrix();
+        let demo = compatibility.providers.get_mut("demo").unwrap();
+        demo.route_execution_status = RouteExecutionStatus::Executable;
+        demo.sdk_app_e2ee = Some(secret_key.public_config().unwrap());
         let client = ConfidentialInference::builder()
             .with_demo_provider()
             .registry(custom_signed_streaming_demo_registry())
             .trusted_artifact_signing_key(custom_trusted_signing_key())
-            .compatibility_matrix(streaming_demo_compatibility_matrix())
-            .with_provider(CountingProvider::valid(fetches.clone()))
+            .compatibility_matrix(compatibility)
+            .with_provider(SdkEncryptedDemoProvider {
+                inner: DemoProvider::valid(),
+                secret_key,
+                encrypted_bodies: encrypted_bodies.clone(),
+                decrypted_bodies: decrypted_bodies.clone(),
+            })
             .policy(VerificationPolicy::require_attested_e2ee())
             .build()
             .await
@@ -8893,7 +8918,21 @@ mod tests {
             .await
             .expect("the route declares streaming");
         assert!(stream.next().await.is_some(), "a chunk arrives");
-        assert!(fetches.load(Ordering::SeqCst) > 0, "the route was walked");
+        {
+            let encrypted = encrypted_bodies.lock().unwrap();
+            assert_eq!(encrypted.len(), 1, "the request went out encrypted");
+            assert!(
+                !encrypted[0]
+                    .to_string()
+                    .contains("an encrypted route may stream"),
+                "the prompt is not on the wire in plaintext"
+            );
+        }
+        assert_eq!(
+            decrypted_bodies.lock().unwrap().len(),
+            1,
+            "the adapter opened the request"
+        );
 
         // The non-streaming path still refuses a stream it cannot parse or bill.
         let error = client

@@ -18,7 +18,7 @@ use crate::{
     ResponseManageOperation, Result, RouteDefinition,
 };
 
-const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PROVIDER_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 struct ProviderApiKey(Zeroizing<String>);
@@ -714,10 +714,31 @@ async fn capture_response(
     Ok(HttpResponseCapture { body, tls_peer })
 }
 
+/// A refused streaming invocation carries no stream: read its bounded error
+/// body through the non-streaming path so both surfaces report the same error
+/// shape.
+pub(crate) async fn checked_stream_response(
+    response: reqwest::Response,
+    operation: &str,
+) -> Result<reqwest::Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+    let status = response.status();
+    let body = checked_response_bytes(response, operation).await;
+    match body {
+        Err(error) => Err(error),
+        Ok(body) => Err(ProviderError::HttpStatus {
+            status: status.as_u16(),
+            message: format!("{operation}: {}", response_body_preview(&body)),
+        }),
+    }
+}
+
 /// Splits a streaming response body into SSE `data:` payloads for
 /// `chat_stream`. `\r\n\r\n` or `\n\n` delimit frames, `data: [DONE]`
 /// terminates, and each yielded item is one JSON `data:` payload.
-fn sse_body_stream(response: reqwest::Response) -> crate::ProviderChatStream {
+pub(crate) fn sse_body_stream(response: reqwest::Response) -> crate::ProviderChatStream {
     let stream = futures_util::stream::unfold(
         (response.bytes_stream(), Vec::<u8>::new()),
         |(mut bytes, mut buffer)| async move {

@@ -24,7 +24,7 @@ use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
-use crate::http::{checked_response_bytes, https_or_test_loopback, response_body_preview};
+use crate::http::{checked_response_bytes, https_or_test_loopback};
 use crate::nvidia::NvidiaNrasRemoteClient;
 use crate::provider::EvidenceStateStore;
 use crate::tls::{reqwest_client_builder, CONNECT_TIMEOUT, FETCH_REQUEST_TIMEOUT, READ_TIMEOUT};
@@ -391,7 +391,9 @@ impl ProviderAdapter for ChutesHttpProvider {
             ));
         }
         let (instance, invocation_nonce) = self.take_attested_invocation(route, &request)?;
-        let encrypted = encrypt_request(&instance.e2e_public_key_base64, request.body())?;
+        let mut body = request.body().clone();
+        body["stream"] = Value::Bool(true);
+        let encrypted = encrypt_request(&instance.e2e_public_key_base64, &body)?;
         let control_base = control_api_base(&route.evidence_endpoint)?;
         let response = self
             .authorize(
@@ -408,31 +410,11 @@ impl ProviderAdapter for ChutesHttpProvider {
             .send()
             .await
             .map_err(|error| ProviderError::Http(error.to_string()))?;
-        let response = checked_stream_response(response, "Chutes E2EE stream").await?;
+        let response = crate::http::checked_stream_response(response, "Chutes E2EE stream").await?;
         Ok(chutes_stream(
             response,
             encrypted.response_decapsulation_key,
         ))
-    }
-}
-
-/// A refused invocation carries no stream: read its bounded error body through
-/// the non-streaming path so both surfaces report the same error shape.
-async fn checked_stream_response(
-    response: reqwest::Response,
-    operation: &str,
-) -> Result<reqwest::Response> {
-    if response.status().is_success() {
-        return Ok(response);
-    }
-    let status = response.status();
-    let body = checked_response_bytes(response, operation).await;
-    match body {
-        Err(error) => Err(error),
-        Ok(body) => Err(ProviderError::HttpStatus {
-            status: status.as_u16(),
-            message: format!("{operation}: {}", response_body_preview(&body)),
-        }),
     }
 }
 

@@ -10,12 +10,15 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroizing;
 
-use crate::http::{checked_response_bytes, https_or_test_loopback, require_tls_peer, LiveTlsPeer};
+use crate::http::{
+    checked_response_bytes, checked_stream_response, https_or_test_loopback, require_tls_peer,
+    take_sse_frame, LiveTlsPeer, SseTake, MAX_PROVIDER_RESPONSE_BYTES,
+};
 use crate::provider::EvidenceStateStore;
 use crate::tls::FETCH_REQUEST_TIMEOUT;
 use crate::{
-    EvidenceRequest, NvidiaNrasRemoteClient, ProviderAdapter, ProviderChatRequest, ProviderError,
-    ProviderRequestConfidentiality, Result, RouteDefinition,
+    EvidenceRequest, NvidiaNrasRemoteClient, ProviderAdapter, ProviderChatRequest,
+    ProviderChatStream, ProviderError, ProviderRequestConfidentiality, Result, RouteDefinition,
 };
 
 #[derive(Clone)]
@@ -177,6 +180,138 @@ impl RedpillHttpProvider {
             None => Ok(Some(evidence)),
         }
     }
+
+    /// Shared dispatch preamble: checks the verified session is still live and
+    /// returns the client pinned to its attested channel.
+    fn dispatch_state(
+        &self,
+        route: &RouteDefinition,
+        request: &ProviderChatRequest,
+    ) -> Result<(SessionState, reqwest::Client)> {
+        ensure_route(route, &self.provider_id)?;
+        if request.confidentiality() != &ProviderRequestConfidentiality::Plaintext {
+            return Err(ProviderError::Compatibility(
+                "RedPill requires the attested TLS channel".into(),
+            ));
+        }
+        if request.model() != Some(route.provider_model.as_str()) {
+            return Err(ProviderError::Compatibility(
+                "RedPill request model does not match verified route".into(),
+            ));
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
+            .lookup_for_request(route, request, "RedPill session")?
+            .clone();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| ProviderError::Adapter(e.to_string()))?
+            .as_secs();
+        let valid_until = state
+            .session
+            .get("expires_at")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let key_until = state
+            .gateway_report
+            .pointer("/attestation/workload_keyset/not_after")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if now >= valid_until || now >= key_until {
+            return Err(ProviderError::key_rotation(
+                &route.route_id,
+                "RedPill session or gateway keyset expired",
+            ));
+        }
+        if let Some(not_after) = cache_not_after(&state.session, state.gpu_attestation.as_ref()) {
+            self.session_cache
+                .lock()
+                .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
+                .insert(
+                    route.route_id.clone(),
+                    CachedSession {
+                        session_id: state.session_id.clone(),
+                        session: state.session.clone(),
+                        gpu_attestation: state.gpu_attestation.clone(),
+                        not_after,
+                    },
+                );
+        }
+        let client = self.pinned_clients.client(&state.tls.spki_sha256)?;
+        Ok((state, client))
+    }
+
+    /// Sends the constrained request over the pinned channel and returns the
+    /// response with its receipt id. The TLS peer is compared again despite
+    /// the handshake pin.
+    async fn send_chat(
+        &self,
+        route_id: &str,
+        client: &reqwest::Client,
+        base: &str,
+        expected_spki: &str,
+        wire: &[u8],
+    ) -> Result<(reqwest::Response, String)> {
+        let response = self
+            .authorize(
+                client
+                    .post(format!("{base}/chat/completions"))
+                    .header("content-type", "application/json")
+                    .body(wire.to_vec()),
+            )
+            .send()
+            .await
+            .map_err(|e| crate::http::map_send_error(route_id, e))?;
+        let observed = require_tls_peer(&response, "RedPill chat")
+            .map_err(|e| ProviderError::Adapter(format!("RedPill chat TLS: {e}")))?;
+        if observed.spki_sha256 != expected_spki {
+            return Err(ProviderError::Adapter(
+                "RedPill chat TLS SPKI changed despite handshake pin".into(),
+            ));
+        }
+        let receipt_id = response
+            .headers()
+            .get("x-receipt-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                ProviderError::Adapter("RedPill response has no valid receipt ID".into())
+            })?;
+        Ok((response, receipt_id))
+    }
+
+    async fn fetch_receipt(
+        &self,
+        client: &reqwest::Client,
+        base: &str,
+        receipt_id: &str,
+    ) -> Result<Value> {
+        let receipt_response = self
+            .authorize(
+                client
+                    .get(format!("{base}/aci/receipts/{receipt_id}"))
+                    .timeout(FETCH_REQUEST_TIMEOUT),
+            )
+            .send()
+            .await
+            .map_err(|e| {
+                ProviderError::Adapter(format!("RedPill receipt fetch failed after dispatch: {e}"))
+            })?;
+        let receipt_bytes = checked_response_bytes(receipt_response, "RedPill receipt")
+            .await
+            .map_err(|e| {
+                ProviderError::Adapter(format!("RedPill receipt fetch failed after dispatch: {e}"))
+            })?;
+        serde_json::from_slice(&receipt_bytes).map_err(Into::into)
+    }
 }
 
 #[async_trait]
@@ -304,115 +439,203 @@ impl ProviderAdapter for RedpillHttpProvider {
         route: &RouteDefinition,
         request: ProviderChatRequest,
     ) -> Result<ChatCompletionResponse> {
-        ensure_route(route, &self.provider_id)?;
-        if request.confidentiality() != &ProviderRequestConfidentiality::Plaintext {
-            return Err(ProviderError::Compatibility(
-                "RedPill requires the attested TLS channel".into(),
-            ));
-        }
-        if request.model() != Some(route.provider_model.as_str()) {
-            return Err(ProviderError::Compatibility(
-                "RedPill request model does not match verified route".into(),
-            ));
-        }
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
-            .lookup_for_request(route, &request, "RedPill session")?
-            .clone();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| ProviderError::Adapter(e.to_string()))?
-            .as_secs();
-        let valid_until = state
-            .session
-            .get("expires_at")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let key_until = state
-            .gateway_report
-            .pointer("/attestation/workload_keyset/not_after")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if now >= valid_until || now >= key_until {
-            return Err(ProviderError::key_rotation(
-                &route.route_id,
-                "RedPill session or gateway keyset expired",
-            ));
-        }
-        if let Some(not_after) = cache_not_after(&state.session, state.gpu_attestation.as_ref()) {
-            self.session_cache
-                .lock()
-                .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
-                .insert(
-                    route.route_id.clone(),
-                    CachedSession {
-                        session_id: state.session_id.clone(),
-                        session: state.session.clone(),
-                        gpu_attestation: state.gpu_attestation.clone(),
-                        not_after,
-                    },
-                );
-        }
+        let (state, client) = self.dispatch_state(route, &request)?;
         let body = constrain_request(request.into_body(), &state.session_id)?;
         let wire = serde_json::to_vec(&body)?;
-        let client = self.pinned_clients.client(&state.tls.spki_sha256)?;
         let base = route.api_base_url.trim_end_matches('/');
-        let response = self
-            .authorize(
-                client
-                    .post(format!("{base}/chat/completions"))
-                    .header("content-type", "application/json")
-                    .body(wire.clone()),
+        let (response, receipt_id) = self
+            .send_chat(
+                &route.route_id,
+                &client,
+                base,
+                &state.tls.spki_sha256,
+                &wire,
             )
-            .send()
-            .await
-            .map_err(|e| crate::http::map_send_error(&route.route_id, e))?;
-        let observed = require_tls_peer(&response, "RedPill chat")
-            .map_err(|e| ProviderError::Adapter(format!("RedPill chat TLS: {e}")))?;
-        if observed.spki_sha256 != state.tls.spki_sha256 {
-            return Err(ProviderError::Adapter(
-                "RedPill chat TLS SPKI changed despite handshake pin".into(),
-            ));
-        }
-        let receipt_id = response
-            .headers()
-            .get("x-receipt-id")
-            .and_then(|v| v.to_str().ok())
-            .filter(|id| {
-                !id.is_empty()
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
-            .map(str::to_owned);
+            .await?;
         let response_body = checked_response_bytes(response, "RedPill chat")
             .await
             .map_err(|error| session_refusal(&route.route_id, error))?;
-        let receipt_id = receipt_id.ok_or_else(|| {
-            ProviderError::Adapter("RedPill response has no valid receipt ID".into())
-        })?;
-        let receipt_response = self
-            .authorize(
-                client
-                    .get(format!("{base}/aci/receipts/{receipt_id}"))
-                    .timeout(FETCH_REQUEST_TIMEOUT),
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                ProviderError::Adapter(format!("RedPill receipt fetch failed after dispatch: {e}"))
-            })?;
-        let receipt_bytes = checked_response_bytes(receipt_response, "RedPill receipt")
-            .await
-            .map_err(|e| {
-                ProviderError::Adapter(format!("RedPill receipt fetch failed after dispatch: {e}"))
-            })?;
-        let receipt: Value = serde_json::from_slice(&receipt_bytes)?;
+        let receipt = self.fetch_receipt(&client, base, &receipt_id).await?;
         verify_receipt(receipt, &receipt_id, &wire, &response_body, &state)?;
         serde_json::from_slice(&response_body).map_err(Into::into)
     }
+
+    /// Streams RedPill SSE payloads live. The stream succeeds only after the
+    /// signed receipt for the exact streamed bytes verifies — the same
+    /// after-delivery audit RedPill's own verifier prescribes — so a stream
+    /// that cannot be audited ends in an error, never a clean end.
+    async fn chat_stream(
+        &self,
+        route: &RouteDefinition,
+        request: ProviderChatRequest,
+    ) -> Result<ProviderChatStream> {
+        let (state, client) = self.dispatch_state(route, &request)?;
+        let mut body = request.into_body();
+        body["stream"] = Value::Bool(true);
+        let body = constrain_request(body, &state.session_id)?;
+        let wire = serde_json::to_vec(&body)?;
+        let base = route.api_base_url.trim_end_matches('/').to_owned();
+        let (response, receipt_id) = self
+            .send_chat(
+                &route.route_id,
+                &client,
+                &base,
+                &state.tls.spki_sha256,
+                &wire,
+            )
+            .await?;
+        use futures_util::StreamExt as _;
+        let response = checked_stream_response(response, "RedPill chat stream")
+            .await
+            .map_err(|error| session_refusal(&route.route_id, error))?;
+        Ok(redpill_receipt_stream(
+            Box::pin(response.bytes_stream().map(|item| {
+                item.map(|bytes| bytes.to_vec())
+                    .map_err(|error| ProviderError::Http(error.to_string()))
+            })),
+            self.clone(),
+            client,
+            base,
+            receipt_id,
+            wire,
+            state,
+        ))
+    }
+}
+
+/// Streams RedPill SSE payloads, capturing the exact response bytes for the
+/// signed receipt. Completion is deferred until the receipt over those bytes
+/// verifies; the OpenAI `[DONE]` terminator inside the stream is required too,
+/// so a cut connection cannot look like a finished completion.
+fn redpill_receipt_stream(
+    source: ProviderChatStream,
+    provider: RedpillHttpProvider,
+    client: reqwest::Client,
+    base: String,
+    receipt_id: String,
+    wire: Vec<u8>,
+    state: SessionState,
+) -> ProviderChatStream {
+    use futures_util::StreamExt as _;
+
+    enum Phase {
+        Streaming,
+        Verifying,
+        Done,
+    }
+    struct Machine {
+        source: ProviderChatStream,
+        out: std::collections::VecDeque<Result<Vec<u8>>>,
+        capture: Vec<u8>,
+        sse: Vec<u8>,
+        saw_done: bool,
+        failed: bool,
+        phase: Phase,
+        provider: RedpillHttpProvider,
+        client: reqwest::Client,
+        base: String,
+        receipt_id: String,
+        wire: Vec<u8>,
+        state: SessionState,
+    }
+    impl Machine {
+        fn fail(&mut self, error: ProviderError) {
+            self.failed = true;
+            self.out.push_back(Err(error));
+        }
+        fn feed(&mut self, bytes: &[u8]) {
+            if self.failed {
+                return;
+            }
+            self.capture.extend_from_slice(bytes);
+            self.sse.extend_from_slice(bytes);
+            // Same ceiling as the non-streaming response path; the capture
+            // must hold the exact bytes the receipt binds.
+            if self.capture.len() > MAX_PROVIDER_RESPONSE_BYTES
+                || self.sse.len() > MAX_PROVIDER_RESPONSE_BYTES
+            {
+                self.fail(ProviderError::Http(
+                    "RedPill stream exceeds the provider response limit".into(),
+                ));
+                return;
+            }
+            loop {
+                match take_sse_frame(&mut self.sse) {
+                    SseTake::Data(payload) => {
+                        let mut event = b"data: ".to_vec();
+                        event.extend_from_slice(&payload);
+                        event.extend_from_slice(b"\n\n");
+                        self.out.push_back(Ok(event));
+                    }
+                    SseTake::Done => self.saw_done = true,
+                    SseTake::Invalid(error) => self.fail(error),
+                    SseTake::Consumed => {}
+                    SseTake::Incomplete => break,
+                }
+            }
+        }
+    }
+    let machine = Machine {
+        source,
+        out: std::collections::VecDeque::new(),
+        capture: Vec::new(),
+        sse: Vec::new(),
+        saw_done: false,
+        failed: false,
+        phase: Phase::Streaming,
+        provider,
+        client,
+        base,
+        receipt_id,
+        wire,
+        state,
+    };
+    Box::pin(futures_util::stream::unfold(
+        machine,
+        |mut machine| async move {
+            loop {
+                if let Some(item) = machine.out.pop_front() {
+                    return Some((item, machine));
+                }
+                if machine.failed {
+                    machine.phase = Phase::Done;
+                }
+                match machine.phase {
+                    Phase::Streaming => match machine.source.next().await {
+                        Some(Ok(bytes)) => machine.feed(&bytes),
+                        Some(Err(error)) => machine.fail(error),
+                        None => machine.phase = Phase::Verifying,
+                    },
+                    Phase::Verifying => {
+                        let outcome = async {
+                            if !machine.saw_done {
+                                return Err(ProviderError::Adapter(
+                                    "RedPill stream ended without [DONE]".into(),
+                                ));
+                            }
+                            let receipt = machine
+                                .provider
+                                .fetch_receipt(&machine.client, &machine.base, &machine.receipt_id)
+                                .await?;
+                            verify_receipt(
+                                receipt,
+                                &machine.receipt_id,
+                                &machine.wire,
+                                &machine.capture,
+                                &machine.state,
+                            )
+                        }
+                        .await;
+                        if let Err(error) = outcome {
+                            machine.out.push_back(Err(error));
+                        }
+                        machine.phase = Phase::Done;
+                    }
+                    Phase::Done => return None,
+                }
+            }
+        },
+    ))
 }
 
 /// Selects the most recently established session from a list response; the
@@ -853,5 +1076,61 @@ mod tests {
                 ProviderError::HttpStatus { .. }
             ));
         }
+    }
+
+    fn receipt_stream(chunks: Vec<Vec<u8>>) -> ProviderChatStream {
+        let provider = RedpillHttpProvider::new("redpill", Vec::new(), "key").unwrap();
+        let state = SessionState {
+            tls: LiveTlsPeer {
+                spki_sha256: "spki".into(),
+                leaf_certificate_der: Vec::new(),
+            },
+            session_id: "session".into(),
+            session: serde_json::Value::Null,
+            gateway_report: serde_json::Value::Null,
+            gpu_attestation: None,
+        };
+        redpill_receipt_stream(
+            Box::pin(futures_util::stream::iter(chunks.into_iter().map(Ok))),
+            provider,
+            reqwest::Client::new(),
+            // A dead endpoint: only the receipt fetch would ever reach it.
+            "http://127.0.0.1:9".into(),
+            "receipt".into(),
+            b"{}".to_vec(),
+            state,
+        )
+    }
+
+    #[tokio::test]
+    async fn streamed_completion_waits_for_the_receipt() {
+        use futures_util::StreamExt as _;
+        // No [DONE]: the chunk streams, then a truncation error — and no
+        // receipt work at all.
+        let mut stream = receipt_stream(vec![b"data: {\"a\":1}\n\n".to_vec()]);
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+        assert_eq!(items.len(), 2, "{items:?}");
+        items.remove(0).unwrap();
+        let error = items.pop().unwrap().unwrap_err().to_string();
+        assert!(error.contains("without [DONE]"), "{error}");
+
+        // [DONE] present: chunks stream, but the stream succeeds only if the
+        // receipt over the exact bytes verifies — here the fetch fails, so the
+        // last item is the receipt error, not a clean end.
+        let mut stream = receipt_stream(vec![
+            b"data: {\"a\":1}\n\n".to_vec(),
+            b"data: [DONE]\n\n".to_vec(),
+        ]);
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            items.push(item);
+        }
+        assert_eq!(items.len(), 2, "{items:?}");
+        items.remove(0).unwrap();
+        let error = items.pop().unwrap().unwrap_err().to_string();
+        assert!(error.contains("receipt"), "{error}");
     }
 }

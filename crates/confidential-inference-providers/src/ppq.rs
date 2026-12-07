@@ -1,4 +1,7 @@
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+
+use std::task::Poll;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -9,11 +12,15 @@ use confidential_inference_attestation::{
 use confidential_inference_openai::ChatCompletionResponse;
 use zeroize::Zeroizing;
 
-use crate::http::{checked_response_bytes, https_or_test_loopback, require_tls_peer};
+use crate::ehbp::EhbpResponseStream;
+use crate::http::{
+    checked_response_bytes, checked_stream_response, https_or_test_loopback, require_tls_peer,
+    take_sse_frame, SseTake, MAX_PROVIDER_RESPONSE_BYTES,
+};
 use crate::provider::EvidenceStateStore;
 use crate::tls::{reqwest_client_builder, CONNECT_TIMEOUT, FETCH_REQUEST_TIMEOUT, READ_TIMEOUT};
 use crate::{
-    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderError,
+    EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderChatStream, ProviderError,
     ProviderRequestConfidentiality, Result, RouteDefinition,
 };
 
@@ -95,6 +102,44 @@ impl PpqPrivateHttpProvider {
             })?;
         Ok(require_tls_peer(&response, "PPQ router handshake")?.spki_sha256)
     }
+
+    /// Posts an EHBP-encrypted invocation to the router; the headers are
+    /// shared by the non-streaming and streaming paths.
+    async fn post_encrypted(
+        &self,
+        route: &RouteDefinition,
+        enclave: &Enclave,
+        encrypted: &crate::ehbp::EncryptedRequest,
+    ) -> Result<reqwest::Response> {
+        self.client
+            .post(format!(
+                "{}/chat/completions",
+                route.api_base_url.trim_end_matches('/')
+            ))
+            .bearer_auth(self.api_key.as_str())
+            .header("Content-Type", "application/json")
+            .header("Ehbp-Encapsulated-Key", hex_encode(&encrypted.enc))
+            .header(
+                "X-Tinfoil-Enclave-Url",
+                format!("https://{}", enclave.domain),
+            )
+            .header("X-Private-Model", &route.provider_model)
+            .header("x-query-source", "api")
+            .body(encrypted.body.clone())
+            .send()
+            .await
+            .map_err(|error| ProviderError::Http(error.to_string()))
+    }
+}
+
+/// Reads the response nonce header that keys response decryption.
+fn response_nonce(response: &reqwest::Response) -> Option<String> {
+    response
+        .headers()
+        .get("Ehbp-Response-Nonce")
+        .or_else(|| response.headers().get("X-EHbp-Response-Nonce"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
 }
 
 /// How many bundles to try when the bundle's enclave key is not the key the
@@ -285,31 +330,8 @@ impl ProviderAdapter for PpqPrivateHttpProvider {
             .unwrap_or(&route.provider_model);
         body["model"] = model.into();
         let encrypted = crate::ehbp::encrypt(&enclave.key, &serde_json::to_vec(&body)?)?;
-        let response = self
-            .client
-            .post(format!(
-                "{}/chat/completions",
-                route.api_base_url.trim_end_matches('/')
-            ))
-            .bearer_auth(self.api_key.as_str())
-            .header("Content-Type", "application/json")
-            .header("Ehbp-Encapsulated-Key", hex_encode(&encrypted.enc))
-            .header(
-                "X-Tinfoil-Enclave-Url",
-                format!("https://{}", enclave.domain),
-            )
-            .header("X-Private-Model", &route.provider_model)
-            .header("x-query-source", "api")
-            .body(encrypted.body)
-            .send()
-            .await
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
-        let nonce = response
-            .headers()
-            .get("Ehbp-Response-Nonce")
-            .or_else(|| response.headers().get("X-EHbp-Response-Nonce"))
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let response = self.post_encrypted(route, &enclave, &encrypted).await?;
+        let nonce = response_nonce(&response);
         let ciphertext = checked_response_bytes(response, "PPQ chat").await?;
         let nonce = nonce
             .ok_or_else(|| ProviderError::Adapter("PPQ response missing EHBP nonce".into()))?;
@@ -322,6 +344,139 @@ impl ProviderAdapter for PpqPrivateHttpProvider {
         )?;
         serde_json::from_slice(&plaintext).map_err(Into::into)
     }
+
+    /// Streams a PPQ E2EE response. EHBP decrypts length-prefixed chunks in
+    /// sequence (each AEAD-sealed, so replay, reorder and tampering fail), and
+    /// the OpenAI SSE inside them must carry `data: [DONE]` before EOF — the
+    /// protocol itself allows truncation at any chunk boundary, so the sealed
+    /// terminator is what proves completeness.
+    async fn chat_stream(
+        &self,
+        route: &RouteDefinition,
+        request: ProviderChatRequest,
+    ) -> Result<ProviderChatStream> {
+        ensure_route(route)?;
+        if request.confidentiality() != &ProviderRequestConfidentiality::AdapterManagedEncrypted {
+            return Err(ProviderError::Compatibility(
+                "PPQ requires adapter-managed E2EE".into(),
+            ));
+        }
+        let enclave = self
+            .state
+            .lock()
+            .map_err(|_| ProviderError::Adapter("PPQ evidence state lock poisoned".into()))?
+            .lookup_for_request(route, &request, "PPQ enclave key")?
+            .clone();
+        let mut body = request.body().clone();
+        let model = route
+            .provider_model
+            .strip_prefix("private/")
+            .unwrap_or(&route.provider_model);
+        body["model"] = model.into();
+        body["stream"] = serde_json::Value::Bool(true);
+        let encrypted = crate::ehbp::encrypt(&enclave.key, &serde_json::to_vec(&body)?)?;
+        let response = self.post_encrypted(route, &enclave, &encrypted).await?;
+        let nonce = response_nonce(&response);
+        use futures_util::StreamExt as _;
+        let response = checked_stream_response(response, "PPQ E2EE stream").await?;
+        let nonce = nonce
+            .ok_or_else(|| ProviderError::Adapter("PPQ response missing EHBP nonce".into()))?;
+        let material = EhbpResponseStream::new(
+            &encrypted.exported_secret,
+            &encrypted.enc,
+            &decode_hex(&nonce)?,
+        )?;
+        Ok(ppq_ehbp_sse_stream(
+            Box::pin(response.bytes_stream().map(|item| {
+                item.map(|bytes| bytes.to_vec())
+                    .map_err(|error| ProviderError::Http(error.to_string()))
+            })),
+            material,
+        ))
+    }
+}
+
+/// Decrypts the EHBP chunk stream and re-emits the OpenAI SSE payloads inside
+/// it as complete events. A stream that reaches end-of-input without the
+/// sealed `data: [DONE]` terminator is an error, never a clean end.
+fn ppq_ehbp_sse_stream(
+    source: ProviderChatStream,
+    mut material: EhbpResponseStream,
+) -> ProviderChatStream {
+    let mut source = source;
+    let mut sse = Vec::<u8>::new();
+    let mut out = VecDeque::<Result<Vec<u8>>>::new();
+    let mut saw_done = false;
+    let mut ended = false;
+    let mut failed = false;
+    Box::pin(futures_util::stream::poll_fn(move |cx| loop {
+        if let Some(item) = out.pop_front() {
+            return Poll::Ready(Some(item));
+        }
+        if failed || ended {
+            return Poll::Ready(None);
+        }
+        let decrypted = match source.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => material.push(&bytes).map(|_| {
+                let mut fragments = Vec::new();
+                while let Some(fragment) = material.next_plaintext() {
+                    fragments.push(fragment);
+                }
+                fragments
+            }),
+            Poll::Ready(Some(Err(error))) => Err(ProviderError::Http(error.to_string())),
+            Poll::Ready(None) => {
+                ended = true;
+                if let Err(error) = material.finish() {
+                    failed = true;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                if !saw_done {
+                    return Poll::Ready(Some(Err(ProviderError::Adapter(
+                        "PPQ E2EE stream ended without [DONE]".into(),
+                    ))));
+                }
+                return Poll::Ready(None);
+            }
+            Poll::Pending => return Poll::Pending,
+        };
+        match decrypted {
+            Ok(fragments) => {
+                for fragment in fragments {
+                    sse.extend_from_slice(&fragment);
+                }
+                if sse.len() > MAX_PROVIDER_RESPONSE_BYTES {
+                    failed = true;
+                    out.push_back(Err(ProviderError::Http(
+                        "PPQ E2EE stream SSE frame exceeds the provider response limit".into(),
+                    )));
+                }
+                loop {
+                    match take_sse_frame(&mut sse) {
+                        // Nothing after the sealed terminator is delivered.
+                        SseTake::Data(payload) if !saw_done => {
+                            let mut event = b"data: ".to_vec();
+                            event.extend_from_slice(&payload);
+                            event.extend_from_slice(b"\n\n");
+                            out.push_back(Ok(event));
+                        }
+                        SseTake::Data(_) => {}
+                        SseTake::Done => saw_done = true,
+                        SseTake::Invalid(error) => {
+                            failed = true;
+                            out.push_back(Err(error));
+                        }
+                        SseTake::Consumed => {}
+                        SseTake::Incomplete => break,
+                    }
+                }
+            }
+            Err(error) => {
+                failed = true;
+                out.push_back(Err(error));
+            }
+        }
+    }))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -556,5 +711,49 @@ mod tests {
             .await
             .unwrap_err()
             .is_key_rotation());
+    }
+
+    /// Builds the enclave side of an EHBP exchange and returns a stream over
+    /// `chunks`, sealed exactly as the server frames a response body.
+    fn sealed_stream(chunks: Vec<&[u8]>) -> ProviderChatStream {
+        use crate::ehbp::{EhbpResponseSealer, EhbpResponseStream};
+        use x25519_dalek::{PublicKey, StaticSecret};
+        let enclave_secret = StaticSecret::from([9_u8; 32]);
+        let enclave_public = PublicKey::from(&enclave_secret);
+        let request = crate::ehbp::encrypt(&enclave_public.to_bytes(), b"request").unwrap();
+        let response_nonce = [0x44_u8; 32];
+        let mut sealer =
+            EhbpResponseSealer::new(&request.exported_secret, &request.enc, &response_nonce);
+        let mut body = Vec::new();
+        for chunk in chunks {
+            body.extend_from_slice(&sealer.seal(chunk));
+        }
+        let material =
+            EhbpResponseStream::new(&request.exported_secret, &request.enc, &response_nonce)
+                .unwrap();
+        ppq_ehbp_sse_stream(
+            Box::pin(futures_util::stream::iter(vec![Ok(body)])),
+            material,
+        )
+    }
+
+    #[tokio::test]
+    async fn sealed_sse_stream_requires_the_sealed_terminator() {
+        let mut stream = sealed_stream(vec![b"data: {\"a\":1}\n\n", b"data: [DONE]\n\n"]);
+        let mut events = Vec::new();
+        while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            events.push(item.unwrap());
+        }
+        // The sealed terminator is consumed, not relayed (the house SSE
+        // contract: payloads only, `[DONE]` ends the stream).
+        assert_eq!(events, vec![b"data: {\"a\":1}\n\n".to_vec()]);
+
+        let mut stream = sealed_stream(vec![b"data: {\"a\":1}\n\n"]);
+        let mut last = None;
+        while let Some(item) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            last = Some(item);
+        }
+        let error = last.unwrap().unwrap_err().to_string();
+        assert!(error.contains("without [DONE]"), "{error}");
     }
 }
