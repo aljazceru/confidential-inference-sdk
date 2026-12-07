@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Streaming on encrypted routes
+
+Streaming is now decided by the route's declaration, not by the presence of
+encryption. A route that declares no streaming still fails closed before
+dispatch; a route whose adapter supports streaming streams regardless of its
+encryption requirement. `chutes_live` gained `chat_stream` over the published
+frame protocol (one `e2e_init` key exchange, per-frame ChaCha20-Poly1305, the
+`[DONE]` terminator sealed inside the channel), and `pin chutes` stamps its
+routes and compatibility profile
+`supported_if_encryption_supports_streaming`. A Chutes stream's integrity is
+what the wire gives: per-frame AEAD and a sealed terminator, with no ordering
+or completeness binding across frames. The plaintext terminator is ignored, a
+stream that ends without the sealed one is an error, and token usage is read
+from the sealed frames (the relay's plaintext `usage` events are billing-side).
+The PPQ, RedPill and NEAR adapters do not implement streaming; their routes
+stay `unsupported`.
+
 ### Breaking changes
 
 These changes break the public API, the FFI client configuration, the verdict

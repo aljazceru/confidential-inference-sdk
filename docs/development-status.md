@@ -75,9 +75,10 @@ CI fixture signing key cannot satisfy that production gate.
 - The checked-in provider compatibility profiles include executable Chutes and
   NEAR transport profiles, but they are not substitutes for a signed live
   provider registry and signed deployment reference values.
-- Streaming is live for operator-pinned Tinfoil routes only. Chutes, PPQ,
-  RedPill, and NEAR adapters reject streaming instead of weakening the
-  verified channel.
+- Streaming is decided per route: Tinfoil (SPKI-pinned TLS) and Chutes (E2EE
+  frames: per-frame AEAD and a sealed terminator, no ordering or completeness
+  binding across frames) stream; the PPQ, RedPill and NEAR adapters do not
+  implement it and their pinned routes stay non-streaming.
 - `pin tinfoil` and `pin ppq` check SNP measurements against Tinfoil's
   Sigstore-signed release (TDX pins fail closed). `pin chutes` and
   `pin redpill` pin observed measurements (trust on first use), and their
@@ -96,8 +97,9 @@ CI fixture signing key cannot satisfy that production gate.
   not run in CI.
 - Live provider routes require provider-issued trust artifacts and real evidence
   captures; the checked-in fixtures are not substitutes.
-- Routes that require request or response encryption fail closed for
-  streaming rather than silently weakening request or response guarantees.
+- Routes that declare no streaming fail closed for streaming before dispatch;
+  encryption alone is not the bar. What a stream guarantees is documented per
+  adapter (see above).
 - The Responses API support is a text-only compatibility shim over the same
   verified execution path.
 - The Python, Node.js, and Go bindings are source bindings over the Rust

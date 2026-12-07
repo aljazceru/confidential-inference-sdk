@@ -47,8 +47,7 @@ async fn finish_pin_signs_a_bundle_the_sdk_loads_and_files_round_trip() {
             },
         )]),
     };
-    let mut matrix = ProviderCompatibilityMatrix::bundled().unwrap();
-    matrix.providers.retain(|provider, _| provider == "chutes");
+    let matrix = chutes_compatibility_matrix().unwrap();
     matrix.validate_registry_routes(&registry).unwrap();
     let valid_until_epoch_ms = now + 24 * 60 * 60 * 1000;
     let reference_values =

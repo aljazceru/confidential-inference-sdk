@@ -13,7 +13,7 @@ after the selected route satisfies an explicit attestation policy.
 | Provider | SDK integration | Current scope |
 | --- | --- | --- |
 | **Tinfoil** | Dedicated HTTP adapter, attestation endpoint capture, TLS certificate/SPKI binding, and TDX/DCAP + SEV-SNP quote verification | Live adapter and verifier path, including streaming over the SPKI-pinned connection; `pin tinfoil` checks SNP measurements against the Sigstore-signed release |
-| **Chutes** | Dedicated ML-KEM-768/ChaCha20-Poly1305 E2EE adapter, per-instance TDX/certificate/key binding, DCAP verification, and NVIDIA CC verification through NRAS | Live non-streaming adapter and verifier path |
+| **Chutes** | Dedicated ML-KEM-768/ChaCha20-Poly1305 E2EE adapter, per-instance TDX/certificate/key binding, DCAP verification, and NVIDIA CC verification through NRAS | Live adapter and verifier path, streaming and non-streaming |
 | **PPQ** (private) | Dedicated EHBP adapter (HPKE X25519/HKDF-SHA256/AES-256-GCM) to a Tinfoil enclave: SEV-SNP/TDX quote verification, report-data binding of the enclave TLS SPKI and HPKE key, attestation-document/HPKE certificate SANs | Live non-streaming adapter; `pin ppq` checks the SNP measurement against the Sigstore-signed release; the bundle is session evidence (no request nonce) and model binding is unsupported; evidence fetch also needs HTTPS egress to the bundle's enclave domain |
 | **RedPill** | Dedicated ACI gateway adapter (`tee.redpill.ai`): gateway TDX quote with a nonce-bound keyset and TLS SPKI, content-addressed model-instance session with its own TDX quote and NVIDIA CC evidence through NRAS, dstack event-log replay (compose-hash, app-id, KMS key-provider), dispatch over the pinned gateway SPKI constrained to the verified session, signed receipt check | Adapter and verifier implemented, non-streaming; `pin redpill` currently refuses RedPill's deployment because its measured composes let the host provision root SSH keys (see [GA-22](docs/ga-readiness.md)). The older `chutes_e2ee` fixture profile stays claims-only |
 | **NEAR** | Model-direct adapter, TDX nonce/signing-address/TLS/model binding, DCAP verification, and NVIDIA CC verification through NRAS | Verifier implemented; the model-direct endpoint is unreachable and the gateway shape has no per-instance binding (see [GA-08](docs/ga-readiness.md)) |
@@ -156,9 +156,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-For incremental output, use a configured streaming-enabled route that does not
-require request/response E2EE (operator-pinned Tinfoil routes stream; the demo
-E2EE route intentionally fails closed). Call `.stream(true).streaming().await`.
+For incremental output, use a route that declares streaming support. Call
+`.stream(true).streaming().await`. A route that declares none fails closed
+before dispatch — encrypted or not — and a route whose adapter supports
+streaming streams regardless of encryption: Tinfoil over its SPKI-pinned TLS
+connection, Chutes over the E2EE frame protocol. What a stream guarantees is a
+property of that transport; the Chutes guarantee is per-frame AEAD with a
+sealed terminator, with no ordering or completeness binding across frames.
 Candidates are tried in order: the SDK moves to the next streaming-capable
 route only when the failure proves no work was done (`not_dispatched`, or a
 `rejected` 429/503). The returned stream includes the verified `verdict` and
@@ -195,9 +199,10 @@ The FFI and language bindings emit a `verdict` event first, then normalized
 OpenAI chunk JSON in each `chunk` event, optional terminal `usage`, and `done`.
 They do not expose provider SSE framing directly.
 
-Streaming is fail-closed for routes requiring request or response E2EE. If the
-provider omits terminal usage, the SDK reports `terminal_usage: None`; callers
-must treat usage as unknown, not zero.
+Streaming is decided by the route's declaration; a route that declares none
+fails closed before dispatch. A Chutes stream takes its token usage from the
+sealed frames. If the provider omits terminal usage, the SDK reports
+`terminal_usage: None`; callers must treat usage as unknown, not zero.
 
 The Python, Node.js, and Go bindings currently build against the workspace
 FFI library and are not standalone registry packages. Demo mode is always

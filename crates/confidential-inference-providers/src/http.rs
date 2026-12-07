@@ -880,7 +880,7 @@ pub(crate) fn require_tls_peer(
     })
 }
 
-fn response_body_preview(body: &[u8]) -> String {
+pub(crate) fn response_body_preview(body: &[u8]) -> String {
     let preview = String::from_utf8_lossy(body);
     preview.chars().take(512).collect()
 }
