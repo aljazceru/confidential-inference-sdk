@@ -17,7 +17,11 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// SSE streams are not killed by a total timeout.
 pub(crate) const READ_TIMEOUT: Duration = Duration::from_secs(600);
 /// Per-request total timeout for evidence/attestation/collateral fetches.
-pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Evidence generation is genuinely slow on some providers (Chutes instance
+/// evidence measured 20-28s when it answers; 30s aborted whole pins on
+/// slower generations), so this budget must outlast a cold attestation —
+/// never an inference response (those use the connect/read timeouts).
+pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bound on cached SPKI-pinned inference clients per adapter.
 const MAX_PINNED_CLIENTS: usize = 8;
 
