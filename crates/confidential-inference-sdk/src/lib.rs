@@ -3162,10 +3162,22 @@ impl ConfidentialInference {
                 == confidential_inference_attestation::FreshnessClass::PerRequest
     }
 
+    /// Chutes evidence families structurally require a nonce: the quote's
+    /// report data binds (nonce, E2EE public key, instance certificate), so
+    /// the nonce is the channel-binding input, not only a freshness challenge.
+    /// Without one the adapter has nothing to bind and refuses before any
+    /// network I/O — whatever the route's freshness class says.
+    fn evidence_requires_nonce(route_definition: &RouteDefinition) -> bool {
+        matches!(
+            route_definition.evidence_family.as_str(),
+            "chutes_e2ee" | "chutes_live_e2ee" | "redpill_aci_verified_tls"
+        )
+    }
+
     fn evidence_nonce_for(&self, route_definition: &RouteDefinition) -> Option<String> {
         (self.requires_per_request_freshness(route_definition)
-            || route_definition.evidence_family == "redpill_aci_verified_tls")
-            .then(fresh_evidence_nonce)
+            || Self::evidence_requires_nonce(route_definition))
+        .then(fresh_evidence_nonce)
     }
 
     fn expected_freshness_nonce_for(
@@ -8908,6 +8920,29 @@ mod tests {
     // Regression: per-route freshness made live Chutes routes send a nonce,
     // but the expected-nonce transform only matched the fixture family name,
     // so every live chat failed nonce binding.
+    // Regression (live 2026-12-08): a per-session Chutes pin stopped sending
+    // an evidence nonce, so every dispatch failed before any network I/O —
+    // the Chutes quote binds the nonce into report data, so it is always
+    // required, whatever the freshness class.
+    #[test]
+    fn chutes_evidence_always_carries_a_nonce_whatever_the_freshness_class() {
+        for family in ["chutes_e2ee", "chutes_live_e2ee"] {
+            for freshness in [FreshnessClass::PerSession, FreshnessClass::PerRequest] {
+                let mut route = DemoProvider::valid().routes().remove(0);
+                route.evidence_family = family.into();
+                route.freshness_class = freshness.clone();
+                assert!(
+                    ConfidentialInference::evidence_requires_nonce(&route),
+                    "{family} {freshness:?} must carry a nonce"
+                );
+            }
+        }
+        let mut other = DemoProvider::valid().routes().remove(0);
+        other.evidence_family = "demo_e2ee".into();
+        other.freshness_class = FreshnessClass::PerSession;
+        assert!(!ConfidentialInference::evidence_requires_nonce(&other));
+    }
+
     #[tokio::test]
     async fn expected_freshness_nonce_transforms_live_chutes_family() {
         let client = ConfidentialInference::builder()
