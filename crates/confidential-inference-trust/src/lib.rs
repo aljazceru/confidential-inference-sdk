@@ -204,7 +204,12 @@ fn chutes_route(canonical_model: &str, provider_model: &str) -> RouteDefinition 
         api_base_url: CHUTES_API_BASE_URL.into(),
         evidence_endpoint: CHUTES_EVIDENCE_ENDPOINT.into(),
         adapter_version: "chutes-live-v1".into(),
-        freshness_class: FreshnessClass::PerRequest,
+        // Evidence reuse is bounded by the client-wide verdict TTL and the
+        // evidence expiry; dispatch stays bound to the verified instance key
+        // and state (a rotation or nonce exhaustion forces fresh evidence
+        // before retry). Fetching per request made every chat wait on cold
+        // enclave evidence generation (live-measured 5-32s).
+        freshness_class: FreshnessClass::PerSession,
         channel_binding_kind: ChannelBindingKind::AttestedAppE2ee,
         trust_tier: TrustTier::AppE2ee,
         request_confidentiality_requirement: BoundDataRequirement::BoundToAttestedWorkload,
@@ -717,6 +722,7 @@ fn chutes_compatibility_matrix() -> Result<ProviderCompatibilityMatrix, Box<dyn 
         .ok_or("bundled compatibility matrix has no Chutes profile")?;
     matrix.providers.clear();
     profile.streaming = StreamingSupport::SupportedIfEncryptionSupportsStreaming;
+    profile.freshness_class = FreshnessClass::PerSession;
     profile
         .known_unsupported_modes
         .retain(|mode| mode != "streaming");
@@ -974,6 +980,22 @@ pub async fn pin_tinfoil(
 
 #[cfg(test)]
 mod finish_pin_tests;
+
+#[cfg(test)]
+mod chutes_pin_tests {
+    use super::*;
+
+    /// The pin's route and compatibility profile must agree on freshness:
+    /// route loading refuses a mismatch, so a drift here fails every pin.
+    #[test]
+    fn chutes_route_and_profile_share_bounded_session_freshness() {
+        let route = chutes_route("model", "model");
+        let matrix = chutes_compatibility_matrix().expect("bundled chutes profile");
+        let profile = matrix.providers.get("chutes").expect("chutes profile");
+        assert_eq!(route.freshness_class, FreshnessClass::PerSession);
+        assert_eq!(profile.freshness_class, route.freshness_class);
+    }
+}
 
 #[cfg(test)]
 mod chutes_observation_tests {
