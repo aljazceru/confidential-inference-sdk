@@ -837,6 +837,85 @@ struct ChutesInstanceEvidence {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        ChutesHttpProvider, EvidenceRequest, ProviderAdapter, ProviderError, RouteDefinition,
+    };
+    use crate::{EncryptionRequirement, RouteLifecycle, StreamingSupport};
+    use confidential_inference_attestation::{
+        AliasConfidence, BoundDataRequirement, ChannelBindingKind, FreshnessClass,
+        ResponseIntegrityRequirement, TrustTier,
+    };
+
+    /// The regression (live 2026-12-08): a per-session Chutes pin made the
+    /// SDK stop sending an evidence nonce, and every dispatch died here on
+    /// the precondition — before any network I/O. The nonce is the channel
+    /// binding input (quote report data binds nonce + E2EE key + cert), so
+    /// the adapter requires it unconditionally; the freshness class only
+    /// decides whether the *policy* compares it.
+    #[tokio::test]
+    async fn evidence_requires_a_nonce_before_any_network_io() {
+        let route = RouteDefinition {
+            route_id: "chutes:m:live".into(),
+            route_status: RouteLifecycle::Active,
+            provider: "chutes".into(),
+            provider_model: "m".into(),
+            evidence_family: "chutes_live_e2ee".into(),
+            api_base_url: "https://llm.chutes.ai/v1".into(),
+            evidence_endpoint: "https://api.chutes.ai/instances/i/evidence".into(),
+            adapter_version: "chutes-live-v1".into(),
+            freshness_class: FreshnessClass::PerSession,
+            channel_binding_kind: ChannelBindingKind::AttestedAppE2ee,
+            trust_tier: TrustTier::AppE2ee,
+            request_confidentiality_requirement: BoundDataRequirement::BoundToAttestedWorkload,
+            response_confidentiality_requirement: BoundDataRequirement::BoundToAttestedWorkload,
+            response_integrity_requirement: ResponseIntegrityRequirement::AnyBound,
+            accepted_gpu_tees: vec![],
+            request_encryption: EncryptionRequirement::Required,
+            response_decryption: EncryptionRequirement::Required,
+            streaming: StreamingSupport::Unsupported,
+            alias_confidence: AliasConfidence::ProviderDeclared,
+        };
+        let provider = ChutesHttpProvider::with_clients(
+            "chutes",
+            vec![route.clone()],
+            "test-key".to_string(),
+            // A client that cannot reach anything: if the request got past
+            // the nonce precondition it would fail with a transport error,
+            // which is a different variant and fails this test.
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_millis(50))
+                .build()
+                .unwrap(),
+            None,
+        );
+        let request = EvidenceRequest {
+            requested_model: "m".into(),
+            policy_digest: "sha256:test".into(),
+            nonce: None,
+        };
+        let error = provider
+            .fetch_evidence(&route, &request)
+            .await
+            .expect_err("no nonce must be refused");
+        assert!(
+            matches!(error, ProviderError::Compatibility(ref message) if message.contains("nonce")),
+            "got {error:?}"
+        );
+
+        // With a nonce the adapter proceeds past the precondition (and here
+        // dies on the unreachable endpoint, proving ordering).
+        let request = EvidenceRequest {
+            requested_model: "m".into(),
+            policy_digest: "sha256:test".into(),
+            nonce: Some("00".repeat(32)),
+        };
+        let error = provider
+            .fetch_evidence(&route, &request)
+            .await
+            .expect_err("unreachable endpoint");
+        assert!(matches!(error, ProviderError::Http(_)), "got {error:?}");
+    }
+
     use super::*;
 
     #[test]
