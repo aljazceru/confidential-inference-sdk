@@ -23,7 +23,7 @@ use confidential_inference_providers::{
     ChutesHttpProvider, ChutesLiveReferenceValuesInput, CredentialKind, DcapTdxCollateralResolver,
     EncryptionRequirement, EvidenceRequest, ModelBindingSupport, NvidiaNrasRemoteClient,
     ProviderAdapter, ProviderCompatibilityMatrix, ProviderCompatibilityMatrixEnvelope,
-    ProviderRegistry, ProviderRegistryEnvelope, RegistryModel, RouteDefinition,
+    ProviderError, ProviderRegistry, ProviderRegistryEnvelope, RegistryModel, RouteDefinition,
     RouteExecutionStatus, RouteLifecycle, SevSnpVcekResolver, SourceSyncRun, StreamingSupport,
     TinfoilHttpProvider, TinfoilLiveReferenceValuesInput,
 };
@@ -233,6 +233,17 @@ fn random_nonce_hex() -> Result<String, Box<dyn Error>> {
 
 /// Captures one Chutes live evidence bundle and returns its measurement only
 /// if every check the live verifier performs on the quote and GPU token passes.
+/// Why a failed Chutes capture may be skipped instead of aborting the pin:
+/// only the provider's factual "no running instance" state. A quote,
+/// measurement, nonce-binding or transport failure returns `None` and must
+/// abort — skipping one of those would hide an enclave that failed to verify.
+fn capture_skip_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    error
+        .downcast_ref::<ProviderError>()
+        .filter(|error| error.is_unavailable())
+        .map(|_| "no active instance")
+}
+
 /// Retry an async operation with backoff (each delay precedes one retry;
 /// every attempt is independent — a capture attempt generates fresh
 /// evidence and its own nonce). Live need (2026-12-08): sequential capture
@@ -591,21 +602,49 @@ pub async fn pin_chutes(
     let provider = ChutesHttpProvider::new("chutes", routes.clone(), api_key.clone())?;
     let nras = NvidiaNrasRemoteClient::with_default_http()?;
     let mut fresh = Vec::new();
-    for (route, (_, canonical)) in routes.iter().zip(models) {
+    // A model with no running instance has nothing to attest. It is left out
+    // of this pin entirely (no route, no reference entry, so it can never be
+    // dispatched) rather than voiding every other model's verified captures —
+    // Chutes scales models to zero routinely (live-proven 2026-12-08: a pin
+    // 40 minutes in died on one idle model). Only that factual state is
+    // skippable; a quote, measurement, nonce-binding or transport failure
+    // still aborts the pin.
+    let mut pinned = Vec::new();
+    for (model, route) in models.iter().zip(&routes) {
+        let mut unavailable = false;
         for capture in 1..=captures {
-            let measurement =
-                retry_with_backoff("chutes evidence capture", &[3_000, 8_000], || {
-                    verified_chutes_measurement(&provider, route, &nras)
-                })
-                .await?;
-            tracing::info!(
-                provider_model = %route.provider_model,
-                capture,
-                of = captures,
-                "capture verified"
-            );
-            fresh.push((canonical.clone(), measurement));
+            match retry_with_backoff("chutes evidence capture", &[3_000, 8_000], || {
+                verified_chutes_measurement(&provider, route, &nras)
+            })
+            .await
+            {
+                Ok(measurement) => {
+                    tracing::info!(
+                        provider_model = %route.provider_model,
+                        capture,
+                        of = captures,
+                        "capture verified"
+                    );
+                    fresh.push((model.1.clone(), measurement));
+                }
+                Err(error) if capture_skip_reason(error.as_ref()).is_some() => {
+                    tracing::warn!(
+                        provider_model = %route.provider_model,
+                        %error,
+                        "chutes model has no active instance; left out of this pin"
+                    );
+                    unavailable = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
         }
+        if !unavailable {
+            pinned.push((model, route));
+        }
+    }
+    if pinned.is_empty() {
+        return Err("Chutes pin found no model with an active instance".into());
     }
 
     let now_ms = now_epoch_ms()?;
@@ -623,9 +662,8 @@ pub async fn pin_chutes(
             status: "success".into(),
             source: format!("{ISSUER}: confidential-inference-trust pin chutes"),
         },
-        models: models
+        models: pinned
             .iter()
-            .zip(&routes)
             .map(|((_, canonical), route)| {
                 (
                     canonical.clone(),
@@ -634,7 +672,7 @@ pub async fn pin_chutes(
                         display_name: canonical.clone(),
                         family: "chutes".into(),
                         aliases: vec![canonical.clone()],
-                        routes: vec![route.clone()],
+                        routes: vec![(**route).clone()],
                     },
                 )
             })
@@ -643,9 +681,8 @@ pub async fn pin_chutes(
     let matrix = chutes_compatibility_matrix()?;
     matrix.validate_registry_routes(&registry)?;
     let reference_values = generate_chutes_live_reference_values_for_routes(
-        models
+        pinned
             .iter()
-            .zip(routes)
             .map(|((_, canonical), route)| ChutesLiveReferenceValuesInput {
                 version: version.clone(),
                 issuer: ISSUER.into(),
@@ -655,7 +692,7 @@ pub async fn pin_chutes(
                 valid_until: format_utc_timestamp_millis(valid_until_epoch_ms),
                 valid_until_epoch_ms,
                 canonical_model: canonical.clone(),
-                route,
+                route: (*route).clone(),
                 verified_measurements: observations
                     .iter()
                     .filter(|observation| observation.canonical_model == *canonical)
@@ -994,6 +1031,39 @@ mod chutes_pin_tests {
         let profile = matrix.providers.get("chutes").expect("chutes profile");
         assert_eq!(route.freshness_class, FreshnessClass::PerSession);
         assert_eq!(profile.freshness_class, route.freshness_class);
+    }
+
+    /// The skip is narrow on purpose: an idle model is left out, anything
+    /// that looks like a failed verification still aborts the whole pin.
+    #[test]
+    fn only_a_missing_instance_is_skippable() {
+        let unavailable = ProviderError::Unavailable("Chutes has no active instance".into());
+        assert_eq!(
+            capture_skip_reason(&unavailable),
+            Some("no active instance")
+        );
+        let wrapped: Box<dyn std::error::Error> = Box::new(unavailable);
+        assert_eq!(
+            capture_skip_reason(wrapped.as_ref()),
+            Some("no active instance")
+        );
+
+        for aborting in [
+            ProviderError::HttpStatus {
+                status: 404,
+                message: "evidence: not found".into(),
+            },
+            ProviderError::Http("connection reset".into()),
+            ProviderError::Adapter("quote report data is not bound".into()),
+            ProviderError::key_rotation("route", "instance changed"),
+        ] {
+            let wrapped: Box<dyn std::error::Error> = Box::new(aborting);
+            assert_eq!(
+                capture_skip_reason(wrapped.as_ref()),
+                None,
+                "a verification or transport failure must abort the pin"
+            );
+        }
     }
 }
 

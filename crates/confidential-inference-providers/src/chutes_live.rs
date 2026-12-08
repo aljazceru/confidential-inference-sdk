@@ -162,6 +162,14 @@ impl ChutesHttpProvider {
             .send()
             .await
             .map_err(|error| ProviderError::Http(error.to_string()))?;
+        // A chute with no running instance answers 404 here. That is the
+        // same factual state as an empty instance list below — nothing to
+        // attest — not a provider fault, so it reads as `Unavailable`.
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(ProviderError::Unavailable(format!(
+                "Chutes has no active instance for chute {chute_id}"
+            )));
+        }
         let body = checked_response_bytes(response, "Chutes E2EE instance discovery").await?;
         let discovery: ChutesInstanceDiscovery = serde_json::from_slice(&body)?;
         discovery

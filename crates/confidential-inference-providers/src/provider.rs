@@ -88,6 +88,13 @@ impl ProviderError {
         matches!(self, ProviderError::KeyRotation { .. })
     }
 
+    /// The provider has nothing to attest right now (no running instance for
+    /// the requested model) — a factual state, not a fault: distinct from a
+    /// verification failure, which must never be skipped.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, ProviderError::Unavailable(_))
+    }
+
     /// Returns true when retrying evidence collection or verification against
     /// another policy-compatible provider is appropriate. Authentication,
     /// compatibility, parsing, and cryptographic adapter failures deliberately
