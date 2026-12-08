@@ -228,6 +228,43 @@ fn random_nonce_hex() -> Result<String, Box<dyn Error>> {
 
 /// Captures one Chutes live evidence bundle and returns its measurement only
 /// if every check the live verifier performs on the quote and GPU token passes.
+/// Retry an async operation with backoff (each delay precedes one retry;
+/// every attempt is independent — a capture attempt generates fresh
+/// evidence and its own nonce). Live need (2026-12-08): sequential capture
+/// pressure makes providers stall or reset evidence fetches that answer in
+/// ~20-30s when called singly — one dropped call must not abort a whole pin.
+async fn retry_with_backoff<
+    T,
+    E: std::fmt::Display,
+    F: std::future::Future<Output = Result<T, E>>,
+>(
+    what: &str,
+    delays_ms: &[u64],
+    mut op: impl FnMut() -> F,
+) -> Result<T, E> {
+    let mut attempt = 1u32;
+    let mut delays = delays_ms.iter();
+    loop {
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(error) => match delays.next() {
+                None => return Err(error),
+                Some(delay_ms) => {
+                    tracing::warn!(
+                        what,
+                        attempt,
+                        %error,
+                        retry_in_ms = delay_ms,
+                        "attempt failed; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)).await;
+                    attempt += 1;
+                }
+            },
+        }
+    }
+}
+
 async fn verified_chutes_measurement(
     provider: &ChutesHttpProvider,
     route: &RouteDefinition,
@@ -551,7 +588,11 @@ pub async fn pin_chutes(
     let mut fresh = Vec::new();
     for (route, (_, canonical)) in routes.iter().zip(models) {
         for capture in 1..=captures {
-            let measurement = verified_chutes_measurement(&provider, route, &nras).await?;
+            let measurement =
+                retry_with_backoff("chutes evidence capture", &[3_000, 8_000], || {
+                    verified_chutes_measurement(&provider, route, &nras)
+                })
+                .await?;
             tracing::info!(
                 provider_model = %route.provider_model,
                 capture,
@@ -1145,5 +1186,41 @@ mod tinfoil_pin_tests {
         assert_eq!(written["v"], 2);
         assert!(!dir.join("artifact.json.tmp").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod capture_retry_tests {
+    use super::retry_with_backoff;
+
+    #[tokio::test]
+    async fn retries_then_succeeds() {
+        let calls = std::cell::Cell::new(0);
+        let result: Result<u32, String> = retry_with_backoff("t", &[1, 1], || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            async move {
+                if n < 3 {
+                    Err(format!("attempt {n} failed"))
+                } else {
+                    Ok(7)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(7));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_the_last_delay() {
+        let calls = std::cell::Cell::new(0);
+        let result: Result<u32, String> = retry_with_backoff("t", &[1, 1], || {
+            calls.set(calls.get() + 1);
+            async { Err("dead".to_string()) }
+        })
+        .await;
+        assert_eq!(result, Err("dead".to_string()));
+        assert_eq!(calls.get(), 3, "initial attempt + two retries");
     }
 }
