@@ -113,7 +113,14 @@ fn dstack_identity(event_log: &str, quoted_rtmr3: &str) -> Result<(String, Strin
         return Err(invalid("event log does not match quoted RTMR3"));
     }
     let compose = compose.ok_or_else(|| invalid("missing compose-hash"))?;
-    let mr_kms = mr_kms.ok_or_else(|| invalid("missing mr-kms"))?;
+    // dstack extends `mr-kms` (the KMS CVM's own measurement aggregate) only
+    // when the KMS presented TDX attestation to the app, and current dstack
+    // OS images do not emit it (live 2026-12-09: every RedPill model CVM).
+    // The KMS the app trusts is bound either way by `key-provider`, which
+    // names the KMS by its root CA public key — the binding dstack's own
+    // verifier relies on. An absent event leaves `kms:` empty in the
+    // identity, so a CVM that starts emitting one measures differently.
+    let mr_kms = mr_kms.unwrap_or_default();
     let key_provider = key_provider.ok_or_else(|| invalid("missing key-provider"))?;
     let identity = format!(
         "compose:{compose}:app:{}:kms:{mr_kms}:key_provider:{key_provider}",
@@ -940,7 +947,11 @@ mod tests {
             let rtmr3 = replay_rtmr3(&dup);
             assert!(dstack_identity(&serde_json::to_string(&dup).unwrap(), &rtmr3).is_err());
         }
-        for name in ["mr-kms", "key-provider"] {
+        // A missing key provider is rejected. `mr-kms` is optional: dstack
+        // emits it only when the KMS presented attestation, and current OS
+        // images do not. Its absence is recorded in the identity, so such a
+        // CVM still measures differently from one that emits it.
+        let without = |name: &str| {
             let mut missing: Vec<Value> = events
                 .iter()
                 .filter(|e| e["event"] != name)
@@ -951,14 +962,30 @@ mod tests {
             });
             let rtmr3 = replay_rtmr3(&missing);
             let log = serde_json::to_string(&missing).unwrap();
-            assert!(dstack_identity(&log, &rtmr3).is_err());
-            assert!(check(
+            (log, rtmr3)
+        };
+        let (log, rtmr3) = without("key-provider");
+        assert!(dstack_identity(&log, &rtmr3).is_err());
+        assert!(check(
+            &gateway_capture_with_log(&capture, &log, &rtmr3),
+            false,
+            false
+        )
+        .is_err());
+        let (log, rtmr3) = without("mr-kms");
+        let (absent, _) = dstack_identity(&log, &rtmr3).unwrap();
+        assert!(absent.contains(":kms::key_provider:"), "{absent}");
+        assert_ne!(absent, identity);
+        assert_ne!(
+            check(
                 &gateway_capture_with_log(&capture, &log, &rtmr3),
                 false,
                 false
             )
-            .is_err());
-        }
+            .unwrap()
+            .tee_measurement,
+            pinned
+        );
         // A duplicate in the captured gateway log must fail verification.
         let mut dup = events.clone();
         let event = dup

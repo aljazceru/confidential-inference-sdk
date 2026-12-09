@@ -4,6 +4,19 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### RedPill event-log replay: `mr-kms` is pinned when dstack emits it
+
+The RedPill capture's dstack event-log replay required an `mr-kms` event on
+both the gateway and the model CVM. dstack extends that event (the KMS
+CVM's own measurement aggregate) only when the KMS presented TDX
+attestation to the app, and current dstack OS images do not emit it, so
+every live model CVM was refused with `missing mr-kms`. The replay now pins
+`mr-kms` when it is present and records its absence (`kms:` empty in the
+identity) when it is not, so a CVM that starts emitting one measures
+differently. The KMS the app trusts stays bound either way by `key-provider`,
+which names the KMS by its root CA public key — the binding dstack's own
+verifier relies on and this SDK's documentation always named.
+
 ### RedPill pins only a session that attests the model
 
 `GET /v1/aci/sessions?model=` lists every session that can serve a model, and
