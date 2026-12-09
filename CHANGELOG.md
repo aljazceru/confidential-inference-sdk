@@ -4,6 +4,26 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### RedPill pins only a session that attests the model
+
+`GET /v1/aci/sessions?model=` lists every session that can serve a model, and
+a router-backed upstream shares one session across models with no model claim
+at all. The capture now selects the most recently established session whose
+`claims.extra.canonical_model_id` equals the route's model exactly (never
+normalized: a different spelling can be a different model), and reports what
+the gateway lists instead when there is none. `redpill::pin` returns
+`(PinnedProvider, Vec<SkippedModel>)`: a model whose own evidence cannot be
+verified is left out of the pin — no route, never dispatched — instead of
+voiding every other model's verified captures. That covers a model with no
+attesting session and one whose attesting session fails verification or pin
+policy (each RedPill model runs in its own attested CVM, so one deployment's
+bad evidence says nothing about the others; the gateway's evidence is
+shared, and its failure refuses every model alike). A capture that could
+not be made — transport, HTTP status, attestation collateral — still aborts
+the pin, as does a pin that verifies nothing; the error then lists every
+model's reason. The trust CLI prints each left-out model and its reason, and
+its `--smoke-chat` skips them.
+
 ### Streaming on encrypted routes
 
 Streaming is now decided by the route's declaration, not by the presence of

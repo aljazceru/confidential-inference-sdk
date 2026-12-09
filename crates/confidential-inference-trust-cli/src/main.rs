@@ -99,6 +99,7 @@ struct PinOptions {
 async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> {
     let api_key = required_api_key(provider)?;
     let signer = load_signing_key(&options.key_dir)?;
+    let mut smoke_models = options.models.clone();
     let pinned = match provider {
         "chutes" => {
             // The CLI keeps no observation history between runs.
@@ -115,7 +116,18 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
         }
         "tinfoil" => pin_tinfoil(&options.models, api_key, &signer).await?,
         "ppq" => ppq::pin(&options.models, api_key, &signer).await?,
-        "redpill" => redpill::pin(&options.models, api_key, &signer).await?,
+        "redpill" => {
+            let (pinned, skipped) = redpill::pin(&options.models, api_key, &signer).await?;
+            for model in &skipped {
+                eprintln!(
+                    "left out of the pin: {} — {}",
+                    model.provider_model, model.reason
+                );
+            }
+            // A model left out of the pin has no route to chat over.
+            smoke_models.retain(|(model, _)| !skipped.iter().any(|s| s.provider_model == *model));
+            pinned
+        }
         _ => return Err(format!("unsupported pin provider {provider:?}").into()),
     };
     pinned.bundle.write_to(&options.out)?;
@@ -131,7 +143,7 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
         _ => {}
     }
     if let Some(prompt) = options.smoke_chat {
-        smoke_chat(&pinned.client, provider, &options.models, &prompt).await?;
+        smoke_chat(&pinned.client, provider, &smoke_models, &prompt).await?;
     }
     Ok(())
 }
