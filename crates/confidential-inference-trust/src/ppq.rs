@@ -147,60 +147,53 @@ pub async fn pin(
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
     let version = format!("operator-pin-{now_ms}");
+    // PPQ attests its deployment, not a model: `fetch_bundle` reads one fixed
+    // endpoint with no model in the request, and the document is byte-identical
+    // for every model (live 2026-12-10, including a model that does not exist).
+    // The deployment is captured twice — through the first and the last
+    // requested model, so a provider that starts issuing per-model documents
+    // fails the agreement check — and every model is pinned to it.
+    let (first_route, last_route) = (
+        &routes[0],
+        routes.last().expect("at least one model is required"),
+    );
+    let (first, first_digest, release_config_sha256) = verified_capture(
+        &provider,
+        first_route,
+        &tdx_resolver,
+        &snp_resolver,
+        &latest_digest,
+    )
+    .await?;
+    let (second, second_digest, _) = verified_capture(
+        &provider,
+        last_route,
+        &tdx_resolver,
+        &snp_resolver,
+        &latest_digest,
+    )
+    .await?;
+    if first_digest != second_digest {
+        return Err("PPQ captures have different release digests".into());
+    }
+    if first.attestation_format != second.attestation_format
+        || first.hardware != second.hardware
+        || first.tee_measurement != second.tee_measurement
+    {
+        return Err("the two verified PPQ captures disagree".into());
+    }
+    tracing::info!(models = models.len(), captures = 2, "PPQ captures verified");
+    let expires = first.expires_at_epoch_ms.min(second.expires_at_epoch_ms);
+
     let mut registry_models = BTreeMap::new();
     let mut route_references = BTreeMap::new();
-    let mut measurement: Option<String> = None;
-    let mut release_digest: Option<String> = None;
-    let mut valid_until_ms = u64::MAX;
-
     for ((_, canonical_model), route) in models.iter().zip(&routes) {
-        let (first, first_digest, release_config_sha256) = verified_capture(
-            &provider,
-            route,
-            &tdx_resolver,
-            &snp_resolver,
-            &latest_digest,
-        )
-        .await?;
-        let (second, second_digest, _) = verified_capture(
-            &provider,
-            route,
-            &tdx_resolver,
-            &snp_resolver,
-            &latest_digest,
-        )
-        .await?;
-        if first_digest != second_digest
-            || release_digest
-                .as_ref()
-                .is_some_and(|digest| digest != &first_digest)
-        {
-            return Err("PPQ captures have different release digests".into());
-        }
-        release_digest = Some(first_digest);
-        if first.attestation_format != second.attestation_format
-            || first.hardware != second.hardware
-            || first.tee_measurement != second.tee_measurement
-        {
-            return Err(
-                format!("the two verified PPQ captures disagree for {canonical_model}").into(),
-            );
-        }
-        if measurement
-            .as_ref()
-            .is_some_and(|value| value != &first.tee_measurement)
-        {
-            return Err("PPQ routes have different measurements; provider-wide references cannot safely pin them together".into());
-        }
-        measurement = Some(first.tee_measurement.clone());
-        let expires = first.expires_at_epoch_ms.min(second.expires_at_epoch_ms);
-        valid_until_ms = valid_until_ms.min(expires);
         route_references.insert(
             route.route_id.clone(),
             RouteReference {
                 accepted_snp_platform_info: None,
                 // Equal digests mean both captures name the same release.
-                accepted_tinfoil_config_sha256: Some(release_config_sha256),
+                accepted_tinfoil_config_sha256: Some(release_config_sha256.clone()),
                 canonical_model: canonical_model.clone(),
                 provider_model: route.provider_model.clone(),
                 evidence_family: route.evidence_family.clone(),
@@ -227,13 +220,8 @@ pub async fn pin(
                 routes: vec![route.clone()],
             },
         );
-        tracing::info!(
-            canonical_model = %canonical_model,
-            captures = 2,
-            "PPQ captures verified"
-        );
     }
-    let provenance = release_provenance(&release_digest.ok_or("missing PPQ release digest")?);
+    let provenance = release_provenance(&first_digest);
     let registry = ProviderRegistry {
         schema: ProviderRegistry::SCHEMA.into(),
         version: version.clone(),
@@ -250,14 +238,14 @@ pub async fn pin(
         version: version.clone(),
         issuer: provenance,
         valid_from: now,
-        valid_until: format_utc_timestamp_millis(valid_until_ms),
-        valid_until_epoch_ms: valid_until_ms,
+        valid_until: format_utc_timestamp_millis(expires),
+        valid_until_epoch_ms: expires,
         revocation_epoch: 0,
         minimum_acceptable_version: version,
         providers: BTreeMap::from([(
             "ppq".into(),
             ProviderReference {
-                accepted_measurements: vec![measurement.ok_or("missing PPQ measurement")?],
+                accepted_measurements: vec![first.tee_measurement.clone()],
                 routes: route_references,
             },
         )]),

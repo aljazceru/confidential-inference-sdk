@@ -987,44 +987,42 @@ pub async fn pin_tinfoil(
     let provider = TinfoilHttpProvider::new(routes.clone(), Some(api_key.clone()))?;
     let resolver = DcapTdxCollateralResolver::with_phala_pccs()?;
     let snp_resolver = AmdKdsSevSnpVcekResolver::new()?;
-    let mut captures = Vec::new();
-    let mut snp_router_mode = None;
-    for route in &routes {
-        let (first_quote, first_spki) =
-            verified_tinfoil_capture(&provider, route, &resolver, &snp_resolver).await?;
-        tracing::info!(
-            provider_model = %route.provider_model,
-            capture = 1,
-            of = 2,
-            "capture verified"
-        );
-        let (second_quote, second_spki) =
-            verified_tinfoil_capture(&provider, route, &resolver, &snp_resolver).await?;
-        tracing::info!(
-            provider_model = %route.provider_model,
-            capture = 2,
-            of = 2,
-            "capture verified"
-        );
-        verify_tinfoil_release_measurement(&release_measurement, &first_quote)?;
-        verify_tinfoil_release_measurement(&release_measurement, &second_quote)?;
-        for quote in [&first_quote, &second_quote] {
-            require_release_launch_config(quote, &release_config_sha256)?;
-        }
-        if !tinfoil_profile_matches(&first_quote, &second_quote, &first_spki, &second_spki) {
-            return Err(
-                "the two verified Tinfoil captures disagree on pinned profile values".into(),
-            );
-        }
-        let route_is_snp = first_quote.attestation_format
-            == confidential_inference_attestation::TINFOIL_SEV_SNP_GUEST_V2_FORMAT;
-        if snp_router_mode.is_some_and(|mode| mode != route_is_snp) {
-            return Err("Tinfoil models have incompatible attestation formats".into());
-        }
-        snp_router_mode = Some(route_is_snp);
-        captures.push((first_quote, first_spki));
+    // Tinfoil attests its router, not a model: one document for every model
+    // (live 2026-12-10: byte-identical with any `?model=`, a model that does
+    // not exist, or none). The deployment is captured twice — through the
+    // first and the last requested model, so a provider that starts issuing
+    // per-model documents fails the agreement check instead of having one
+    // model's evidence stand in for the rest — and every model is pinned to it.
+    let (first_route, last_route) = (
+        &routes[0],
+        routes.last().expect("at least one model is required"),
+    );
+    let (first_quote, first_spki) =
+        verified_tinfoil_capture(&provider, first_route, &resolver, &snp_resolver).await?;
+    tracing::info!(
+        provider_model = %first_route.provider_model,
+        capture = 1,
+        of = 2,
+        "capture verified"
+    );
+    let (second_quote, second_spki) =
+        verified_tinfoil_capture(&provider, last_route, &resolver, &snp_resolver).await?;
+    tracing::info!(
+        provider_model = %last_route.provider_model,
+        capture = 2,
+        of = 2,
+        "capture verified"
+    );
+    verify_tinfoil_release_measurement(&release_measurement, &first_quote)?;
+    verify_tinfoil_release_measurement(&release_measurement, &second_quote)?;
+    for quote in [&first_quote, &second_quote] {
+        require_release_launch_config(quote, &release_config_sha256)?;
     }
-    let snp_router_mode = snp_router_mode.unwrap_or(false);
+    if !tinfoil_profile_matches(&first_quote, &second_quote, &first_spki, &second_spki) {
+        return Err("the two verified Tinfoil captures disagree on pinned profile values".into());
+    }
+    let snp_router_mode = first_quote.attestation_format
+        == confidential_inference_attestation::TINFOIL_SEV_SNP_GUEST_V2_FORMAT;
 
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
@@ -1033,21 +1031,18 @@ pub async fn pin_tinfoil(
         models
             .iter()
             .zip(&routes)
-            .zip(captures)
-            .map(
-                |(((_, canonical), route), (quote, spki))| TinfoilLiveReferenceValuesInput {
-                    version: version.clone(),
-                    issuer: provenance.clone(),
-                    valid_from: now.clone(),
-                    revocation_epoch: 0,
-                    minimum_acceptable_version: version.clone(),
-                    canonical_model: canonical.clone(),
-                    route: route.clone(),
-                    verified_quote: quote,
-                    live_tls_spki_sha256: spki,
-                    release_config_sha256: Some(release_config_sha256.clone()),
-                },
-            )
+            .map(|((_, canonical), route)| TinfoilLiveReferenceValuesInput {
+                version: version.clone(),
+                issuer: provenance.clone(),
+                valid_from: now.clone(),
+                revocation_epoch: 0,
+                minimum_acceptable_version: version.clone(),
+                canonical_model: canonical.clone(),
+                route: route.clone(),
+                verified_quote: first_quote.clone(),
+                live_tls_spki_sha256: first_spki.clone(),
+                release_config_sha256: Some(release_config_sha256.clone()),
+            })
             .collect(),
     )?;
     // The evidence's own expiry (a VCEK's lifetime, years out) is no

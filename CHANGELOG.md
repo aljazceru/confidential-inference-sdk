@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Tinfoil and PPQ pins capture the deployment, not each model
+
+Both providers attest a deployment, not a model: Tinfoil's
+`/.well-known/tinfoil-attestation` and PPQ's `/private/attestation` return the
+same document for every model (live 2026-12-10: byte-identical with any
+`?model=`, for a model that does not exist, and with no model at all). The
+pins still fetched it twice per model and verified every fetch — for seven
+PPQ models, fourteen Sigstore verifications, fourteen quote verifications and
+fourteen lookups of AMD's CRL for one document — and then compared the
+results across models. Each pin now captures the deployment twice, through
+the first and the last requested model: a provider that starts issuing
+per-model documents fails the agreement check instead of having one model's
+evidence stand for the rest. Every model is pinned to that one deployment.
+What each capture verifies, and the rule that two captures must agree, are
+unchanged.
+
+
 ### Every pin takes the artifact validity; Chutes reports the models it leaves out
 
 The trust library's pins stamped artifact validity three different ways.
