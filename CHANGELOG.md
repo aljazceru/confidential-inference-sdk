@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### RedPill pin policy covers `init_script` and dstack's reserved env names
+
+The RedPill pin inspects each CVM's measured app compose for a script that
+provisions root access from inputs no measurement covers — launch-time
+environment values and the KMS user-config files. It inspected only
+`pre_launch_script`. dstack also runs `init_script` (a string, or since 0.6.0
+an array of up to five) as root before dockerd, so a compose could do there
+exactly what the policy refused in the pre-launch script. Both fields are now
+held to the same rule, and a malformed `init_script` is refused like a
+malformed `pre_launch_script`.
+
+The `allowed_envs` check named three variables — `DSTACK_ROOT_PUBLIC_KEY`,
+`DSTACK_AUTHORIZED_KEYS`, `DSTACK_ROOT_PASSWORD` — that no dstack release
+reads (checked against v0.3.6 through v0.6.7). An entry could also carry a
+value spec (`NAME: spec`, dstack 0.6.7) and so slip past an exact match. The
+check now refuses any entry whose variable name carries dstack's own
+`DSTACK_` prefix, spec or not, and a refused script is reported as reading
+`DSTACK_* environment variables` instead of variables that do not exist. No
+live compose changes outcome: every dstack session RedPill listed on
+2026-12-10 declares `init_script: []` and no `DSTACK_` name.
+
 ### RedPill event-log replay: `mr-kms` is pinned when dstack emits it
 
 The RedPill capture's dstack event-log replay required an `mr-kms` event on

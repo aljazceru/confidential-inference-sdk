@@ -147,11 +147,47 @@ fn refused<T, E: std::fmt::Display>(result: Result<T, E>) -> Result<T, Box<dyn E
     result.map_err(|error| Box::new(Refused(error.to_string())) as Box<dyn Error>)
 }
 
-const FORBIDDEN_ALLOWED_ENVS: &[&str] = &[
-    "DSTACK_ROOT_PUBLIC_KEY",
-    "DSTACK_AUTHORIZED_KEYS",
-    "DSTACK_ROOT_PASSWORD",
-];
+/// dstack reserves this prefix for its own components' configuration. An
+/// app compose passes launch-time environment values — which no measurement
+/// covers — into its workload through `allowed_envs`, so none of those names
+/// belongs there.
+const RESERVED_ENV_PREFIX: &str = "DSTACK_";
+
+/// The variable an `allowed_envs` entry names. Since dstack 0.6.7 an entry
+/// may be `NAME: spec`, so the entry itself is not always the name.
+fn allowed_env_name(entry: &str) -> &str {
+    entry.split_once(':').map_or(entry, |(name, _)| name).trim()
+}
+
+/// The scripts one compose field holds: a string, or — for `init_script`
+/// since dstack 0.6.0 — an array of up to five.
+fn compose_scripts<'a>(
+    parsed: &'a serde_json::Value,
+    field: &str,
+    may_be_array: bool,
+) -> Result<Vec<&'a str>, Box<dyn Error>> {
+    match parsed.get(field) {
+        None => Ok(Vec::new()),
+        Some(serde_json::Value::String(script)) => Ok(vec![script.as_str()]),
+        Some(serde_json::Value::Array(scripts)) if may_be_array => scripts
+            .iter()
+            .map(|script| {
+                script
+                    .as_str()
+                    .ok_or_else(|| format!("RedPill {field} entries must be strings").into())
+            })
+            .collect(),
+        Some(_) => Err(format!(
+            "RedPill {field} must be a {}",
+            if may_be_array {
+                "string or an array of strings"
+            } else {
+                "string"
+            }
+        )
+        .into()),
+    }
+}
 
 fn as_compose_value(value: &serde_json::Value) -> Result<serde_json::Value, Box<dyn Error>> {
     Ok(match value {
@@ -232,7 +268,7 @@ fn enforce_compose_policy(
             let name = value
                 .as_str()
                 .ok_or("RedPill allowed_envs entries must be strings")?;
-            if FORBIDDEN_ALLOWED_ENVS.contains(&name) {
+            if allowed_env_name(name).starts_with(RESERVED_ENV_PREFIX) {
                 offenders.push(format!("allowed_envs permits {name}"));
             }
         }
@@ -249,35 +285,36 @@ fn enforce_compose_policy(
         Ok(_) => {}
         Err(error) => offenders.push(format!("docker_compose_file: {error}")),
     }
-    let script = match parsed.get("pre_launch_script") {
-        Some(value) => value
-            .as_str()
-            .ok_or("RedPill pre_launch_script must be a string")?,
-        None => "",
-    };
-    let script_lc = script.to_ascii_lowercase();
-    let touches_authorized_keys =
-        script_lc.contains("authorized_keys") || script_lc.contains(".ssh/");
-    if touches_authorized_keys {
-        let mut reads = Vec::new();
-        for name in FORBIDDEN_ALLOWED_ENVS {
-            if script.contains(name) {
-                reads.push((*name).to_string());
+    // Both scripts are measured compose content, and both run as root with
+    // access to inputs no measurement covers: launch-time environment values
+    // and the KMS user-config files. `init_script` runs before dockerd,
+    // `pre_launch_script` after it, so each is held to the same rule.
+    for (field, may_be_array) in [("init_script", true), ("pre_launch_script", false)] {
+        for script in compose_scripts(&parsed, field, may_be_array)? {
+            let script_lc = script.to_ascii_lowercase();
+            let touches_authorized_keys =
+                script_lc.contains("authorized_keys") || script_lc.contains(".ssh/");
+            if !touches_authorized_keys {
+                continue;
             }
+            let mut reads = Vec::new();
+            if script.contains(RESERVED_ENV_PREFIX) {
+                reads.push(format!("{RESERVED_ENV_PREFIX}* environment variables"));
+            }
+            if script_lc.contains("ssh_authorized_keys") {
+                reads.push("ssh_authorized_keys".into());
+            }
+            if script_lc.contains("/dstack/user_config") {
+                reads.push("/dstack/user_config".into());
+            }
+            if reads.is_empty() {
+                reads.push("environment variables".into());
+            }
+            offenders.push(format!(
+                "{field} provisions authorized_keys from {}",
+                reads.join(", ")
+            ));
         }
-        if script_lc.contains("ssh_authorized_keys") {
-            reads.push("ssh_authorized_keys".into());
-        }
-        if script_lc.contains("/dstack/user_config") {
-            reads.push("/dstack/user_config".into());
-        }
-        if reads.is_empty() {
-            reads.push("environment variables".into());
-        }
-        offenders.push(format!(
-            "pre_launch_script provisions authorized_keys from {}",
-            reads.join(", ")
-        ));
     }
     if !offenders.is_empty() {
         return Err(format!(
@@ -656,8 +693,9 @@ mod tests {
     }
 
     #[test]
-    fn compose_policy_rejects_forbidden_allowed_envs() {
-        for name in FORBIDDEN_ALLOWED_ENVS {
+    fn compose_policy_rejects_reserved_allowed_envs() {
+        // A `NAME: spec` entry (dstack 0.6.7) names its variable before the colon.
+        for name in ["DSTACK_ROOT_PUBLIC_KEY", "DSTACK_VMM_TOKEN: str"] {
             let raw =
                 format!(r#"{{"allowed_envs":["{name}","MODEL_TOKEN"],"docker_compose_file":"x"}}"#);
             let error = enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw))
@@ -667,6 +705,92 @@ mod tests {
             assert!(error.contains("allowed_envs"), "{error}");
             assert!(error.contains(name), "{error}");
         }
+    }
+
+    #[test]
+    fn compose_policy_accepts_constrained_app_envs() {
+        let mut value =
+            serde_json::from_str::<serde_json::Value>(&app_compose(PINNED_SERVICE)).unwrap();
+        value["allowed_envs"] = serde_json::json!(["PORT: int(1..=65535)", "MY_DSTACK_FLAG"]);
+        let raw = value.to_string();
+        enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw)).unwrap();
+    }
+
+    /// `init_script` runs as root before dockerd, with the same reach as
+    /// `pre_launch_script` into inputs the measurement does not cover.
+    #[test]
+    fn compose_policy_holds_init_script_to_the_pre_launch_rule() {
+        for init_script in [
+            // One string.
+            serde_json::json!(
+                "#!/bin/bash\necho \"$DSTACK_VMM_TOKEN\" >> /home/root/.ssh/authorized_keys\ntrue\n"
+            ),
+            // An array; the offending script need not be the first.
+            serde_json::json!([
+                "#!/bin/sh\ntrue\n",
+                "cp /dstack/user_config/id_rsa.pub /root/.ssh/authorized_keys"
+            ]),
+        ] {
+            let mut value =
+                serde_json::from_str::<serde_json::Value>(&app_compose(PINNED_SERVICE)).unwrap();
+            value["init_script"] = init_script;
+            let raw = value.to_string();
+            let error = enforce_compose_policy("gateway", &compose(&raw), &compose_hash(&raw))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("init_script provisions authorized_keys"),
+                "{error}"
+            );
+            assert!(
+                error.contains(".ssh/") || error.contains("authorized_keys"),
+                "{error}"
+            );
+            assert!(!error.contains("pre_launch_script"), "{error}");
+        }
+        // An array that touches nothing is fine, as is a string.
+        for init_script in [
+            serde_json::json!(["#!/bin/sh\ntrue\n", "#!/bin/sh\ntrue\n"]),
+            serde_json::json!("#!/bin/sh\ntrue\n"),
+        ] {
+            let mut value =
+                serde_json::from_str::<serde_json::Value>(&app_compose(PINNED_SERVICE)).unwrap();
+            value["init_script"] = init_script;
+            let raw = value.to_string();
+            enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw)).unwrap();
+        }
+    }
+
+    #[test]
+    fn compose_policy_rejects_malformed_init_script() {
+        for init_script in [
+            serde_json::json!({}),
+            serde_json::json!(5),
+            serde_json::json!(["true", null]),
+        ] {
+            let mut value =
+                serde_json::from_str::<serde_json::Value>(&app_compose(PINNED_SERVICE)).unwrap();
+            value["init_script"] = init_script;
+            let raw = value.to_string();
+            let error = enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("init_script"), "{error}");
+        }
+        // An empty array is no scripts, not a malformed one.
+        let mut value =
+            serde_json::from_str::<serde_json::Value>(&app_compose(PINNED_SERVICE)).unwrap();
+        value["init_script"] = serde_json::json!([]);
+        let raw = value.to_string();
+        enforce_compose_policy("model", &compose(&raw), &compose_hash(&raw)).unwrap();
+        // `pre_launch_script` is a string only; an array is not accepted for it.
+        let raw = r#"{"allowed_envs":[],"pre_launch_script":["true"],"docker_compose_file":"services: {}"}"#;
+        assert!(
+            enforce_compose_policy("model", &compose(raw), &compose_hash(raw))
+                .unwrap_err()
+                .to_string()
+                .contains("pre_launch_script must be a string")
+        );
     }
 
     #[test]
@@ -681,9 +805,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("pre_launch_script"), "{error}");
-        assert!(error.contains("DSTACK_ROOT_PUBLIC_KEY"), "{error}");
-        assert!(error.contains("DSTACK_AUTHORIZED_KEYS"), "{error}");
+        assert!(error.contains("DSTACK_* environment variables"), "{error}");
         assert!(error.contains("/dstack/user_config"), "{error}");
+    }
+
+    #[test]
+    fn allowed_env_name_precedes_the_value_spec() {
+        assert_eq!(allowed_env_name("MODEL_TOKEN"), "MODEL_TOKEN");
+        assert_eq!(allowed_env_name("PORT: int(1..=65535)"), "PORT");
+        assert_eq!(allowed_env_name("DSTACK_VMM_TOKEN:str"), "DSTACK_VMM_TOKEN");
     }
 
     #[test]
