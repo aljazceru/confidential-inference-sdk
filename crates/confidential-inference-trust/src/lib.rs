@@ -246,6 +246,38 @@ fn capture_skip_reason(error: &(dyn std::error::Error + 'static)) -> Option<&'st
         .map(|_| "no active instance")
 }
 
+/// What one Chutes model's captures came to.
+#[derive(Debug)]
+enum ChutesCaptures {
+    /// Every capture verified; the model is pinned on these measurements.
+    Verified(Vec<String>),
+    /// A capture reported the provider's "no active instance": the model is
+    /// left out of this pin — no route, so never dispatched — and reported.
+    /// `detail` is what the provider said.
+    LeftOut {
+        reason: &'static str,
+        detail: String,
+    },
+}
+
+fn chutes_captures(
+    measurements: Vec<String>,
+    failure: Option<Box<dyn Error>>,
+) -> Result<ChutesCaptures, Box<dyn Error>> {
+    match failure {
+        None => Ok(ChutesCaptures::Verified(measurements)),
+        Some(error) => match capture_skip_reason(error.as_ref()) {
+            Some(reason) => Ok(ChutesCaptures::LeftOut {
+                reason,
+                detail: error.to_string(),
+            }),
+            // Anything but that factual state would hide an enclave that
+            // failed to verify: it aborts the pin.
+            None => Err(error),
+        },
+    }
+}
+
 /// Retry an async operation with backoff (each delay precedes one retry;
 /// every attempt is independent — a capture attempt generates fresh
 /// evidence and its own nonce). Live need (2026-12-08): sequential capture
@@ -649,7 +681,8 @@ pub async fn pin_chutes(
     let mut pinned = Vec::new();
     let mut skipped = Vec::new();
     for (model, route) in models.iter().zip(&routes) {
-        let mut unavailable = false;
+        let mut measurements = Vec::new();
+        let mut failure = None;
         for capture in 1..=captures {
             match retry_with_backoff("chutes evidence capture", &[3_000, 8_000], || {
                 verified_chutes_measurement(&provider, route, &nras)
@@ -663,28 +696,34 @@ pub async fn pin_chutes(
                         of = captures,
                         "capture verified"
                     );
-                    fresh.push((model.1.clone(), measurement));
+                    measurements.push(measurement);
                 }
-                Err(error) => match capture_skip_reason(error.as_ref()) {
-                    Some(reason) => {
-                        tracing::warn!(
-                            provider_model = %route.provider_model,
-                            %error,
-                            "chutes model has no active instance; left out of this pin"
-                        );
-                        skipped.push(SkippedModel {
-                            provider_model: route.provider_model.clone(),
-                            reason: reason.into(),
-                        });
-                        unavailable = true;
-                        break;
-                    }
-                    None => return Err(error),
-                },
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
             }
         }
-        if !unavailable {
-            pinned.push((model, route));
+        match chutes_captures(measurements, failure)? {
+            ChutesCaptures::Verified(measurements) => {
+                fresh.extend(
+                    measurements
+                        .into_iter()
+                        .map(|measurement| (model.1.clone(), measurement)),
+                );
+                pinned.push((model, route));
+            }
+            ChutesCaptures::LeftOut { reason, detail } => {
+                tracing::warn!(
+                    provider_model = %route.provider_model,
+                    %detail,
+                    "chutes model has no active instance; left out of this pin"
+                );
+                skipped.push(SkippedModel {
+                    provider_model: route.provider_model.clone(),
+                    reason: reason.into(),
+                });
+            }
         }
     }
     if pinned.is_empty() {
@@ -1115,6 +1154,44 @@ mod chutes_pin_tests {
                 "a verification or transport failure must abort the pin"
             );
         }
+    }
+
+    /// The contract a node relies on: a model whose captures all verified is
+    /// pinned on exactly those; a model with no active instance is left out
+    /// with the reason — so it gets no route — and reported; anything else
+    /// aborts the pin.
+    #[test]
+    fn a_model_is_pinned_left_out_or_the_pin_aborts() {
+        let ChutesCaptures::Verified(measurements) =
+            chutes_captures(vec!["tdx:mr_td:a".into(), "tdx:mr_td:b".into()], None).unwrap()
+        else {
+            panic!("verified captures must pin the model");
+        };
+        assert_eq!(measurements, ["tdx:mr_td:a", "tdx:mr_td:b"]);
+
+        // One capture verified, then the instance was gone: left out — not
+        // pinned on the capture that did succeed.
+        let ChutesCaptures::LeftOut { reason, detail } = chutes_captures(
+            vec!["tdx:mr_td:a".into()],
+            Some(Box::new(ProviderError::Unavailable(
+                "Chutes has no active ML-KEM-768 E2EE instance".into(),
+            ))),
+        )
+        .unwrap() else {
+            panic!("a missing instance must leave the model out");
+        };
+        assert_eq!(reason, "no active instance");
+        assert!(detail.contains("no active"), "{detail}");
+
+        let error = chutes_captures(
+            Vec::new(),
+            Some(Box::new(ProviderError::Adapter(
+                "quote report data is not bound".into(),
+            ))),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("not bound"), "{error}");
     }
 }
 
