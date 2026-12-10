@@ -15,9 +15,10 @@ use confidential_inference_attestation::{
 use confidential_inference_providers::{
     CredentialKind, DcapTdxCollateralResolver, EncryptionRequirement, EvidenceRequest,
     ModelBindingSupport, NvidiaNrasRemoteClient, ProviderAdapter, ProviderCompatibilityMatrix,
-    ProviderRegistry, RedpillHttpProvider, RegistryModel, RouteDefinition, RouteExecutionStatus,
-    RouteLifecycle, SourceSyncRun, StreamingSupport,
+    ProviderError, ProviderRegistry, RedpillHttpProvider, RegistryModel, RouteDefinition,
+    RouteExecutionStatus, RouteLifecycle, SourceSyncRun, StreamingSupport,
 };
+use serde::Serialize;
 
 use crate::{
     finish_pin, now_epoch_ms, random_nonce_hex, ArtifactSigner, PinParts, PinnedProvider, ISSUER,
@@ -111,11 +112,11 @@ async fn verified_measurement(
             "captured RedPill evidence does not match the requested route and nonce".into(),
         );
     }
-    let (gateway_quote, model_quote) = redpill_aci_quote_bytes(&capture)?;
+    let (gateway_quote, model_quote) = refused(redpill_aci_quote_bytes(&capture))?;
     let gateway_verifier = resolver.verifier_for_quote(&gateway_quote).await?;
     let model_verifier = resolver.verifier_for_quote(&model_quote).await?;
     let gpu_verifier = nras.fetch_jwt_verifier().await?;
-    let verified = verify_redpill_aci_capture(
+    let verified = refused(verify_redpill_aci_capture(
         &capture,
         &gateway_verifier,
         &model_verifier,
@@ -123,9 +124,27 @@ async fn verified_measurement(
         &route.api_base_url,
         &route.provider_model,
         now_epoch_ms()?,
-    )?;
-    enforce_capture_compose_policy(&capture, &verified)?;
+    ))?;
+    refused(enforce_capture_compose_policy(&capture, &verified))?;
     Ok(verified.tee_measurement)
+}
+
+/// A capture that was obtained and does not verify, or fails pin policy:
+/// the model's own evidence is at fault, so the model — not the pin — is
+/// refused. Distinct from a capture that could not be made at all.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn refused<T, E: std::fmt::Display>(result: Result<T, E>) -> Result<T, Box<dyn Error>> {
+    result.map_err(|error| Box::new(Refused(error.to_string())) as Box<dyn Error>)
 }
 
 const FORBIDDEN_ALLOWED_ENVS: &[&str] = &[
@@ -270,11 +289,58 @@ fn enforce_compose_policy(
     Ok(())
 }
 
+/// Two independent captures that must agree: a pin never rests on one
+/// observation.
+async fn agreed_measurement(
+    provider: &RedpillHttpProvider,
+    route: &RouteDefinition,
+    resolver: &DcapTdxCollateralResolver,
+    nras: &NvidiaNrasRemoteClient,
+) -> Result<String, Box<dyn Error>> {
+    let first = verified_measurement(provider, route, resolver, nras).await?;
+    let second = verified_measurement(provider, route, resolver, nras).await?;
+    if first != second {
+        return Err(Box::new(Refused(format!(
+            "verified RedPill captures disagree for {}",
+            route.provider_model
+        ))));
+    }
+    Ok(first)
+}
+
+/// A model the pin left out because its own evidence could not be verified,
+/// so it gets no route and can never be dispatched until a later pin does.
+/// `reason` is what was wrong: the gateway's account of what it lists, or
+/// the check the attesting session failed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SkippedModel {
+    pub provider_model: String,
+    pub reason: String,
+}
+
+/// Why a model is left out of a RedPill pin instead of aborting it: only
+/// when the model's own evidence is at fault — the gateway lists no session
+/// attesting it, or the session it lists does not verify. A capture that
+/// could not be made (transport, HTTP status, attestation collateral) is not
+/// the model's and still aborts the pin, which keeps the previous bundle
+/// serving. A refused model is never given a route, so nothing unverified
+/// becomes dispatchable; it is reported, not hidden.
+fn left_out_reason(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+    match error.downcast_ref::<ProviderError>() {
+        Some(ProviderError::Unavailable(reason)) => Some(reason.clone()),
+        _ => error
+            .downcast_ref::<Refused>()
+            .map(|refused| refused.0.clone()),
+    }
+}
+
+/// Pin RedPill over `models` and return the pinned provider together with
+/// the models left out (see [`SkippedModel`]).
 pub async fn pin(
     models: &[(String, String)],
     api_key: String,
     signer: &ArtifactSigner,
-) -> Result<PinnedProvider, Box<dyn Error>> {
+) -> Result<(PinnedProvider, Vec<SkippedModel>), Box<dyn Error>> {
     if models.is_empty() {
         return Err("at least one RedPill model is required".into());
     }
@@ -294,23 +360,64 @@ pub async fn pin(
     let provider = RedpillHttpProvider::new("redpill", routes.clone(), api_key.clone())?;
     let resolver = DcapTdxCollateralResolver::with_phala_pccs()?;
     let nras = NvidiaNrasRemoteClient::with_default_http()?;
-    let mut measurements = BTreeSet::new();
-    for route in &routes {
-        let first = verified_measurement(&provider, route, &resolver, &nras).await?;
-        let second = verified_measurement(&provider, route, &resolver, &nras).await?;
-        if first != second {
-            return Err(format!(
-                "verified RedPill captures disagree for {}",
-                route.provider_model
-            )
-            .into());
+    // A model whose own evidence cannot be verified is left out of this pin
+    // entirely (no route, no reference entry, so it can never be dispatched)
+    // with the reason, rather than voiding every other model's verified
+    // captures — live-proven 2026-12-09: of 36 catalog models, 25 had no
+    // session attesting them and the first of them aborted the pin. Each
+    // RedPill model runs in its own attested CVM, so one deployment's bad
+    // evidence says nothing about the others; the gateway's evidence is
+    // shared, and a gateway failure refuses every model alike. Only a capture
+    // that could not be made aborts the pin.
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for (model, route) in models.iter().zip(routes) {
+        let mut outcome = agreed_measurement(&provider, &route, &resolver, &nras).await;
+        // One fresh attempt covers a session that expired or was superseded
+        // between listing and verification; a refusal that repeats is the
+        // model's own.
+        if matches!(
+            outcome.as_ref(),
+            Err(error) if error.downcast_ref::<Refused>().is_some()
+        ) {
+            outcome = agreed_measurement(&provider, &route, &resolver, &nras).await;
         }
-        measurements.insert(first);
-        tracing::info!(
-            provider_model = %route.provider_model,
-            captures = 2,
-            "RedPill captures verified"
-        );
+        match outcome {
+            Ok(measurement) => {
+                tracing::info!(
+                    provider_model = %route.provider_model,
+                    captures = 2,
+                    "RedPill captures verified"
+                );
+                kept.push((model, route, measurement));
+            }
+            Err(error) => match left_out_reason(error.as_ref()) {
+                Some(reason) => {
+                    tracing::warn!(
+                        provider_model = %route.provider_model,
+                        %reason,
+                        "redpill model could not be verified; left out of this pin"
+                    );
+                    skipped.push(SkippedModel {
+                        provider_model: route.provider_model.clone(),
+                        reason,
+                    });
+                }
+                None => return Err(error),
+            },
+        }
+    }
+    if kept.is_empty() {
+        return Err(format!(
+            "RedPill pin verified none of {} models: {}",
+            skipped.len(),
+            skipped
+                .iter()
+                .map(|s| format!("{} — {}", s.provider_model, s.reason))
+                .collect::<Vec<_>>()
+                .join("; ")
+        )
+        .into());
     }
 
     let now_ms = now_epoch_ms()?;
@@ -320,9 +427,11 @@ pub async fn pin(
         .ok_or("reference expiry overflow")?;
     let expires = format_utc_timestamp_millis(expires_ms);
     let version = format!("operator-pin-{now_ms}");
+    let mut measurements = BTreeSet::new();
     let mut registry_models = BTreeMap::new();
     let mut references = BTreeMap::new();
-    for ((_, canonical), route) in models.iter().zip(routes) {
+    for ((_, canonical), route, measurement) in &kept {
+        measurements.insert(measurement.clone());
         references.insert(
             route.route_id.clone(),
             RouteReference {
@@ -351,7 +460,7 @@ pub async fn pin(
                 display_name: canonical.clone(),
                 family: "redpill".into(),
                 aliases: vec![canonical.clone()],
-                routes: vec![route],
+                routes: vec![route.clone()],
             },
         );
     }
@@ -402,10 +511,10 @@ pub async fn pin(
         },
     )
     .await?;
-    for (_, canonical) in models {
+    for ((_, canonical), _, _) in &kept {
         pinned.client.verify_route("redpill", canonical).await?;
     }
-    Ok(pinned)
+    Ok((pinned, skipped))
 }
 
 #[cfg(test)]
@@ -424,6 +533,44 @@ mod tests {
             ModelBindingSupport::Unsupported
         );
         assert_eq!(route.evidence_family, "redpill_aci_verified_tls");
+    }
+
+    /// The split is by whose evidence is at fault. No attesting session and
+    /// a session that does not verify leave the model out with the reason; a
+    /// capture that could not be made aborts the whole pin.
+    #[test]
+    fn only_the_models_own_evidence_leaves_it_out() {
+        let unavailable =
+            ProviderError::Unavailable("RedPill has no session attesting model m".into());
+        assert_eq!(
+            left_out_reason(&unavailable).as_deref(),
+            Some("RedPill has no session attesting model m")
+        );
+        let wrapped: Box<dyn std::error::Error> = Box::new(unavailable);
+        assert!(left_out_reason(wrapped.as_ref()).is_some());
+        let failed: Box<dyn std::error::Error> =
+            refused::<(), _>(Err::<(), _>("RedPill model app_compose fails pin policy"))
+                .unwrap_err();
+        assert_eq!(
+            left_out_reason(failed.as_ref()).as_deref(),
+            Some("RedPill model app_compose fails pin policy")
+        );
+        // Only a check that ran refuses a model; a plain error does not.
+        let plain: Box<dyn std::error::Error> = "missing mr-kms".into();
+        assert_eq!(left_out_reason(plain.as_ref()), None);
+
+        for aborting in [
+            ProviderError::HttpStatus {
+                status: 404,
+                message: "sessions: not found".into(),
+            },
+            ProviderError::Http("connection reset".into()),
+            ProviderError::Adapter("quote report data is not bound".into()),
+            ProviderError::key_rotation("route", "session superseded"),
+        ] {
+            let wrapped: Box<dyn std::error::Error> = Box::new(aborting);
+            assert_eq!(left_out_reason(wrapped.as_ref()), None);
+        }
     }
 
     fn compose_hash(raw: &str) -> String {

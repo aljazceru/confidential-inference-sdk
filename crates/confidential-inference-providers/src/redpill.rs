@@ -370,7 +370,7 @@ impl ProviderAdapter for RedpillHttpProvider {
                 "RedPill sessions has invalid API version".into(),
             ));
         }
-        let entry = newest_session(&list)?;
+        let entry = select_session(&list, &route.provider_model)?;
         let session_id = entry
             .get("session_id")
             .and_then(Value::as_str)
@@ -638,25 +638,104 @@ fn redpill_receipt_stream(
     ))
 }
 
-/// Selects the most recently established session from a list response; the
-/// newest entry has the best chance of still serving at dispatch.
-fn newest_session(list: &Value) -> Result<&Value> {
-    list.get("sessions")
+/// Selects the session a request for `provider_model` is pinned to: the most
+/// recently established listed session whose claims attest exactly that
+/// model. The list holds every session that can serve the model, and a
+/// router-backed upstream shares one session across models with no model
+/// claim at all, so the newest entry can attest nothing about the model
+/// (live-proven 2026-12-09). The id is compared exactly, never normalized:
+/// RedPill documents that the requested id and `canonical_model_id` may use
+/// different spellings and leaves the mapping to the client's policy, and a
+/// different id can be a different model (a catalog 3.5 served by a 3.6).
+fn select_session<'a>(list: &'a Value, provider_model: &str) -> Result<&'a Value> {
+    // Newest first; equally new sessions are ordered by id, not list position.
+    let rank = |session: &Value| {
+        (
+            session
+                .get("established_at")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            session
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default(),
+        )
+    };
+    let mut attesting: Option<&Value> = None;
+    let mut other: Vec<&str> = Vec::new();
+    let mut without_model_claim = 0usize;
+    for session in list
+        .get("sessions")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|s| {
-            s.get("session_id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| {
-                    id.len() == 64
-                        && id
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                })
-        })
-        .max_by_key(|s| s.get("established_at").and_then(Value::as_u64).unwrap_or(0))
-        .ok_or_else(|| ProviderError::Unavailable("RedPill has no current model session".into()))
+    {
+        let id = session.get("session_id").and_then(Value::as_str);
+        if !id.is_some_and(|id| {
+            id.len() == 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            continue;
+        }
+        match session
+            .pointer("/claims/extra/canonical_model_id")
+            .and_then(Value::as_str)
+        {
+            Some(id) if id == provider_model => {
+                if attesting.is_none_or(|current| rank(session) > rank(current)) {
+                    attesting = Some(session);
+                }
+            }
+            Some(id) => {
+                if !other.contains(&id) {
+                    other.push(id);
+                }
+            }
+            None => without_model_claim += 1,
+        }
+    }
+    attesting.ok_or_else(|| {
+        ProviderError::Unavailable(no_attesting_session(
+            provider_model,
+            &other,
+            without_model_claim,
+        ))
+    })
+}
+
+/// The reason a model has no session to pin to, in the gateway's own terms:
+/// what the sessions it does list attest instead.
+fn no_attesting_session(
+    provider_model: &str,
+    other: &[&str],
+    without_model_claim: usize,
+) -> String {
+    if other.is_empty() && without_model_claim == 0 {
+        return format!("RedPill has no current session for {provider_model}");
+    }
+    let mut parts = Vec::new();
+    if without_model_claim > 0 {
+        parts.push(format!("{without_model_claim} without a model claim"));
+    }
+    if !other.is_empty() {
+        let shown = other.iter().take(4).copied().collect::<Vec<_>>().join(", ");
+        let more = if other.len() > 4 {
+            format!(" +{}", other.len() - 4)
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "{} naming another model ({shown}{more})",
+            other.len()
+        ));
+    }
+    format!(
+        "RedPill has no session attesting model {provider_model}: {}",
+        parts.join("; ")
+    )
 }
 
 fn session_refusal(route_id: &str, error: ProviderError) -> ProviderError {
@@ -847,22 +926,79 @@ mod tests {
         }
     }
 
+    fn session(id: &str, established_at: u64, attests: Option<&str>) -> Value {
+        let mut extra =
+            json!({"evidence_scope": if attests.is_some() { "model_instance" } else { "router" }});
+        if let Some(model) = attests {
+            extra["canonical_model_id"] = json!(model);
+        }
+        json!({"session_id": id, "established_at": established_at, "claims": {"extra": extra}})
+    }
+
+    /// The live shape (2026-12-09): one model's list mixes sessions that
+    /// attest the model with router-scope ones that attest no model, and the
+    /// newest entry is not the one to pin.
     #[test]
-    fn newest_session_prefers_latest_established_valid_id() {
+    fn selected_session_is_the_newest_one_attesting_exactly_the_model() {
         let id = |c: char| c.to_string().repeat(64);
         let list = json!({"sessions": [
-            {"session_id": id('a'), "established_at": 100},
-            {"session_id": "not-an-id", "established_at": 300},
-            {"session_id": id('b'), "established_at": 200},
+            session(&id('a'), 100, Some("org/model")),
+            session(&id('b'), 300, None),
+            session("not-an-id", 500, Some("org/model")),
+            session(&id('c'), 200, Some("Org/Model-TEE")),
+            session(&id('d'), 400, Some("org/model")),
         ]});
         assert_eq!(
-            newest_session(&list).unwrap()["session_id"],
+            select_session(&list, "org/model").unwrap()["session_id"],
+            Value::String(id('d'))
+        );
+    }
+
+    /// Equally new sessions must not depend on how the gateway orders its
+    /// list: the two captures of a pin would otherwise read as a disagreement.
+    #[test]
+    fn equally_new_sessions_are_chosen_by_id_not_list_order() {
+        let id = |c: char| c.to_string().repeat(64);
+        let (a, b) = (id('a'), id('b'));
+        let forward = json!({"sessions": [session(&a, 7, Some("m")), session(&b, 7, Some("m"))]});
+        let reversed = json!({"sessions": [session(&b, 7, Some("m")), session(&a, 7, Some("m"))]});
+        assert_eq!(
+            select_session(&forward, "m").unwrap()["session_id"],
             Value::String(id('b'))
         );
-        assert!(newest_session(&json!({"sessions": [
-            {"session_id": "not-an-id"}
-        ]}))
-        .is_err());
+        assert_eq!(
+            select_session(&reversed, "m").unwrap()["session_id"],
+            Value::String(id('b'))
+        );
+    }
+
+    /// A different spelling is a different model until an operator says
+    /// otherwise: the reason names what the gateway does attest.
+    #[test]
+    fn another_spelling_is_another_model_and_the_reason_says_so() {
+        let id = |c: char| c.to_string().repeat(64);
+        let list = json!({"sessions": [
+            session(&id('a'), 100, Some("Org/Model-TEE")),
+            session(&id('b'), 200, None),
+        ]});
+        let error = select_session(&list, "org/model").unwrap_err();
+        assert!(error.is_unavailable());
+        let reason = error.to_string();
+        assert!(reason.contains("org/model"), "{reason}");
+        assert!(
+            reason.contains("1 naming another model (Org/Model-TEE)"),
+            "{reason}"
+        );
+        assert!(reason.contains("1 without a model claim"), "{reason}");
+        // An empty or unusable list is the same factual state, with nothing to
+        // enumerate.
+        let reason = select_session(&json!({"sessions": [{"session_id": "x"}]}), "org/model")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reason.contains("no current session for org/model"),
+            "{reason}"
+        );
     }
 
     #[test]
