@@ -316,7 +316,7 @@ keygen("keys".as_ref())?;
 let signer: ArtifactSigner = load_signing_key("keys".as_ref())?;
 
 // Capture, verify, sign, and validate a bundle in memory.
-let (pinned, observations) = pin_chutes(
+let (pinned, observations, left_out) = pin_chutes(
     &[("deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE".into(), "deepseek-v4-1-flash".into())],
     std::env::var("CHUTES_API_KEY")?,
     3,   // verified captures per model
@@ -325,15 +325,22 @@ let (pinned, observations) = pin_chutes(
     &signer,
 )
 .await?;
+// left_out: models with no running instance, each with its reason (no route, never dispatched)
 let client = &pinned.client;            // built and verified from the signed artifacts
 let bundle = &pinned.bundle;             // registry, reference values, matrix, policy
 bundle.write_to("pinned/chutes".as_ref())?; // optional: the CLI's file layout
 ```
 
 `pin_tinfoil`, `confidential_inference_trust::ppq::pin` and
-`confidential_inference_trust::redpill::pin` share the same signature and
-return the same `PinnedProvider`. A `TrustBundle::operator_config` value loads
-through `ConfidentialInference::builder` exactly like the CLI output. Signing
+`confidential_inference_trust::redpill::pin` take the models, the provider key,
+the artifact validity in days and `&signer`; every pin stamps its artifacts with
+that validity window, and never past an expiry the evidence itself reported
+sooner. `redpill::pin` also returns the models left out of the pin
+(`SkippedModel`, with the reason): a model whose own evidence could not be
+verified has no route, so it is never dispatched, and the rest of the provider
+pins. A capture that could not be made fails the whole pin. A
+`TrustBundle::operator_config` value loads through `ConfidentialInference::builder`
+exactly like the CLI output. Signing
 with a key held by the node makes the artifacts integrity- and
 rollback-protected, not independently operator-reviewed: choose the trust
 model deliberately.

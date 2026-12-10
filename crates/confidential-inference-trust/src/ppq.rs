@@ -112,9 +112,13 @@ async fn verified_capture(
     Ok((quote, digest, release.config_sha256))
 }
 
+/// Capture PPQ's attestation and the signed router release it names, then
+/// sign and validate a complete in-memory provider bundle, valid for
+/// `valid_days`.
 pub async fn pin(
     models: &[(String, String)],
     api_key: String,
+    valid_days: u64,
     signer: &ArtifactSigner,
 ) -> Result<PinnedProvider, Box<dyn Error>> {
     if models.is_empty() {
@@ -241,7 +245,7 @@ pub async fn pin(
         },
         models: registry_models,
     };
-    let reference_values = ReferenceValuesPayload {
+    let mut reference_values = ReferenceValuesPayload {
         schema: ReferenceValuesPayload::SCHEMA.into(),
         version: version.clone(),
         issuer: provenance,
@@ -258,6 +262,9 @@ pub async fn pin(
             },
         )]),
     };
+    // The evidence's own expiry (a VCEK's lifetime, years out) is no
+    // statement about how long these facts were last checked.
+    bound_validity(&mut reference_values, validity_window(now_ms, valid_days)?);
     reference_values.validate_for_activation()?;
     let mut matrix = ProviderCompatibilityMatrix::bundled()?;
     let mut profile = matrix

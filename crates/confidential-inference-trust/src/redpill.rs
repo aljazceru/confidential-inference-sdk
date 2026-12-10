@@ -21,7 +21,8 @@ use confidential_inference_providers::{
 use serde::Serialize;
 
 use crate::{
-    finish_pin, now_epoch_ms, random_nonce_hex, ArtifactSigner, PinParts, PinnedProvider, ISSUER,
+    finish_pin, now_epoch_ms, random_nonce_hex, validity_window, ArtifactSigner, PinParts,
+    PinnedProvider, ISSUER,
 };
 
 const API_BASE: &str = "https://tee.redpill.ai/v1";
@@ -372,10 +373,11 @@ fn left_out_reason(error: &(dyn std::error::Error + 'static)) -> Option<String> 
 }
 
 /// Pin RedPill over `models` and return the pinned provider together with
-/// the models left out (see [`SkippedModel`]).
+/// the models left out (see [`SkippedModel`]), valid for `valid_days`.
 pub async fn pin(
     models: &[(String, String)],
     api_key: String,
+    valid_days: u64,
     signer: &ArtifactSigner,
 ) -> Result<(PinnedProvider, Vec<SkippedModel>), Box<dyn Error>> {
     if models.is_empty() {
@@ -459,9 +461,7 @@ pub async fn pin(
 
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
-    let expires_ms = now_ms
-        .checked_add(7 * 24 * 60 * 60 * 1000)
-        .ok_or("reference expiry overflow")?;
+    let expires_ms = validity_window(now_ms, valid_days)?;
     let expires = format_utc_timestamp_millis(expires_ms);
     let version = format!("operator-pin-{now_ms}");
     let mut measurements = BTreeSet::new();

@@ -16,15 +16,15 @@ const USAGE: &str = "usage:
   confidential-inference-trust pin chutes --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
       --key-dir <dir> --out <dir> [--captures <n>] [--valid-days <d>] [--smoke-chat <prompt>]
   confidential-inference-trust pin tinfoil --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
-      --key-dir <dir> --out <dir> [--smoke-chat <prompt>]
+      --key-dir <dir> --out <dir> [--valid-days <d>] [--smoke-chat <prompt>]
   confidential-inference-trust pin ppq --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
-      --key-dir <dir> --out <dir> [--smoke-chat <prompt>]
+      --key-dir <dir> --out <dir> [--valid-days <d>] [--smoke-chat <prompt>]
   confidential-inference-trust pin redpill --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
-      --key-dir <dir> --out <dir> [--smoke-chat <prompt>]
+      --key-dir <dir> --out <dir> [--valid-days <d>] [--smoke-chat <prompt>]
 
 pin chutes reads CHUTES_API_KEY; pin tinfoil reads TINFOIL_API_KEY; pin ppq reads PPQ_API_KEY;
 pin redpill reads REDPILL_API_KEY. Tinfoil and PPQ pins require Sigstore-verified release measurements;
-Chutes pins observed verified evidence.";
+Chutes pins observed verified evidence. Artifacts are valid for --valid-days (default 7).";
 
 fn main() {
     // The library reports progress as `tracing` events; print them for the CLI.
@@ -62,6 +62,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "--canonical-model",
                     "--key-dir",
                     "--out",
+                    "--valid-days",
                     "--smoke-chat",
                 ],
                 _ => return Err(format!("unsupported pin provider {provider:?}\n{USAGE}").into()),
@@ -100,10 +101,10 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
     let api_key = required_api_key(provider)?;
     let signer = load_signing_key(&options.key_dir)?;
     let mut smoke_models = options.models.clone();
-    let pinned = match provider {
+    let (pinned, skipped) = match provider {
+        // The CLI keeps no observation history between runs.
         "chutes" => {
-            // The CLI keeps no observation history between runs.
-            pin_chutes(
+            let (pinned, _, left_out) = pin_chutes(
                 &options.models,
                 api_key,
                 options.captures,
@@ -111,25 +112,28 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
                 &[],
                 &signer,
             )
-            .await?
-            .0
+            .await?;
+            (pinned, left_out)
         }
-        "tinfoil" => pin_tinfoil(&options.models, api_key, &signer).await?,
-        "ppq" => ppq::pin(&options.models, api_key, &signer).await?,
-        "redpill" => {
-            let (pinned, skipped) = redpill::pin(&options.models, api_key, &signer).await?;
-            for model in &skipped {
-                eprintln!(
-                    "left out of the pin: {} — {}",
-                    model.provider_model, model.reason
-                );
-            }
-            // A model left out of the pin has no route to chat over.
-            smoke_models.retain(|(model, _)| !skipped.iter().any(|s| s.provider_model == *model));
-            pinned
-        }
+        "tinfoil" => (
+            pin_tinfoil(&options.models, api_key, options.valid_days, &signer).await?,
+            Vec::new(),
+        ),
+        "ppq" => (
+            ppq::pin(&options.models, api_key, options.valid_days, &signer).await?,
+            Vec::new(),
+        ),
+        "redpill" => redpill::pin(&options.models, api_key, options.valid_days, &signer).await?,
         _ => return Err(format!("unsupported pin provider {provider:?}").into()),
     };
+    for model in &skipped {
+        eprintln!(
+            "left out of the pin: {} — {}",
+            model.provider_model, model.reason
+        );
+    }
+    // A model left out of the pin has no route to chat over.
+    smoke_models.retain(|(model, _)| !skipped.iter().any(|s| s.provider_model == *model));
     pinned.bundle.write_to(&options.out)?;
     match provider {
         "chutes" => eprintln!(
