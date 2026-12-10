@@ -4,6 +4,24 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Every pin takes the artifact validity; Chutes reports the models it leaves out
+
+The trust library's pins stamped artifact validity three different ways.
+Chutes took `valid_days`; RedPill hardcoded seven days; Tinfoil and PPQ used
+the verified quote's own expiry — which for SEV-SNP is the VCEK certificate's
+`notAfter`, years out. A node that serves a bundle until its expiry and fails
+closed there (degrading 48 hours before) therefore had no expiry at all for
+Tinfoil and PPQ: a refresh that kept failing left the provider reading "ready"
+while each request failed closed on its own. `pin_tinfoil`, `ppq::pin` and
+`redpill::pin` now take `valid_days` like `pin_chutes`. Tinfoil and PPQ also
+keep any expiry the evidence reported sooner than the window — the bound only
+ever shortens. The trust CLI accepts `--valid-days` for every provider
+(default 7).
+
+`pin_chutes` returns the models it left out as a third element, where before
+only a `tracing` line said so: a model with no running instance has no route
+and is never dispatched, and a node now sees that in the refresh result
+instead of inferring it from the catalog.
 ### RedPill pin policy covers `init_script` and dstack's reserved env names
 
 The RedPill pin inspects each CVM's measured app compose for a script that

@@ -1,6 +1,8 @@
 pub mod ppq;
 pub mod redpill;
 
+use redpill::SkippedModel;
+
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -578,12 +580,47 @@ pub fn merge_chutes_observations(
         .collect()
 }
 
+/// How long a pin's artifacts stay valid: `valid_days` from `now_ms`. One
+/// operator policy for every provider — a node serves a bundle until this
+/// expiry and fails closed at it.
+fn validity_window(now_ms: u64, valid_days: u64) -> Result<u64, Box<dyn Error>> {
+    if valid_days == 0 {
+        return Err("a pin requires a positive validity window in days".into());
+    }
+    const OVERFLOW: &str = "reference expiry overflow";
+    let days_ms = valid_days
+        .checked_mul(24 * 60 * 60 * 1000)
+        .ok_or(OVERFLOW)?;
+    now_ms.checked_add(days_ms).ok_or_else(|| OVERFLOW.into())
+}
+
+/// Bound a payload's validity — its own and every route's — by `window_ms`.
+/// Only ever shortens: an expiry the evidence itself reported sooner stays.
+fn bound_validity(payload: &mut ReferenceValuesPayload, window_ms: u64) {
+    let until_ms = payload.valid_until_epoch_ms.min(window_ms);
+    let valid_until = format_utc_timestamp_millis(until_ms);
+    payload.valid_until = valid_until.clone();
+    payload.valid_until_epoch_ms = until_ms;
+    for route in payload
+        .providers
+        .values_mut()
+        .flat_map(|provider| provider.routes.values_mut())
+    {
+        if route.valid_until_epoch_ms > until_ms {
+            route.valid_until = valid_until.clone();
+            route.valid_until_epoch_ms = until_ms;
+        }
+    }
+}
+
 /// Capture, verify and sign Chutes artifacts without touching the filesystem.
 ///
 /// Chutes rotates the enclaves behind a model, so one refresh does not meet every
 /// measurement. The verified captures are merged into `prior` (see
 /// `merge_chutes_observations`) and the signed reference values trust the merged set.
 /// Persist the returned observations and pass them back as `prior` next time.
+/// Models left out of the pin (no running instance) come back last, with the
+/// reason (see [`SkippedModel`]).
 pub async fn pin_chutes(
     models: &[(String, String)],
     api_key: String,
@@ -591,7 +628,7 @@ pub async fn pin_chutes(
     valid_days: u64,
     prior: &[ChutesObservation],
     signer: &ArtifactSigner,
-) -> Result<(PinnedProvider, Vec<ChutesObservation>), Box<dyn Error>> {
+) -> Result<(PinnedProvider, Vec<ChutesObservation>, Vec<SkippedModel>), Box<dyn Error>> {
     if models.is_empty() || captures == 0 || valid_days == 0 {
         return Err("Chutes pin requires models and positive capture/validity values".into());
     }
@@ -610,6 +647,7 @@ pub async fn pin_chutes(
     // skippable; a quote, measurement, nonce-binding or transport failure
     // still aborts the pin.
     let mut pinned = Vec::new();
+    let mut skipped = Vec::new();
     for (model, route) in models.iter().zip(&routes) {
         let mut unavailable = false;
         for capture in 1..=captures {
@@ -627,16 +665,22 @@ pub async fn pin_chutes(
                     );
                     fresh.push((model.1.clone(), measurement));
                 }
-                Err(error) if capture_skip_reason(error.as_ref()).is_some() => {
-                    tracing::warn!(
-                        provider_model = %route.provider_model,
-                        %error,
-                        "chutes model has no active instance; left out of this pin"
-                    );
-                    unavailable = true;
-                    break;
-                }
-                Err(error) => return Err(error),
+                Err(error) => match capture_skip_reason(error.as_ref()) {
+                    Some(reason) => {
+                        tracing::warn!(
+                            provider_model = %route.provider_model,
+                            %error,
+                            "chutes model has no active instance; left out of this pin"
+                        );
+                        skipped.push(SkippedModel {
+                            provider_model: route.provider_model.clone(),
+                            reason: reason.into(),
+                        });
+                        unavailable = true;
+                        break;
+                    }
+                    None => return Err(error),
+                },
             }
         }
         if !unavailable {
@@ -650,7 +694,7 @@ pub async fn pin_chutes(
     let now_ms = now_epoch_ms()?;
     let observations = merge_chutes_observations(prior.to_vec(), fresh, now_ms);
     let now = format_utc_timestamp_millis(now_ms);
-    let valid_until_epoch_ms = now_ms + valid_days * 24 * 60 * 60 * 1000;
+    let valid_until_epoch_ms = validity_window(now_ms, valid_days)?;
     let version = format!("operator-pin-{now_ms}");
 
     let registry = ProviderRegistry {
@@ -720,7 +764,7 @@ pub async fn pin_chutes(
         },
     )
     .await?;
-    Ok((pinned, observations))
+    Ok((pinned, observations, skipped))
 }
 
 fn tinfoil_route(canonical_model: &str, provider_model: &str) -> RouteDefinition {
@@ -877,10 +921,11 @@ async fn verified_tinfoil_capture(
 }
 
 /// Capture Tinfoil's signed release and live evidence, then sign and validate
-/// a complete in-memory provider bundle.
+/// a complete in-memory provider bundle, valid for `valid_days`.
 pub async fn pin_tinfoil(
     models: &[(String, String)],
     api_key: String,
+    valid_days: u64,
     signer: &ArtifactSigner,
 ) -> Result<PinnedProvider, Box<dyn Error>> {
     if models.is_empty() {
@@ -945,7 +990,7 @@ pub async fn pin_tinfoil(
     let now_ms = now_epoch_ms()?;
     let now = format_utc_timestamp_millis(now_ms);
     let version = format!("operator-pin-{now_ms}");
-    let reference_values = generate_tinfoil_live_reference_values_for_routes(
+    let mut reference_values = generate_tinfoil_live_reference_values_for_routes(
         models
             .iter()
             .zip(&routes)
@@ -966,6 +1011,9 @@ pub async fn pin_tinfoil(
             )
             .collect(),
     )?;
+    // The evidence's own expiry (a VCEK's lifetime, years out) is no
+    // statement about how long these facts were last checked.
+    bound_validity(&mut reference_values, validity_window(now_ms, valid_days)?);
     let registry = ProviderRegistry {
         schema: ProviderRegistry::SCHEMA.into(),
         version: version.clone(),
@@ -1017,6 +1065,9 @@ pub async fn pin_tinfoil(
 
 #[cfg(test)]
 mod finish_pin_tests;
+
+#[cfg(test)]
+mod pin_policy_tests;
 
 #[cfg(test)]
 mod chutes_pin_tests {
