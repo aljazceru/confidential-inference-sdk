@@ -2451,11 +2451,17 @@ impl ConfidentialInference {
         .await
     }
 
+    /// One expiry, however many requests report it. Only a verdict stored
+    /// before `dispatched_at` is the one those requests dispatched against; a
+    /// later one is another request's refresh and is used as it is. The
+    /// refetch is single-flight, so concurrent reports of one rotation share
+    /// it instead of each attesting on their own.
     async fn refresh_selected_route_after_key_rotation(
         &self,
         route_definition: RouteDefinition,
         attested_route: AttestedRoute,
         request_mode: VerificationRequestMode,
+        dispatched_at: Instant,
     ) -> Result<VerifiedRoute> {
         let adapter = self.adapter(&route_definition.provider)?;
         let policy_digest = self.inner.policy.digest()?;
@@ -2467,18 +2473,30 @@ impl ConfidentialInference {
             &self.inner.registry_digest,
             &self.inner.reference_values_digest,
         );
-        self.invalidate_cached_verdict(&cache_key);
+        if self.cached_verdict_predates(&cache_key, dispatched_at) {
+            self.invalidate_cached_verdict(&cache_key);
+        }
+        if self.cache_enabled_for(&cache_key) {
+            return self
+                .verify_selected_route_single_flight(
+                    route_definition,
+                    attested_route,
+                    adapter,
+                    policy_digest,
+                    cache_key,
+                )
+                .await;
+        }
+
         self.record_cache_metric(
             &cache_key,
             ConfidentialInferenceVerificationCacheEvent::Miss,
         );
-
         let verdict = self
             .fetch_and_verify_route(adapter, &route_definition, &attested_route, policy_digest)
             .await?;
         self.record_verdict(&verdict, false);
         let verdict = self.enforce_verdict(verdict)?;
-        self.store_cached_verdict(cache_key, &verdict);
 
         Ok(VerifiedRoute {
             client: self.clone(),
@@ -3051,6 +3069,18 @@ impl ConfidentialInference {
     }
 
     fn cached_verdict(&self, key: &VerificationCacheKey) -> Option<AttestationVerdict> {
+        self.valid_cached_verdict(key).map(|cached| cached.verdict)
+    }
+
+    /// Whether the cache still holds a verdict stored no later than
+    /// `stored_until` — one that predates the caller's failed dispatch. A
+    /// verdict stored after that is another request's refresh, kept as it is.
+    fn cached_verdict_predates(&self, key: &VerificationCacheKey, stored_until: Instant) -> bool {
+        self.valid_cached_verdict(key)
+            .is_some_and(|cached| cached.inserted_at <= stored_until)
+    }
+
+    fn valid_cached_verdict(&self, key: &VerificationCacheKey) -> Option<CachedVerdict> {
         let max_cache_age_ms = self.cache_age_limit_millis_for(key)?;
 
         let mut cache = self.inner.verdict_cache.lock().ok()?;
@@ -3060,7 +3090,7 @@ impl ConfidentialInference {
             max_cache_age_ms,
             &self.inner.policy.stale_verdicts,
         ) {
-            return Some(cached.verdict.clone());
+            return Some(cached.clone());
         }
         cache.remove(key);
         None
@@ -4300,6 +4330,7 @@ impl VerifiedRoute {
                             refreshed.route_definition.clone(),
                             refreshed.route.clone(),
                             VerificationRequestMode::Embeddings,
+                            started_at,
                         )
                         .await?;
                 }
@@ -4445,6 +4476,7 @@ impl VerifiedRoute {
                             refreshed.route_definition.clone(),
                             refreshed.route.clone(),
                             request_mode,
+                            started_at,
                         )
                         .await?;
                 }
@@ -4598,6 +4630,7 @@ impl VerifiedRoute {
                             refreshed.route_definition.clone(),
                             refreshed.route.clone(),
                             request_mode,
+                            chat_started_at,
                         )
                         .await?;
                 }
@@ -5274,7 +5307,7 @@ mod tests {
     use ed25519_compact::{KeyPair, Seed};
     use flate2::{write::GzEncoder, Compression};
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -9034,6 +9067,179 @@ mod tests {
         let events = audit.records.lock().unwrap();
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|event| !event.cache_hit));
+    }
+
+    /// Provider state that expires once, as a batch of one-time tokens or a
+    /// superseded session does: every chat dispatched before the refresh's
+    /// evidence lands reports a rotation, every one after it succeeds.
+    #[derive(Clone)]
+    struct ExpiringStateProvider {
+        inner: CountingProvider,
+        fetches: Arc<AtomicUsize>,
+        chats: Arc<AtomicUsize>,
+        refresh_landed: Arc<AtomicBool>,
+        hold_first_chat: Option<Arc<tokio::sync::Semaphore>>,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for ExpiringStateProvider {
+        fn provider_id(&self) -> &str {
+            self.inner.provider_id()
+        }
+
+        fn routes(&self) -> Vec<RouteDefinition> {
+            self.inner.routes()
+        }
+
+        async fn fetch_evidence(
+            &self,
+            route: &RouteDefinition,
+            request: &EvidenceRequest,
+        ) -> std::result::Result<Vec<u8>, ProviderError> {
+            let evidence = self.inner.fetch_evidence(route, request).await?;
+            if self.fetches.load(Ordering::SeqCst) >= 2 {
+                self.refresh_landed.store(true, Ordering::SeqCst);
+            }
+            Ok(evidence)
+        }
+
+        async fn chat(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<ChatCompletionResponse, ProviderError> {
+            // Decided when the dispatch starts, reported when it ends.
+            let expired = !self.refresh_landed.load(Ordering::SeqCst);
+            if self.chats.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(gate) = &self.hold_first_chat {
+                    gate.acquire()
+                        .await
+                        .expect("the gate is never closed")
+                        .forget();
+                }
+            }
+            if expired {
+                return Err(ProviderError::key_rotation(
+                    route.route_id.clone(),
+                    "test provider state expired after dispatch",
+                ));
+            }
+            self.inner.chat(route, request).await
+        }
+    }
+
+    async fn expiring_client(
+        fetch_delay: Option<Duration>,
+        hold_first_chat: Option<Arc<tokio::sync::Semaphore>>,
+    ) -> (ConfidentialInference, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let chats = Arc::new(AtomicUsize::new(0));
+        let inner = match fetch_delay {
+            Some(delay) => CountingProvider::valid_with_delay(fetches.clone(), delay),
+            None => CountingProvider::valid(fetches.clone()),
+        };
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .with_provider(ExpiringStateProvider {
+                inner,
+                fetches: fetches.clone(),
+                chats: chats.clone(),
+                refresh_landed: Arc::new(AtomicBool::new(false)),
+                hold_first_chat,
+            })
+            .verdict_store(Arc::new(MemoryVerdictStore::default()))
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap();
+        (client, fetches, chats)
+    }
+
+    /// Two requests that report the same rotation are one expiry: the first
+    /// refetches, the second waits for that verdict and dispatches with it.
+    #[tokio::test]
+    async fn concurrent_rotation_reports_share_one_refresh() {
+        let (client, fetches, chats) =
+            expiring_client(Some(Duration::from_millis(200)), None).await;
+        let first_client = client.clone();
+        let first = tokio::spawn(async move {
+            first_client
+                .chat_completions()
+                .model("gpt-oss-120b")
+                .message(ChatMessage::user("first expired state"))
+                .send()
+                .await
+        });
+        let second = tokio::spawn(async move {
+            client
+                .chat_completions()
+                .model("gpt-oss-120b")
+                .message(ChatMessage::user("second expired state"))
+                .send()
+                .await
+        });
+
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+
+        assert_eq!(first.verdict.status, VerificationStatus::Verified);
+        assert_eq!(second.verdict.status, VerificationStatus::Verified);
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "one verification, one refresh"
+        );
+        let chats = chats.load(Ordering::SeqCst);
+        assert!(
+            (3..=4).contains(&chats),
+            "at most one refusal each, then a retry: {chats} dispatches"
+        );
+    }
+
+    /// A rotation reported after another request's refresh landed refers to
+    /// state that refresh already replaced: the refreshed verdict is kept.
+    #[tokio::test]
+    async fn a_late_rotation_report_keeps_the_refreshed_verdict() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let (client, fetches, chats) = expiring_client(None, Some(gate.clone())).await;
+        let late_client = client.clone();
+        let late = tokio::spawn(async move {
+            late_client
+                .chat_completions()
+                .model("gpt-oss-120b")
+                .message(ChatMessage::user("dispatched first, refused last"))
+                .send()
+                .await
+        });
+        // The late request has verified and is inside its first dispatch,
+        // held there; it owns a verdict that predates what follows.
+        while chats.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("reports the rotation first"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "one verification, one refresh"
+        );
+
+        gate.add_permits(1);
+        let late = late.await.unwrap().unwrap();
+
+        assert_eq!(late.verdict.status, VerificationStatus::Verified);
+        assert_eq!(chats.load(Ordering::SeqCst), 4, "two refusals, two retries");
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "the refreshed verdict was kept"
+        );
     }
 
     #[tokio::test]

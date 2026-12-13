@@ -4,6 +4,27 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### One refresh for one rotation; adapter state says how long it is good for
+
+When a provider reported a key or nonce rotation, the SDK fetched fresh
+evidence again on its own for every request that reported it: several requests
+that met the same expired session or batch of one-time tokens each attested,
+and a request whose report arrived after another's refresh had landed threw
+that refresh away. The refresh now goes through the same single-flight
+verification as the first one, and only the verdict the reporting request
+dispatched against is invalidated — a verdict stored after that request's
+dispatch began is another request's refresh, and is used as it is.
+
+Adapter state kept between requests (`EvidenceStateStore`, used by the Chutes,
+PPQ, RedPill, Tinfoil and NEAR adapters) now carries its own deadline. An
+adapter whose provider expires something earlier than the evidence — a
+session, a keyset, a batch of one-time tokens — states that when it stores the
+state, and a lookup past it is reported as a rotation; nothing has to remember
+to check. State an adapter does not date lasts as long as the evidence, as
+before. The RedPill adapter's own check at dispatch — the earlier of the
+session expiry and the gateway keyset deadline, and no reuse at all when
+either is missing — moves into that deadline with its meaning unchanged.
+
 ### Tinfoil and PPQ pins capture the deployment, not each model
 
 Both providers attest a deployment, not a model: Tinfoil's

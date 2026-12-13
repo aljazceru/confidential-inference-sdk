@@ -8,6 +8,7 @@ use confidential_inference_openai::ChatCompletionResponse;
 use serde_json::{json, Value};
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 use crate::http::{
@@ -97,6 +98,33 @@ pub struct RedpillHttpProvider {
     state: Arc<Mutex<EvidenceStateStore<SessionState>>>,
     session_cache: Arc<Mutex<std::collections::BTreeMap<String, CachedSession>>>,
     pinned_clients: crate::tls::PinnedSpkiClientCache,
+}
+
+/// Until when a captured session may be reused at dispatch: the earlier of the
+/// session's own expiry and the gateway keyset deadline, and not at all when
+/// either is missing — a session the gateway did not date is never reused.
+fn state_valid_until(session: &Value, gateway_report: &Value) -> Instant {
+    state_not_after(session, gateway_report).map_or_else(Instant::now, instant_after)
+}
+
+/// The earlier of the session's own expiry and the gateway keyset deadline, in
+/// Unix seconds. `None` when either is missing.
+fn state_not_after(session: &Value, gateway_report: &Value) -> Option<u64> {
+    let session_expiry = session.get("expires_at").and_then(Value::as_u64)?;
+    let keyset_not_after = gateway_report
+        .pointer("/attestation/workload_keyset/not_after")
+        .and_then(Value::as_u64)?;
+    Some(session_expiry.min(keyset_not_after))
+}
+
+/// The monotonic instant a provider's wall-clock deadline falls on. One
+/// already past — or a clock that cannot tell — is now, so the entry is
+/// never usable.
+fn instant_after(not_after_unix_secs: u64) -> Instant {
+    let Ok(now_unix) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return Instant::now();
+    };
+    Instant::now() + Duration::from_secs(not_after_unix_secs.saturating_sub(now_unix.as_secs()))
 }
 
 impl RedpillHttpProvider {
@@ -205,26 +233,6 @@ impl RedpillHttpProvider {
             .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
             .lookup_for_request(route, request, "RedPill session")?
             .clone();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| ProviderError::Adapter(e.to_string()))?
-            .as_secs();
-        let valid_until = state
-            .session
-            .get("expires_at")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let key_until = state
-            .gateway_report
-            .pointer("/attestation/workload_keyset/not_after")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if now >= valid_until || now >= key_until {
-            return Err(ProviderError::key_rotation(
-                &route.route_id,
-                "RedPill session or gateway keyset expired",
-            ));
-        }
         if let Some(not_after) = cache_not_after(&state.session, state.gpu_attestation.as_ref()) {
             self.session_cache
                 .lock()
@@ -420,6 +428,7 @@ impl ProviderAdapter for RedpillHttpProvider {
             "gpu_attestation": gpu_attestation
         });
         let serialized = serde_json::to_vec(&capture)?;
+        let valid_until = Some(state_valid_until(&session, &report));
         let state = SessionState {
             tls,
             session_id,
@@ -430,7 +439,12 @@ impl ProviderAdapter for RedpillHttpProvider {
         self.state
             .lock()
             .map_err(|_| ProviderError::Adapter("RedPill state lock poisoned".into()))?
-            .insert(&route.route_id, &sha256_digest(&serialized), state);
+            .insert(
+                &route.route_id,
+                &sha256_digest(&serialized),
+                valid_until,
+                state,
+            );
         Ok(serialized)
     }
 
@@ -1040,6 +1054,35 @@ mod tests {
         assert_eq!(jwt_exp("no-claims-segment"), None);
         assert_eq!(jwt_exp("a.%%%.b"), None);
         assert_eq!(jwt_exp("a.b"), None);
+    }
+
+    /// Dispatch stops reusing a session at the earlier deadline, and at once
+    /// when either deadline is missing.
+    #[test]
+    fn stored_state_is_dated_by_the_earlier_session_and_keyset_deadline() {
+        let session = |expires_at: Option<u64>| json!({"expires_at": expires_at});
+        let keyset = |not_after: Option<u64>| json!({"attestation": {"workload_keyset": {"not_after": not_after}}});
+        assert_eq!(
+            state_not_after(&session(Some(2000)), &keyset(Some(1500))),
+            Some(1500)
+        );
+        assert_eq!(
+            state_not_after(&session(Some(1000)), &keyset(Some(1500))),
+            Some(1000)
+        );
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let an_hour_out = now_unix + 3600;
+        assert!(
+            state_valid_until(&session(Some(an_hour_out)), &keyset(Some(an_hour_out)))
+                > Instant::now()
+        );
+        assert!(state_valid_until(&session(Some(1)), &keyset(Some(an_hour_out))) <= Instant::now());
+        assert!(state_valid_until(&session(None), &keyset(Some(an_hour_out))) <= Instant::now());
+        assert!(state_valid_until(&session(Some(an_hour_out)), &keyset(None)) <= Instant::now());
     }
 
     #[test]

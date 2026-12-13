@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fmt::{self, Debug, Display, Formatter};
 use std::pin::Pin;
+use std::time::Instant;
 use x25519_dalek::{EphemeralSecret, PublicKey, StaticSecret};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,7 +509,7 @@ impl ProviderChatRequest {
 /// later fetch overwrote. Oldest entries are evicted once the store is full.
 #[derive(Debug)]
 pub(crate) struct EvidenceStateStore<T> {
-    entries: std::collections::BTreeMap<(String, String), (u64, T)>,
+    entries: std::collections::BTreeMap<(String, String), (u64, Option<Instant>, T)>,
     next_sequence: u64,
 }
 
@@ -522,34 +523,33 @@ impl<T> EvidenceStateStore<T> {
         }
     }
 
-    pub(crate) fn insert(&mut self, route_id: &str, evidence_digest: &str, value: T) {
+    /// `valid_until` bounds the entry independently of its evidence. State a
+    /// provider expires early — a session, a keyset, a batch of one-time
+    /// tokens — is reported as a rotation from that instant on, so no adapter
+    /// has to remember to check. `None` keeps it usable for as long as the
+    /// evidence itself.
+    pub(crate) fn insert(
+        &mut self,
+        route_id: &str,
+        evidence_digest: &str,
+        valid_until: Option<Instant>,
+        value: T,
+    ) {
         let key = (route_id.to_owned(), evidence_digest.to_owned());
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
-        self.entries.insert(key, (sequence, value));
+        self.entries.insert(key, (sequence, valid_until, value));
         while self.entries.len() > Self::MAX_ENTRIES {
             let Some(oldest) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (sequence, _))| *sequence)
+                .min_by_key(|(_, (sequence, _, _))| *sequence)
                 .map(|(key, _)| key.clone())
             else {
                 break;
             };
             self.entries.remove(&oldest);
         }
-    }
-
-    pub(crate) fn get(&self, route_id: &str, evidence_digest: &str) -> Option<&T> {
-        self.entries
-            .get(&(route_id.to_owned(), evidence_digest.to_owned()))
-            .map(|(_, value)| value)
-    }
-
-    pub(crate) fn get_mut(&mut self, route_id: &str, evidence_digest: &str) -> Option<&mut T> {
-        self.entries
-            .get_mut(&(route_id.to_owned(), evidence_digest.to_owned()))
-            .map(|(_, value)| value)
     }
 
     /// Resolves the request's verified-evidence digest to stored state.
@@ -563,14 +563,14 @@ impl<T> EvidenceStateStore<T> {
         state_name: &str,
     ) -> Result<&T> {
         let digest = verified_digest_for_request(route, request)?;
-        self.get(&route.route_id, digest).ok_or_else(|| {
-            ProviderError::key_rotation(
-                route.route_id.clone(),
-                format!(
-                    "no {state_name} captured for the verified evidence digest; refetch evidence"
-                ),
-            )
-        })
+        match self
+            .entries
+            .get(&(route.route_id.clone(), digest.to_owned()))
+        {
+            Some((_, valid_until, value)) if !has_expired(*valid_until) => Ok(value),
+            Some(_) => Err(expired(route, state_name)),
+            None => Err(not_captured(route, state_name)),
+        }
     }
 
     pub(crate) fn lookup_for_request_mut(
@@ -580,15 +580,33 @@ impl<T> EvidenceStateStore<T> {
         state_name: &str,
     ) -> Result<&mut T> {
         let digest = verified_digest_for_request(route, request)?.to_owned();
-        self.get_mut(&route.route_id, &digest).ok_or_else(|| {
-            ProviderError::key_rotation(
-                route.route_id.clone(),
-                format!(
-                    "no {state_name} captured for the verified evidence digest; refetch evidence"
-                ),
-            )
-        })
+        match self.entries.get_mut(&(route.route_id.clone(), digest)) {
+            Some((_, valid_until, _)) if has_expired(*valid_until) => {
+                Err(expired(route, state_name))
+            }
+            Some((_, _, value)) => Ok(value),
+            None => Err(not_captured(route, state_name)),
+        }
     }
+}
+
+fn not_captured(route: &RouteDefinition, state_name: &str) -> ProviderError {
+    ProviderError::key_rotation(
+        route.route_id.clone(),
+        format!("no {state_name} captured for the verified evidence digest; refetch evidence"),
+    )
+}
+
+fn expired(route: &RouteDefinition, state_name: &str) -> ProviderError {
+    ProviderError::key_rotation(
+        route.route_id.clone(),
+        format!("{state_name} expired; refetch evidence"),
+    )
+}
+
+/// `None` never expires; a deadline at or before now already has.
+fn has_expired(valid_until: Option<Instant>) -> bool {
+    valid_until.is_some_and(|deadline| Instant::now() >= deadline)
 }
 
 fn verified_digest_for_request<'a>(
@@ -1257,6 +1275,80 @@ mod tests {
         ResponseIntegrityRequirement, TrustTier,
     };
     use confidential_inference_openai::{ChatCompletionResponse, EmbeddingsResponse};
+    use std::time::Duration;
+
+    /// State a provider dates is a rotation from its deadline on, whichever
+    /// adapter stored it; state nobody dated lasts as long as its evidence.
+    #[test]
+    fn stored_state_is_a_rotation_once_its_deadline_passes() {
+        let route = RouteDefinition {
+            route_id: "test".into(),
+            route_status: RouteLifecycle::Active,
+            provider: "test".into(),
+            provider_model: "model".into(),
+            evidence_family: "test".into(),
+            api_base_url: "https://example.invalid".into(),
+            evidence_endpoint: "https://example.invalid".into(),
+            adapter_version: "test".into(),
+            freshness_class: FreshnessClass::PerRequest,
+            channel_binding_kind: ChannelBindingKind::None,
+            trust_tier: TrustTier::None,
+            request_confidentiality_requirement: BoundDataRequirement::NotRequired,
+            response_confidentiality_requirement: BoundDataRequirement::NotRequired,
+            response_integrity_requirement: ResponseIntegrityRequirement::NotRequired,
+            accepted_gpu_tees: Vec::new(),
+            request_encryption: EncryptionRequirement::NotRequired,
+            response_decryption: EncryptionRequirement::NotRequired,
+            streaming: StreamingSupport::Unsupported,
+            alias_confidence: AliasConfidence::Curated,
+        };
+        let bound = |digest: &str| {
+            ProviderChatRequest::with_confidentiality(
+                serde_json::json!({}),
+                ProviderRequestConfidentiality::Plaintext,
+            )
+            .with_verified_evidence_digest(digest)
+        };
+        let mut store = EvidenceStateStore::new();
+        store.insert("test", "undated", None, "as long as the evidence");
+        store.insert(
+            "test",
+            "dated",
+            Some(Instant::now() + Duration::from_secs(3600)),
+            "still live",
+        );
+        store.insert(
+            "test",
+            "gone",
+            Some(Instant::now() - Duration::from_secs(1)),
+            "too late",
+        );
+
+        let missing = store
+            .lookup_for_request(&route, &bound("unknown"), "test state")
+            .expect_err("nothing was captured for this digest");
+        assert!(missing.is_key_rotation());
+        assert!(missing.to_string().contains("no test state captured"));
+
+        let expired = store
+            .lookup_for_request(&route, &bound("gone"), "test state")
+            .expect_err("the deadline has passed");
+        assert!(expired.is_key_rotation());
+        assert!(expired.to_string().contains("test state expired"));
+
+        assert_eq!(
+            store
+                .lookup_for_request(&route, &bound("undated"), "test state")
+                .unwrap(),
+            &"as long as the evidence"
+        );
+        assert_eq!(
+            store
+                .lookup_for_request_mut(&route, &bound("dated"), "test state")
+                .unwrap(),
+            &mut "still live"
+        );
+    }
 
     #[tokio::test]
     async fn default_chat_stream_keeps_sdk_encrypted_routes_fail_closed() {

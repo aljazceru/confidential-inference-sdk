@@ -337,6 +337,7 @@ impl ProviderAdapter for ChutesHttpProvider {
             .insert(
                 &route.route_id,
                 &sha256_digest(&serialized),
+                None,
                 AttestedChutesInstance {
                     chute_id,
                     instance_id: instance.instance_id,
