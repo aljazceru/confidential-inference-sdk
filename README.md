@@ -26,9 +26,10 @@ integrations. The Tinfoil, RedPill, and NEAR adapters connect through a TLS
 layer pinned to the leaf SPKI bound into the verified quote: an SPKI mismatch
 fails the TLS handshake before any request bytes are sent. Chutes invocations
 are encrypted for the selected attested instance and consume one-use
-invocation nonces; PPQ requests are EHBP-encrypted to the HPKE key bound into
-the verified quote. Privatemode support covers verification of Contrast
-deployment evidence rather than a turn-key HTTP adapter.
+invocation nonces, discovered per chute for the lifetime Chutes declares and
+kept apart from the attested instance; PPQ requests are EHBP-encrypted to the
+HPKE key bound into the verified quote. Privatemode support covers verification
+of Contrast deployment evidence rather than a turn-key HTTP adapter.
 
 Provider support does not make an arbitrary deployment trusted. Production
 routes still require provider-issued signed metadata and reference values, the

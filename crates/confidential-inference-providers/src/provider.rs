@@ -556,6 +556,7 @@ impl<T> EvidenceStateStore<T> {
     /// A missing digest means the SDK dispatched without a verified evidence
     /// binding (fail closed, compatibility); an unknown digest means the
     /// verified evidence is stale or unknown to this adapter (key rotation).
+    /// Values are taken out by the adapter that owns them, never here.
     pub(crate) fn lookup_for_request(
         &self,
         route: &RouteDefinition,
@@ -569,22 +570,6 @@ impl<T> EvidenceStateStore<T> {
         {
             Some((_, valid_until, value)) if !has_expired(*valid_until) => Ok(value),
             Some(_) => Err(expired(route, state_name)),
-            None => Err(not_captured(route, state_name)),
-        }
-    }
-
-    pub(crate) fn lookup_for_request_mut(
-        &mut self,
-        route: &RouteDefinition,
-        request: &ProviderChatRequest,
-        state_name: &str,
-    ) -> Result<&mut T> {
-        let digest = verified_digest_for_request(route, request)?.to_owned();
-        match self.entries.get_mut(&(route.route_id.clone(), digest)) {
-            Some((_, valid_until, _)) if has_expired(*valid_until) => {
-                Err(expired(route, state_name))
-            }
-            Some((_, _, value)) => Ok(value),
             None => Err(not_captured(route, state_name)),
         }
     }
@@ -1344,9 +1329,9 @@ mod tests {
         );
         assert_eq!(
             store
-                .lookup_for_request_mut(&route, &bound("dated"), "test state")
+                .lookup_for_request(&route, &bound("dated"), "test state")
                 .unwrap(),
-            &mut "still live"
+            &"still live"
         );
     }
 

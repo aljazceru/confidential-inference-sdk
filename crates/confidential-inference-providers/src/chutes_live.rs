@@ -18,13 +18,15 @@ use ml_kem::{
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-use crate::http::{checked_response_bytes, https_or_test_loopback};
+use crate::http::{checked_response_bytes, checked_stream_response, https_or_test_loopback};
 use crate::nvidia::NvidiaNrasRemoteClient;
 use crate::provider::EvidenceStateStore;
 use crate::tls::{reqwest_client_builder, CONNECT_TIMEOUT, FETCH_REQUEST_TIMEOUT, READ_TIMEOUT};
@@ -44,6 +46,12 @@ const E2EE_STREAM_INFO: &[u8] = b"e2e-stream-v1";
 /// Cap on one outer SSE event line: the envelope comes from the relay and a
 /// legitimate sealed frame carries one small OpenAI SSE line.
 const STREAM_LINE_MAX_BYTES: usize = 1024 * 1024;
+/// Chutes dates its invocation tokens in the discovery response. Assumed when
+/// it does not: the lifetime Chutes' own clients fall back to.
+const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(55);
+/// A batch stops being used this long before its declared deadline, so a
+/// token is never sent in the moment it stops being valid.
+const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct ChutesApiKey(Zeroizing<String>);
@@ -64,12 +72,117 @@ impl fmt::Debug for ChutesApiKey {
     }
 }
 
+/// What an attestation bound: one instance and the key requests are sealed
+/// to. The tokens used to invoke it are not part of this — a new key is a new
+/// attestation, a new token is not.
 #[derive(Clone, Debug)]
 struct AttestedChutesInstance {
     chute_id: String,
     instance_id: String,
     e2e_public_key_base64: String,
-    invocation_nonces: VecDeque<String>,
+}
+
+/// A one-time token, and the batch it was taken from.
+#[derive(Clone, Debug)]
+struct InvocationToken {
+    nonce: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DiscoveredInstance {
+    instance_id: String,
+    e2e_pubkey: String,
+    #[serde(default)]
+    nonces: VecDeque<String>,
+}
+
+impl DiscoveredInstance {
+    fn is_usable(&self) -> bool {
+        !self.instance_id.trim().is_empty()
+            && !self.nonces.is_empty()
+            && STANDARD
+                .decode(&self.e2e_pubkey)
+                .is_ok_and(|key| key.len() == ML_KEM_768_PUBLIC_KEY_BYTES)
+    }
+}
+
+/// One `/e2e/instances` call kept whole: every instance it listed, with the
+/// tokens issued for each, usable until the provider's declared deadline.
+#[derive(Clone, Debug)]
+struct DiscoveryBatch {
+    instances: Vec<DiscoveredInstance>,
+    /// Anchored when the call was made, never extended by how long it took.
+    expires_at: Instant,
+    /// Tells a token refused from an older batch apart from a newer one.
+    generation: u64,
+}
+
+impl DiscoveryBatch {
+    fn is_live(&self) -> bool {
+        Instant::now() < self.expires_at
+    }
+
+    /// Consumes one token for exactly this instance and key. `None` once the
+    /// batch has expired, the instance is no longer listed, or its key changed.
+    fn take_token(&mut self, attested: &AttestedChutesInstance) -> Option<InvocationToken> {
+        if !self.is_live() {
+            return None;
+        }
+        let instance = self.instances.iter_mut().find(|instance| {
+            instance.instance_id == attested.instance_id
+                && instance.e2e_pubkey == attested.e2e_public_key_base64
+        })?;
+        instance.nonces.pop_front().map(|nonce| InvocationToken {
+            nonce,
+            generation: self.generation,
+        })
+    }
+
+    fn first_usable(&self) -> Option<&DiscoveredInstance> {
+        self.instances.iter().find(|instance| instance.is_usable())
+    }
+}
+
+/// One batch per chute, refreshed one request at a time: the chute's lock is
+/// held across the call, so requests that meet an expired batch wait for a
+/// single discovery instead of each making one against the provider's limit.
+#[derive(Debug, Default)]
+struct DiscoveryCache {
+    batches: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<DiscoveryBatch>>>>>,
+    next_generation: AtomicU64,
+}
+
+impl DiscoveryCache {
+    fn cell(&self, route_id: &str) -> Result<Arc<tokio::sync::Mutex<Option<DiscoveryBatch>>>> {
+        Ok(self
+            .batches
+            .lock()
+            .map_err(|_| ProviderError::Adapter("Chutes discovery cache lock is poisoned".into()))?
+            .entry(route_id.to_owned())
+            .or_default()
+            .clone())
+    }
+
+    /// Ends the batch a refused token came from, unless a newer batch has
+    /// replaced it in the meantime.
+    async fn expire(&self, route_id: &str, generation: u64) {
+        let cell = self
+            .batches
+            .lock()
+            .map_err(|_| ProviderError::Adapter("Chutes discovery cache lock is poisoned".into()))
+            .ok()
+            .and_then(|batches| batches.get(route_id).cloned());
+        let Some(cell) = cell else {
+            return;
+        };
+        let mut cached = cell.lock().await;
+        if let Some(batch) = cached.as_mut() {
+            if batch.generation == generation {
+                batch.expires_at = Instant::now();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +193,10 @@ pub struct ChutesHttpProvider {
     client: reqwest::Client,
     nras_client: Option<NvidiaNrasRemoteClient>,
     attested_instances: Arc<Mutex<EvidenceStateStore<AttestedChutesInstance>>>,
+    discoveries: Arc<DiscoveryCache>,
+    /// Model → chute by route id: Chutes does not change it for a name, so it
+    /// is resolved again only when a discovery finds the chute gone.
+    chute_ids: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl ChutesHttpProvider {
@@ -116,6 +233,8 @@ impl ChutesHttpProvider {
             client,
             nras_client,
             attested_instances: Arc::new(Mutex::new(EvidenceStateStore::new())),
+            discoveries: Arc::new(DiscoveryCache::default()),
+            chute_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -146,17 +265,53 @@ impl ChutesHttpProvider {
             })
     }
 
-    async fn discover_instance(
+    /// The chute behind a model name, resolved once per route.
+    async fn chute_id(&self, route: &RouteDefinition) -> Result<String> {
+        let known = self
+            .chute_ids
+            .lock()
+            .map_err(|_| ProviderError::Adapter("Chutes model map lock is poisoned".into()))?
+            .get(&route.route_id)
+            .cloned();
+        if let Some(chute_id) = known {
+            return Ok(chute_id);
+        }
+        let chute_id = self.resolve_chute_id(route).await?;
+        self.chute_ids
+            .lock()
+            .map_err(|_| ProviderError::Adapter("Chutes model map lock is poisoned".into()))?
+            .insert(route.route_id.clone(), chute_id.clone());
+        Ok(chute_id)
+    }
+
+    /// The chute's live batch, discovered again when it has expired or was
+    /// never made. One request refreshes it; the others wait for its result.
+    async fn discovery_batch(
         &self,
         route: &RouteDefinition,
         chute_id: &str,
-    ) -> Result<ChutesDiscoveredInstance> {
+    ) -> Result<DiscoveryBatch> {
+        let cell = self.discoveries.cell(&route.route_id)?;
+        let mut cached = cell.lock().await;
+        if let Some(live) = cached.as_ref().filter(|batch| batch.is_live()) {
+            return Ok(live.clone());
+        }
+        let fresh = self.discover(route, chute_id).await?;
+        *cached = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    /// One `/e2e/instances` call, kept whole. Chutes dates the tokens it
+    /// returns; the deadline is anchored when the call was made and shortened
+    /// by a margin, so a token is never sent as it stops being valid.
+    async fn discover(&self, route: &RouteDefinition, chute_id: &str) -> Result<DiscoveryBatch> {
         let control_base = control_api_base(&route.evidence_endpoint)?;
         let url = format!(
             "{}/e2e/instances/{}",
             control_base.trim_end_matches('/'),
             chute_id
         );
+        let started_at = Instant::now();
         let response = self
             .authorize(self.client.get(url).timeout(FETCH_REQUEST_TIMEOUT))
             .send()
@@ -164,27 +319,31 @@ impl ChutesHttpProvider {
             .map_err(|error| ProviderError::Http(error.to_string()))?;
         // A chute with no running instance answers 404 here. That is the
         // same factual state as an empty instance list below — nothing to
-        // attest — not a provider fault, so it reads as `Unavailable`.
+        // attest — not a provider fault, so it reads as `Unavailable`. The
+        // name may since have moved to another chute, so it is resolved anew.
         if response.status() == reqwest::StatusCode::NOT_FOUND {
+            self.chute_ids
+                .lock()
+                .map_err(|_| ProviderError::Adapter("Chutes model map lock is poisoned".into()))?
+                .remove(&route.route_id);
             return Err(ProviderError::Unavailable(format!(
                 "Chutes has no active instance for chute {chute_id}"
             )));
         }
         let body = checked_response_bytes(response, "Chutes E2EE instance discovery").await?;
         let discovery: ChutesInstanceDiscovery = serde_json::from_slice(&body)?;
-        discovery
-            .instances
-            .into_iter()
-            .find(|instance| {
-                !instance.instance_id.trim().is_empty()
-                    && !instance.nonces.is_empty()
-                    && STANDARD
-                        .decode(&instance.e2e_pubkey)
-                        .is_ok_and(|key| key.len() == ML_KEM_768_PUBLIC_KEY_BYTES)
-            })
-            .ok_or_else(|| {
-                ProviderError::Unavailable("Chutes has no active ML-KEM-768 E2EE instance".into())
-            })
+        let lifetime = discovery
+            .nonce_expires_in
+            .filter(|seconds| *seconds > 0)
+            .map_or(DEFAULT_TOKEN_LIFETIME, Duration::from_secs);
+        Ok(DiscoveryBatch {
+            instances: discovery.instances,
+            expires_at: started_at + lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN.min(lifetime / 2)),
+            generation: self
+                .discoveries
+                .next_generation
+                .fetch_add(1, Ordering::Relaxed),
+        })
     }
 
     async fn fetch_instance_evidence(
@@ -254,24 +413,112 @@ impl ChutesHttpProvider {
         }
     }
 
-    fn take_attested_invocation(
+    /// A live token for exactly the attested instance — same id, same key —
+    /// taken from the stored batch, never from a copy. An expired or absent
+    /// batch is replaced first by a discovery call, which attests nothing. An
+    /// instance no longer listed with the same key is a rotation; only then
+    /// does the client attest again.
+    async fn take_attested_invocation(
         &self,
         route: &RouteDefinition,
         request: &ProviderChatRequest,
-    ) -> Result<(AttestedChutesInstance, String)> {
-        let mut instances = self.attested_instances.lock().map_err(|_| {
-            ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
-        })?;
-        let instance =
-            instances.lookup_for_request_mut(route, request, "Chutes attested instance")?;
-        let nonce = instance.invocation_nonces.pop_front().ok_or_else(|| {
+    ) -> Result<(AttestedChutesInstance, InvocationToken)> {
+        let attested = self
+            .attested_instances
+            .lock()
+            .map_err(|_| {
+                ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
+            })?
+            .lookup_for_request(route, request, "Chutes attested instance")?
+            .clone();
+        let cell = self.discoveries.cell(&route.route_id)?;
+        let mut cached = cell.lock().await;
+        if let Some(token) = cached
+            .as_mut()
+            .and_then(|batch| batch.take_token(&attested))
+        {
+            return Ok((attested, token));
+        }
+        drop(cached);
+        self.discovery_batch(route, &attested.chute_id).await?;
+        let token = {
+            let mut cached = cell.lock().await;
+            cached
+                .as_mut()
+                .and_then(|batch| batch.take_token(&attested))
+        };
+        token.map(|token| (attested, token)).ok_or_else(|| {
             ProviderError::key_rotation(
                 route.route_id.clone(),
-                "attested Chutes instance has no unused invocation nonces",
+                "attested Chutes instance is no longer listed with the same key; refetch evidence",
             )
-        })?;
-        Ok((instance.clone(), nonce))
+        })
     }
+
+    /// Seals `body` to the attested instance and relays it to `/e2e/invoke`
+    /// with one token. Returns the relay's answer and the key its response is
+    /// sealed to.
+    async fn invoke(
+        &self,
+        route: &RouteDefinition,
+        attested: &AttestedChutesInstance,
+        token: &InvocationToken,
+        stream: bool,
+        body: Value,
+    ) -> Result<(reqwest::Response, <MlKem768 as Kem>::DecapsulationKey)> {
+        let encrypted = encrypt_request(&attested.e2e_public_key_base64, &body)?;
+        let control_base = control_api_base(&route.evidence_endpoint)?;
+        let response = self
+            .authorize(
+                self.client
+                    .post(format!("{}/e2e/invoke", control_base.trim_end_matches('/')))
+                    .header("X-Chute-Id", &attested.chute_id)
+                    .header("X-Instance-Id", &attested.instance_id)
+                    .header("X-E2E-Nonce", &token.nonce)
+                    .header("X-E2E-Stream", if stream { "true" } else { "false" })
+                    .header("X-E2E-Path", "/v1/chat/completions")
+                    .header("Content-Type", "application/octet-stream")
+                    .body(encrypted.blob),
+            )
+            .send()
+            .await
+            .map_err(|error| ProviderError::Http(error.to_string()))?;
+        Ok((response, encrypted.response_decapsulation_key))
+    }
+
+    /// The relay checks a token before it forwards anything, so one it refuses
+    /// cost the instance no work. Such a refusal ends the batch the token came
+    /// from — only that batch — and is reported as a rotation.
+    async fn refused_token<T>(
+        &self,
+        route: &RouteDefinition,
+        token: &InvocationToken,
+        outcome: Result<T>,
+    ) -> Result<T> {
+        match outcome {
+            Err(ProviderError::HttpStatus {
+                status,
+                ref message,
+            }) if token_refused(status, message) => {
+                self.discoveries
+                    .expire(&route.route_id, token.generation)
+                    .await;
+                Err(ProviderError::key_rotation(
+                    route.route_id.clone(),
+                    "Chutes refused the invocation token; its batch is discarded",
+                ))
+            }
+            other => other,
+        }
+    }
+}
+
+/// Whether a non-success `/e2e/invoke` status is the relay refusing the
+/// token: the instance is gone (404, 410), or a 403 that names the token.
+/// Chutes also answers 403 for a key that may not use the instance; that is
+/// not a rotation and is passed on as it is, as Chutes' own proxy does.
+fn token_refused(status: u16, message: &str) -> bool {
+    matches!(status, 404 | 410) || (status == 403 && message.to_ascii_lowercase().contains("nonce"))
 }
 
 #[async_trait]
@@ -296,8 +543,15 @@ impl ProviderAdapter for ChutesHttpProvider {
             )
         })?;
         validate_nonce(request_nonce, "Chutes evidence nonce")?;
-        let chute_id = self.resolve_chute_id(route).await?;
-        let instance = self.discover_instance(route, &chute_id).await?;
+        let chute_id = self.chute_id(route).await?;
+        let instance = self
+            .discovery_batch(route, &chute_id)
+            .await?
+            .first_usable()
+            .ok_or_else(|| {
+                ProviderError::Unavailable("Chutes has no active ML-KEM-768 E2EE instance".into())
+            })?
+            .clone();
         let evidence = self
             .fetch_instance_evidence(route, &instance.instance_id, request_nonce)
             .await?;
@@ -342,7 +596,6 @@ impl ProviderAdapter for ChutesHttpProvider {
                     chute_id,
                     instance_id: instance.instance_id,
                     e2e_public_key_base64: instance.e2e_pubkey,
-                    invocation_nonces: instance.nonces.into(),
                 },
             );
         Ok(serialized)
@@ -359,26 +612,18 @@ impl ProviderAdapter for ChutesHttpProvider {
                 "Chutes live chat requires adapter-managed E2EE".into(),
             ));
         }
-        let (instance, invocation_nonce) = self.take_attested_invocation(route, &request)?;
-        let encrypted = encrypt_request(&instance.e2e_public_key_base64, request.body())?;
-        let control_base = control_api_base(&route.evidence_endpoint)?;
-        let response = self
-            .authorize(
-                self.client
-                    .post(format!("{}/e2e/invoke", control_base.trim_end_matches('/')))
-                    .header("X-Chute-Id", &instance.chute_id)
-                    .header("X-Instance-Id", &instance.instance_id)
-                    .header("X-E2E-Nonce", invocation_nonce)
-                    .header("X-E2E-Stream", "false")
-                    .header("X-E2E-Path", "/v1/chat/completions")
-                    .header("Content-Type", "application/octet-stream")
-                    .body(encrypted.blob),
+        let (attested, token) = self.take_attested_invocation(route, &request).await?;
+        let (response, decapsulation_key) = self
+            .invoke(route, &attested, &token, false, request.body().clone())
+            .await?;
+        let body = self
+            .refused_token(
+                route,
+                &token,
+                checked_response_bytes(response, "Chutes E2EE invocation").await,
             )
-            .send()
-            .await
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
-        let body = checked_response_bytes(response, "Chutes E2EE invocation").await?;
-        let plaintext = decrypt_response(&body, &encrypted.response_decapsulation_key)?;
+            .await?;
+        let plaintext = decrypt_response(&body, &decapsulation_key)?;
         serde_json::from_slice(&plaintext).map_err(Into::into)
     }
 
@@ -399,31 +644,19 @@ impl ProviderAdapter for ChutesHttpProvider {
                 "Chutes live chat requires adapter-managed E2EE".into(),
             ));
         }
-        let (instance, invocation_nonce) = self.take_attested_invocation(route, &request)?;
+        let (attested, token) = self.take_attested_invocation(route, &request).await?;
         let mut body = request.body().clone();
         body["stream"] = Value::Bool(true);
-        let encrypted = encrypt_request(&instance.e2e_public_key_base64, &body)?;
-        let control_base = control_api_base(&route.evidence_endpoint)?;
+        let (response, decapsulation_key) =
+            self.invoke(route, &attested, &token, true, body).await?;
         let response = self
-            .authorize(
-                self.client
-                    .post(format!("{}/e2e/invoke", control_base.trim_end_matches('/')))
-                    .header("X-Chute-Id", &instance.chute_id)
-                    .header("X-Instance-Id", &instance.instance_id)
-                    .header("X-E2E-Nonce", invocation_nonce)
-                    .header("X-E2E-Stream", "true")
-                    .header("X-E2E-Path", "/v1/chat/completions")
-                    .header("Content-Type", "application/octet-stream")
-                    .body(encrypted.blob),
+            .refused_token(
+                route,
+                &token,
+                checked_stream_response(response, "Chutes E2EE stream").await,
             )
-            .send()
-            .await
-            .map_err(|error| ProviderError::Http(error.to_string()))?;
-        let response = crate::http::checked_stream_response(response, "Chutes E2EE stream").await?;
-        Ok(chutes_stream(
-            response,
-            encrypted.response_decapsulation_key,
-        ))
+            .await?;
+        Ok(chutes_stream(response, decapsulation_key))
     }
 }
 
@@ -817,14 +1050,9 @@ struct ChutesModel {
 
 #[derive(Debug, Deserialize)]
 struct ChutesInstanceDiscovery {
-    instances: Vec<ChutesDiscoveredInstance>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct ChutesDiscoveredInstance {
-    instance_id: String,
-    e2e_pubkey: String,
-    nonces: Vec<String>,
+    instances: Vec<DiscoveredInstance>,
+    /// Seconds until the listed tokens expire, as Chutes declares them.
+    nonce_expires_in: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1124,5 +1352,730 @@ mod stream_tests {
         assert_eq!(ok, vec!["data: {\"id\":\"c1\"}\n\n".to_string()]);
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("without a sealed [DONE]"), "{errors:?}");
+    }
+}
+
+/// Chutes' relay as its documentation describes it: a discovery that lists
+/// instances with dated one-time tokens, an evidence document per instance,
+/// and an invoke that checks the token before it forwards anything.
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use crate::{EncryptionRequirement, RouteLifecycle, StreamingSupport};
+    use confidential_inference_attestation::{
+        AliasConfidence, BoundDataRequirement, ChannelBindingKind, FreshnessClass,
+        ResponseIntegrityRequirement, TrustTier,
+    };
+    use futures_util::StreamExt;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    const CHAT: &str = r#"{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+    const CHUNK: &str = r#"{"id":"c","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":null}]}"#;
+    /// What Chutes answers a token it will not forward.
+    const EXPIRED_TOKEN: &str = r#"{"detail":"Invalid, expired, or already-used nonce"}"#;
+    const NO_ACCESS: &str = r#"{"detail":"You do not have access to this instance"}"#;
+    /// Two-second tokens are usable for a second and a half: long enough for
+    /// a test to use one, short enough to wait out.
+    const SHORT: u64 = 2;
+    const LONG: u64 = 600;
+    const WAIT_OUT: Duration = Duration::from_millis(1700);
+
+    /// What one discovery answers: instances by id and key, each with that
+    /// many tokens, and the token lifetime Chutes declares for them.
+    enum Listing {
+        Dated(Vec<(&'static str, &'static str, usize)>, u64),
+        Gone,
+    }
+
+    /// What one invoke answers.
+    enum Answer {
+        /// The relay refusing the token, before anything is forwarded.
+        Refused(u16, &'static str),
+        /// A chat completion sealed to the request's response key.
+        Chat,
+        /// A sealed stream carrying these OpenAI lines, then a sealed end.
+        Stream(&'static [&'static str]),
+    }
+
+    struct Relay {
+        listings: Mutex<VecDeque<Listing>>,
+        answers: Mutex<VecDeque<Answer>>,
+        discovery_delay: Option<Duration>,
+        requests: Mutex<Vec<String>>,
+        tokens_used: Mutex<Vec<String>>,
+        /// The key behind instance `i-1`.
+        server: <MlKem768 as Kem>::DecapsulationKey,
+        instance_key: String,
+        /// A second, valid key nobody in the test holds the secret half of.
+        other_key: String,
+        issued: AtomicUsize,
+    }
+
+    impl Relay {
+        fn new(
+            listings: Vec<Listing>,
+            answers: Vec<Answer>,
+            discovery_delay: Option<Duration>,
+        ) -> Self {
+            let (server, instance) = MlKem768::generate_keypair();
+            let (_, other) = MlKem768::generate_keypair();
+            Self {
+                listings: Mutex::new(listings.into()),
+                answers: Mutex::new(answers.into()),
+                discovery_delay,
+                requests: Mutex::new(Vec::new()),
+                tokens_used: Mutex::new(Vec::new()),
+                server,
+                instance_key: STANDARD.encode(instance.to_bytes()),
+                other_key: STANDARD.encode(other.to_bytes()),
+                issued: AtomicUsize::new(0),
+            }
+        }
+
+        fn count(&self, prefix: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.starts_with(prefix))
+                .count()
+        }
+
+        fn tokens_used(&self) -> Vec<String> {
+            self.tokens_used.lock().unwrap().clone()
+        }
+
+        async fn answer(
+            &self,
+            method: &str,
+            path: &str,
+            headers: &BTreeMap<String, String>,
+            body: &[u8],
+        ) -> (u16, &'static str, Vec<u8>) {
+            match (method, path) {
+                ("GET", "/v1/models") => (
+                    200,
+                    "application/json",
+                    br#"{"data":[{"id":"m","chute_id":"chute-1"}]}"#.to_vec(),
+                ),
+                ("GET", "/e2e/instances/chute-1") => {
+                    if let Some(delay) = self.discovery_delay {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let listing = self.listings.lock().unwrap().pop_front();
+                    match listing {
+                        Some(Listing::Dated(instances, nonce_expires_in)) => {
+                            let listed: Vec<Value> = instances
+                                .iter()
+                                .map(|(id, key, tokens)| {
+                                    let key = match *key {
+                                        "instance" => &self.instance_key,
+                                        "other" => &self.other_key,
+                                        _ => unreachable!("test key"),
+                                    };
+                                    let nonces: Vec<String> = (0..*tokens)
+                                        .map(|_| {
+                                            format!(
+                                                "token-{}",
+                                                self.issued.fetch_add(1, Ordering::SeqCst)
+                                            )
+                                        })
+                                        .collect();
+                                    serde_json::json!({
+                                        "instance_id": id, "e2e_pubkey": key, "nonces": nonces,
+                                    })
+                                })
+                                .collect();
+                            let body = serde_json::json!({
+                                "instances": listed,
+                                "nonce_expires_in": nonce_expires_in,
+                            });
+                            (200, "application/json", body.to_string().into_bytes())
+                        }
+                        Some(Listing::Gone) => (
+                            404,
+                            "application/json",
+                            br#"{"detail":"not found"}"#.to_vec(),
+                        ),
+                        None => (
+                            500,
+                            "application/json",
+                            br#"{"detail":"no discovery scripted"}"#.to_vec(),
+                        ),
+                    }
+                }
+                ("GET", path) if path.starts_with("/instances/") && path.ends_with("/evidence") => {
+                    let id = path
+                        .trim_start_matches("/instances/")
+                        .trim_end_matches("/evidence");
+                    let body = serde_json::json!({
+                        "quote": "cXVvdGU=", "gpu_evidence": [], "certificate": "Y2VydA==",
+                        "instance_id": id,
+                    });
+                    (200, "application/json", body.to_string().into_bytes())
+                }
+                ("POST", "/e2e/invoke") => {
+                    self.tokens_used
+                        .lock()
+                        .unwrap()
+                        .push(headers.get("x-e2e-nonce").cloned().unwrap_or_default());
+                    let answer = self.answers.lock().unwrap().pop_front();
+                    match answer {
+                        Some(Answer::Refused(status, body)) => {
+                            (status, "application/json", body.as_bytes().to_vec())
+                        }
+                        Some(Answer::Chat) => {
+                            let response_key = open(&self.server, body);
+                            (
+                                200,
+                                "application/octet-stream",
+                                seal_to(
+                                    &response_key,
+                                    E2EE_RESPONSE_INFO,
+                                    &gzip(CHAT.as_bytes()).unwrap(),
+                                ),
+                            )
+                        }
+                        Some(Answer::Stream(lines)) => {
+                            let response_key = open(&self.server, body);
+                            let (ciphertext, shared) = response_key.encapsulate();
+                            let ciphertext_bytes: &[u8] = ciphertext.as_ref();
+                            let stream_key =
+                                derive_key(shared.as_ref(), ciphertext_bytes, E2EE_STREAM_INFO)
+                                    .unwrap();
+                            let init = serde_json::json!({
+                                "e2e_init": STANDARD.encode(ciphertext_bytes),
+                            })
+                            .to_string();
+                            let mut body = format!("data: {init}\n\n");
+                            for line in lines {
+                                body.push_str(&format!(
+                                    "data: {}\n\n",
+                                    frame(&stream_key, &format!("data: {line}"))
+                                ));
+                            }
+                            body.push_str(&format!(
+                                "data: {}\n\n",
+                                frame(&stream_key, "data: [DONE]")
+                            ));
+                            (200, "text/event-stream", body.into_bytes())
+                        }
+                        None => (
+                            500,
+                            "application/json",
+                            br#"{"detail":"no invoke scripted"}"#.to_vec(),
+                        ),
+                    }
+                }
+                _ => (
+                    404,
+                    "application/json",
+                    br#"{"detail":"unexpected request"}"#.to_vec(),
+                ),
+            }
+        }
+    }
+
+    /// Opens a sealed request the way the instance does, and returns the key
+    /// its response is to be sealed to.
+    fn open(
+        server: &<MlKem768 as Kem>::DecapsulationKey,
+        blob: &[u8],
+    ) -> <MlKem768 as Kem>::EncapsulationKey {
+        let (ciphertext, rest) = blob.split_at(ML_KEM_768_CIPHERTEXT_BYTES);
+        let (nonce, sealed) = rest.split_at(CHACHA_NONCE_BYTES);
+        let shared = server.decapsulate(ciphertext.try_into().expect("ciphertext size"));
+        let key = derive_key(shared.as_ref(), ciphertext, E2EE_REQUEST_INFO).unwrap();
+        let compressed = ChaCha20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .decrypt(nonce.try_into().unwrap(), sealed)
+            .expect("request authentication");
+        let request: Value = serde_json::from_slice(&gunzip_bounded(&compressed).unwrap()).unwrap();
+        <MlKem768 as Kem>::EncapsulationKey::new_from_slice(
+            &STANDARD
+                .decode(request["e2e_response_pk"].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// Seals `plaintext` to a response key the way the instance does.
+    fn seal_to(
+        response_key: &<MlKem768 as Kem>::EncapsulationKey,
+        info: &[u8],
+        plaintext: &[u8],
+    ) -> Vec<u8> {
+        let (ciphertext, shared) = response_key.encapsulate();
+        let ciphertext_bytes: &[u8] = ciphertext.as_ref();
+        let key = derive_key(shared.as_ref(), ciphertext_bytes, info).unwrap();
+        let mut nonce = [0_u8; CHACHA_NONCE_BYTES];
+        getrandom::fill(&mut nonce).expect("OS randomness");
+        let sealed = ChaCha20Poly1305::new_from_slice(&key)
+            .unwrap()
+            .encrypt((&nonce).into(), plaintext)
+            .expect("sealing");
+        let mut blob = ciphertext_bytes.to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&sealed);
+        blob
+    }
+
+    /// One sealed stream frame carrying `plaintext`.
+    fn frame(key: &[u8; 32], plaintext: &str) -> String {
+        let mut nonce = [0_u8; CHACHA_NONCE_BYTES];
+        getrandom::fill(&mut nonce).expect("OS randomness");
+        let sealed = ChaCha20Poly1305::new_from_slice(key)
+            .unwrap()
+            .encrypt((&nonce).into(), plaintext.as_bytes())
+            .expect("frame sealing");
+        let mut raw = nonce.to_vec();
+        raw.extend_from_slice(&sealed);
+        serde_json::json!({"e2e": STANDARD.encode(raw)}).to_string()
+    }
+
+    async fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, Vec<u8>)> {
+        let mut raw = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let head_end = loop {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "request ended before its headers",
+                ));
+            }
+            raw.extend_from_slice(&buffer[..read]);
+            if let Some(at) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                break at + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&raw[..head_end]).into_owned();
+        let content_length = head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while raw.len() < head_end + content_length {
+            let read = stream.read(&mut buffer).await?;
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buffer[..read]);
+        }
+        Ok((head, raw[head_end..head_end + content_length].to_vec()))
+    }
+
+    fn route(base: &str) -> RouteDefinition {
+        RouteDefinition {
+            route_id: "chutes:m:live".into(),
+            route_status: RouteLifecycle::Active,
+            provider: "chutes".into(),
+            provider_model: "m".into(),
+            evidence_family: "chutes_live_e2ee".into(),
+            api_base_url: format!("{base}/v1"),
+            evidence_endpoint: format!("{base}/instances/i/evidence"),
+            adapter_version: "chutes-live-v1".into(),
+            freshness_class: FreshnessClass::PerSession,
+            channel_binding_kind: ChannelBindingKind::AttestedAppE2ee,
+            trust_tier: TrustTier::AppE2ee,
+            request_confidentiality_requirement: BoundDataRequirement::BoundToAttestedWorkload,
+            response_confidentiality_requirement: BoundDataRequirement::BoundToAttestedWorkload,
+            response_integrity_requirement: ResponseIntegrityRequirement::AnyBound,
+            accepted_gpu_tees: vec![],
+            request_encryption: EncryptionRequirement::Required,
+            response_decryption: EncryptionRequirement::Required,
+            streaming: StreamingSupport::Unsupported,
+            alias_confidence: AliasConfidence::ProviderDeclared,
+        }
+    }
+
+    /// One instance, `i-1`, with the key the relay holds.
+    fn one_instance(tokens: usize, nonce_expires_in: u64) -> Listing {
+        Listing::Dated(vec![("i-1", "instance", tokens)], nonce_expires_in)
+    }
+
+    /// The relay behind the real adapter, loopback HTTP standing in for Chutes.
+    async fn spawn(
+        listings: Vec<Listing>,
+        answers: Vec<Answer>,
+        discovery_delay: Option<Duration>,
+    ) -> (Arc<Relay>, ChutesHttpProvider, RouteDefinition) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let route = route(&base);
+        let relay = Arc::new(Relay::new(listings, answers, discovery_delay));
+        let served = relay.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok((head, body)) = read_request(&mut stream).await else {
+                    continue;
+                };
+                let mut lines = head.lines();
+                let mut request_line = lines.next().unwrap_or_default().split_whitespace();
+                let method = request_line.next().unwrap_or_default().to_owned();
+                let path = request_line
+                    .next()
+                    .unwrap_or_default()
+                    .split('?')
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                let headers: BTreeMap<String, String> = lines
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_owned()))
+                    .collect();
+                served
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push(format!("{method} {path}"));
+                let (status, content_type, payload) =
+                    served.answer(&method, &path, &headers, &body).await;
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&payload).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        let provider = ChutesHttpProvider::with_clients(
+            "chutes",
+            vec![route.clone()],
+            "test-key".to_owned(),
+            reqwest::Client::builder().build().unwrap(),
+            None,
+        );
+        (relay, provider, route)
+    }
+
+    fn evidence_request() -> EvidenceRequest {
+        EvidenceRequest {
+            requested_model: "m".into(),
+            policy_digest: "sha256:test".into(),
+            nonce: Some("00".repeat(32)),
+        }
+    }
+
+    /// What the SDK does with evidence it verified: keeps it, and binds later
+    /// requests to its digest.
+    async fn attest(provider: &ChutesHttpProvider, route: &RouteDefinition) -> Vec<u8> {
+        provider
+            .fetch_evidence(route, &evidence_request())
+            .await
+            .unwrap()
+    }
+
+    fn chat_request(evidence: &[u8]) -> ProviderChatRequest {
+        ProviderChatRequest::adapter_managed_encrypt(serde_json::json!({
+            "model": "m", "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .with_verified_evidence_digest(sha256_digest(evidence))
+    }
+
+    async fn end_stored_batch(cell: &tokio::sync::Mutex<Option<DiscoveryBatch>>) {
+        cell.lock()
+            .await
+            .as_mut()
+            .expect("a stored batch")
+            .expires_at = Instant::now();
+    }
+
+    /// Chutes dates its tokens. Once that date passes the next request
+    /// discovers again — a cheap call — and keeps the attested instance.
+    #[tokio::test]
+    async fn an_expired_batch_is_replaced_by_a_discovery_not_an_attestation() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, SHORT), one_instance(10, LONG)],
+            vec![Answer::Chat, Answer::Chat],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        tokio::time::sleep(WAIT_OUT).await;
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "discovered again once the batch expired"
+        );
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the attested instance was kept"
+        );
+        assert_eq!(relay.count("POST /e2e/invoke"), 2);
+        let tokens = relay.tokens_used();
+        assert_eq!(tokens.len(), 2);
+        assert_ne!(
+            tokens[0], tokens[1],
+            "the second request needed a new token"
+        );
+
+        // A later attestation, as the SDK makes when its evidence ages out,
+        // needs neither the model listing nor a fresh batch.
+        attest(&provider, &route).await;
+        assert_eq!(
+            relay.count("GET /v1/models"),
+            1,
+            "the model listing is downloaded once"
+        );
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "the live batch is reused"
+        );
+        assert_eq!(relay.count("GET /instances/"), 2);
+    }
+
+    /// A token is good for the instance it was attested with. The same id
+    /// under a new key is a new attestation, not a new token.
+    #[tokio::test]
+    async fn an_instance_no_longer_listed_with_the_same_key_is_a_rotation() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, SHORT),
+                Listing::Dated(vec![("i-1", "other", 10)], LONG),
+            ],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        tokio::time::sleep(WAIT_OUT).await;
+
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("the attested instance is gone");
+        assert!(error.is_key_rotation(), "{error}");
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the adapter attests nothing itself"
+        );
+        assert_eq!(
+            relay.count("POST /e2e/invoke"),
+            1,
+            "nothing was sent to a rekeyed instance"
+        );
+    }
+
+    /// The relay checks a token before it forwards anything. Its refusal ends
+    /// the batch and reads as a rotation. A 403 about access is neither.
+    #[tokio::test]
+    async fn a_refused_token_ends_its_batch_and_reads_as_a_rotation() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, LONG), one_instance(10, LONG)],
+            vec![
+                Answer::Refused(403, EXPIRED_TOKEN),
+                Answer::Chat,
+                Answer::Refused(403, NO_ACCESS),
+                Answer::Chat,
+            ],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("the token was refused");
+        assert!(error.is_key_rotation(), "{error}");
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "the refused batch was discarded"
+        );
+
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("access refused");
+        assert!(
+            matches!(error, ProviderError::HttpStatus { status: 403, .. }),
+            "{error}"
+        );
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "a refusal about access leaves the batch alone"
+        );
+    }
+
+    /// A refusal that arrives after the batch was replaced must not end the
+    /// replacement.
+    #[tokio::test]
+    async fn a_late_refusal_leaves_a_newer_batch_alone() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, LONG),
+                one_instance(10, LONG),
+                one_instance(10, LONG),
+            ],
+            vec![],
+            None,
+        )
+        .await;
+        let chute = provider.chute_id(&route).await.unwrap();
+        let cell = provider.discoveries.cell(&route.route_id).unwrap();
+        let first = provider.discovery_batch(&route, &chute).await.unwrap();
+        end_stored_batch(&cell).await;
+        let second = provider.discovery_batch(&route, &chute).await.unwrap();
+        assert_ne!(first.generation, second.generation);
+
+        provider
+            .discoveries
+            .expire(&route.route_id, first.generation)
+            .await;
+        assert!(
+            provider
+                .discovery_batch(&route, &chute)
+                .await
+                .unwrap()
+                .is_live(),
+            "a refusal of an older batch ended the newer one"
+        );
+        assert_eq!(relay.count("GET /e2e/instances/"), 2);
+
+        provider
+            .discoveries
+            .expire(&route.route_id, second.generation)
+            .await;
+        provider.discovery_batch(&route, &chute).await.unwrap();
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            3,
+            "its own refusal ends it"
+        );
+    }
+
+    /// Several requests that meet one expired batch wait for one discovery.
+    #[tokio::test]
+    async fn concurrent_requests_refresh_an_expired_batch_once() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(40, SHORT), one_instance(40, LONG)],
+            (0..9).map(|_| Answer::Chat).collect(),
+            Some(Duration::from_millis(100)),
+        )
+        .await;
+        let evidence = Arc::new(attest(&provider, &route).await);
+        tokio::time::sleep(WAIT_OUT).await;
+
+        let (provider, route) = (Arc::new(provider), Arc::new(route));
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let (provider, route, evidence) = (provider.clone(), route.clone(), evidence.clone());
+            requests.push(tokio::spawn(async move {
+                provider
+                    .chat(&route, chat_request(&evidence))
+                    .await
+                    .map(|_| ())
+            }));
+        }
+        for request in requests {
+            request.await.unwrap().unwrap();
+        }
+
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "one discovery for all of them"
+        );
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "no attestation among them"
+        );
+        // A token is gone from the stored batch once handed out: a request
+        // that comes after the burst cannot be given one of theirs.
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        let tokens = relay.tokens_used();
+        assert_eq!(tokens.len(), 9);
+        for (used, token) in tokens.iter().enumerate() {
+            assert!(!tokens[..used].contains(token), "handed out twice: {token}");
+        }
+    }
+
+    /// The stream takes its token the same way a single response does.
+    #[tokio::test]
+    async fn a_stream_takes_its_token_the_same_way() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, SHORT), one_instance(10, LONG)],
+            vec![Answer::Stream(&[CHUNK])],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        tokio::time::sleep(WAIT_OUT).await;
+
+        let mut stream = provider
+            .chat_stream(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = stream.next().await {
+            events.push(String::from_utf8_lossy(&event.unwrap()).into_owned());
+        }
+
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "the expired batch was replaced first"
+        );
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the attested instance was kept"
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert!(events[0].contains("\"content\":\"ok\""), "{}", events[0]);
+        assert_eq!(events[1], "data: [DONE]\n\n");
+    }
+
+    /// A chute that is gone has the model's name resolved again.
+    #[tokio::test]
+    async fn a_discovery_for_a_gone_chute_has_the_name_resolved_again() {
+        let (relay, provider, route) =
+            spawn(vec![Listing::Gone, one_instance(1, LONG)], vec![], None).await;
+
+        let error = provider
+            .fetch_evidence(&route, &evidence_request())
+            .await
+            .expect_err("no chute to attest");
+        assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
+        attest(&provider, &route).await;
+        assert_eq!(relay.count("GET /v1/models"), 2);
     }
 }
