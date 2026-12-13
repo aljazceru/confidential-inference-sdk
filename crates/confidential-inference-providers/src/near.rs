@@ -186,7 +186,7 @@ impl ProviderAdapter for NearHttpProvider {
         self.attested_tls
             .lock()
             .map_err(|_| ProviderError::Adapter("NEAR TLS state lock is poisoned".into()))?
-            .insert(&route.route_id, &sha256_digest(&serialized), tls_peer);
+            .insert(&route.route_id, &sha256_digest(&serialized), None, tls_peer);
         Ok(serialized)
     }
 

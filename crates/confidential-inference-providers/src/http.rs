@@ -520,6 +520,7 @@ impl ProviderAdapter for TinfoilHttpProvider {
             .insert(
                 &route.route_id,
                 &confidential_inference_attestation::sha256_digest(&serialized),
+                None,
                 tls_peer,
             );
         Ok(serialized)

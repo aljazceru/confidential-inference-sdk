@@ -298,6 +298,7 @@ impl ProviderAdapter for PpqPrivateHttpProvider {
             .insert(
                 &route.route_id,
                 &sha256_digest(&raw),
+                None,
                 Enclave {
                     key: parsed.hpke_public_key,
                     domain: parsed.domain,
@@ -698,6 +699,7 @@ mod tests {
         provider.state.lock().unwrap().insert(
             &route.route_id,
             "verified",
+            None,
             Enclave {
                 key: [1; 32],
                 domain: "example.com".into(),
