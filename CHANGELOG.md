@@ -21,10 +21,16 @@ anchored when the call was made, and a generation — and the attested-instance
 record holds only the instance and its key. A request takes a token for
 exactly that instance and key from the stored batch. An expired batch is
 replaced first by one discovery call, which attests nothing; only an instance
-no longer listed with the same key is reported as a rotation. Discoveries are
-single-flight per chute; a token Chutes refuses (`403` naming the token, 404,
-410) ends the batch it came from and only that batch; and the model listing is
-resolved once per route instead of on every attestation.
+the batch has no token for — no longer listed with the same key, or out of
+tokens — is reported as a rotation. Discoveries are single-flight per chute; a
+token Chutes refuses (404, 410, 426, or a `403` naming the token) ends the
+batch it came from and only that batch, and the rotation says what the relay
+answered; the model listing is resolved once per route instead of on every
+attestation; and a declared token lifetime is capped at two minutes.
+
+Each proof over a batch takes its next usable instance in turn. A pin's three
+captures of a model run seconds apart and now share one discovery, so they
+prove three instances where keeping the first would have proved one.
 
 Trusting an instance's key for the evidence lifetime while refreshing only
 its tokens adds no assumption: requests within that lifetime already went to

@@ -52,6 +52,21 @@ const DEFAULT_TOKEN_LIFETIME: Duration = Duration::from_secs(55);
 /// A batch stops being used this long before its declared deadline, so a
 /// token is never sent in the moment it stops being valid.
 const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(5);
+/// The longest token lifetime taken from a declaration. Two minutes is what
+/// the longest-lived public client keeps one discovery; past that the
+/// declaration is a provider mistake, and unbounded it would overflow the
+/// clock arithmetic.
+const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(120);
+
+/// How long a discovery's tokens are used: what Chutes declares, inside
+/// those bounds.
+fn token_lifetime(declared_expires_in: Option<u64>) -> Duration {
+    declared_expires_in
+        .filter(|seconds| *seconds > 0)
+        .map_or(DEFAULT_TOKEN_LIFETIME, |seconds| {
+            Duration::from_secs(seconds).min(MAX_TOKEN_LIFETIME)
+        })
+}
 
 #[derive(Clone)]
 struct ChutesApiKey(Zeroizing<String>);
@@ -124,7 +139,8 @@ impl DiscoveryBatch {
     }
 
     /// Consumes one token for exactly this instance and key. `None` once the
-    /// batch has expired, the instance is no longer listed, or its key changed.
+    /// batch has expired, the instance is no longer listed, its key changed,
+    /// or it is out of tokens.
     fn take_token(&mut self, attested: &AttestedChutesInstance) -> Option<InvocationToken> {
         if !self.is_live() {
             return None;
@@ -138,10 +154,6 @@ impl DiscoveryBatch {
             generation: self.generation,
         })
     }
-
-    fn first_usable(&self) -> Option<&DiscoveredInstance> {
-        self.instances.iter().find(|instance| instance.is_usable())
-    }
 }
 
 /// One batch per chute, refreshed one request at a time: the chute's lock is
@@ -151,6 +163,8 @@ impl DiscoveryBatch {
 struct DiscoveryCache {
     batches: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<DiscoveryBatch>>>>>,
     next_generation: AtomicU64,
+    /// Counts evidence fetches, to take the instances of one batch in turn.
+    picks: AtomicU64,
 }
 
 impl DiscoveryCache {
@@ -162,6 +176,23 @@ impl DiscoveryCache {
             .entry(route_id.to_owned())
             .or_default()
             .clone())
+    }
+
+    /// The instance the next evidence fetch proves: the batch's usable ones
+    /// taken in turn. One batch serves several proofs — a pin takes three per
+    /// model seconds apart, and a denied or failed one is tried again at
+    /// once — and they must not all land on the first listed.
+    fn next_instance<'a>(&self, batch: &'a DiscoveryBatch) -> Option<&'a DiscoveredInstance> {
+        let usable: Vec<&DiscoveredInstance> = batch
+            .instances
+            .iter()
+            .filter(|instance| instance.is_usable())
+            .collect();
+        if usable.is_empty() {
+            return None;
+        }
+        let pick = self.picks.fetch_add(1, Ordering::Relaxed) as usize % usable.len();
+        usable.get(pick).copied()
     }
 
     /// Ends the batch a refused token came from, unless a newer batch has
@@ -332,10 +363,7 @@ impl ChutesHttpProvider {
         }
         let body = checked_response_bytes(response, "Chutes E2EE instance discovery").await?;
         let discovery: ChutesInstanceDiscovery = serde_json::from_slice(&body)?;
-        let lifetime = discovery
-            .nonce_expires_in
-            .filter(|seconds| *seconds > 0)
-            .map_or(DEFAULT_TOKEN_LIFETIME, Duration::from_secs);
+        let lifetime = token_lifetime(discovery.nonce_expires_in);
         Ok(DiscoveryBatch {
             instances: discovery.instances,
             expires_at: started_at + lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN.min(lifetime / 2)),
@@ -450,7 +478,7 @@ impl ChutesHttpProvider {
         token.map(|token| (attested, token)).ok_or_else(|| {
             ProviderError::key_rotation(
                 route.route_id.clone(),
-                "attested Chutes instance is no longer listed with the same key; refetch evidence",
+                "attested Chutes instance has no invocation nonce left in the current discovery — it is no longer listed with the same key, or its nonces are spent; refetch evidence",
             )
         })
     }
@@ -505,7 +533,10 @@ impl ChutesHttpProvider {
                     .await;
                 Err(ProviderError::key_rotation(
                     route.route_id.clone(),
-                    "Chutes refused the invocation token; its batch is discarded",
+                    format!(
+                        "Chutes refused the invocation nonce ({status}: {message}); \
+                         the discovery it came from is discarded"
+                    ),
                 ))
             }
             other => other,
@@ -514,11 +545,15 @@ impl ChutesHttpProvider {
 }
 
 /// Whether a non-success `/e2e/invoke` status is the relay refusing the
-/// token: the instance is gone (404, 410), or a 403 that names the token.
-/// Chutes also answers 403 for a key that may not use the instance; that is
-/// not a rotation and is passed on as it is, as Chutes' own proxy does.
+/// token: the instance is gone or will not serve this client (404, 410,
+/// 426), or a 403 that names the token. Chutes documents none of these for
+/// invoke; they are what the public attested clients treat as a dead
+/// session. Chutes also answers 403 for a key that may not use the instance;
+/// that is not a rotation and is passed on as it is, as Chutes' own proxy
+/// does.
 fn token_refused(status: u16, message: &str) -> bool {
-    matches!(status, 404 | 410) || (status == 403 && message.to_ascii_lowercase().contains("nonce"))
+    matches!(status, 404 | 410 | 426)
+        || (status == 403 && message.to_ascii_lowercase().contains("nonce"))
 }
 
 #[async_trait]
@@ -545,9 +580,8 @@ impl ProviderAdapter for ChutesHttpProvider {
         validate_nonce(request_nonce, "Chutes evidence nonce")?;
         let chute_id = self.chute_id(route).await?;
         let instance = self
-            .discovery_batch(route, &chute_id)
-            .await?
-            .first_usable()
+            .discoveries
+            .next_instance(&self.discovery_batch(route, &chute_id).await?)
             .ok_or_else(|| {
                 ProviderError::Unavailable("Chutes has no active ML-KEM-768 E2EE instance".into())
             })?
@@ -1376,6 +1410,10 @@ mod discovery_tests {
     /// What Chutes answers a token it will not forward.
     const EXPIRED_TOKEN: &str = r#"{"detail":"Invalid, expired, or already-used nonce"}"#;
     const NO_ACCESS: &str = r#"{"detail":"You do not have access to this instance"}"#;
+    const GONE: &str = r#"{"detail":"instance gone"}"#;
+    const UPGRADE: &str = r#"{"detail":"upgrade required"}"#;
+    const NOT_FOUND: &str = r#"{"detail":"instance not found"}"#;
+    const FAULT: &str = r#"{"detail":"upstream fault"}"#;
     /// Two-second tokens are usable for a second and a half: long enough for
     /// a test to use one, short enough to wait out.
     const SHORT: u64 = 2;
@@ -1881,54 +1919,50 @@ mod discovery_tests {
     }
 
     /// The relay checks a token before it forwards anything. Its refusal ends
-    /// the batch and reads as a rotation. A 403 about access is neither.
+    /// the batch, reads as a rotation, and says what the relay answered. A
+    /// 403 about access and a fault are neither.
     #[tokio::test]
     async fn a_refused_token_ends_its_batch_and_reads_as_a_rotation() {
-        let (relay, provider, route) = spawn(
-            vec![one_instance(10, LONG), one_instance(10, LONG)],
-            vec![
-                Answer::Refused(403, EXPIRED_TOKEN),
-                Answer::Chat,
-                Answer::Refused(403, NO_ACCESS),
-                Answer::Chat,
-            ],
-            None,
-        )
-        .await;
-        let evidence = attest(&provider, &route).await;
-
-        let error = provider
-            .chat(&route, chat_request(&evidence))
-            .await
-            .expect_err("the token was refused");
-        assert!(error.is_key_rotation(), "{error}");
-        provider
-            .chat(&route, chat_request(&evidence))
-            .await
-            .unwrap();
-        assert_eq!(
-            relay.count("GET /e2e/instances/"),
-            2,
-            "the refused batch was discarded"
-        );
-
-        let error = provider
-            .chat(&route, chat_request(&evidence))
-            .await
-            .expect_err("access refused");
-        assert!(
-            matches!(error, ProviderError::HttpStatus { status: 403, .. }),
-            "{error}"
-        );
-        provider
-            .chat(&route, chat_request(&evidence))
-            .await
-            .unwrap();
-        assert_eq!(
-            relay.count("GET /e2e/instances/"),
-            2,
-            "a refusal about access leaves the batch alone"
-        );
+        // (status, body, whether the token was refused, what the relay said)
+        let cases: [(u16, &'static str, bool, &str); 6] = [
+            (403, EXPIRED_TOKEN, true, "already-used nonce"),
+            (410, GONE, true, "instance gone"),
+            (426, UPGRADE, true, "upgrade required"),
+            (404, NOT_FOUND, true, "instance not found"),
+            (403, NO_ACCESS, false, "do not have access"),
+            (500, FAULT, false, "upstream fault"),
+        ];
+        for (status, body, refused, said) in cases {
+            let (relay, provider, route) = spawn(
+                vec![one_instance(10, LONG), one_instance(10, LONG)],
+                vec![Answer::Refused(status, body), Answer::Chat],
+                None,
+            )
+            .await;
+            let evidence = attest(&provider, &route).await;
+            let error = provider
+                .chat(&route, chat_request(&evidence))
+                .await
+                .expect_err("the relay did not answer a completion");
+            assert!(error.to_string().contains(said), "{status}: {error}");
+            assert_eq!(error.is_key_rotation(), refused, "{status}: {error}");
+            if refused {
+                let status = format!("({status}: ");
+                assert!(
+                    error.to_string().contains(&status),
+                    "the rotation does not say what the relay answered: {error}"
+                );
+            }
+            provider
+                .chat(&route, chat_request(&evidence))
+                .await
+                .unwrap();
+            assert_eq!(
+                relay.count("GET /e2e/instances/"),
+                if refused { 2 } else { 1 },
+                "{status}: the batch is discarded only when the token was refused"
+            );
+        }
     }
 
     /// A refusal that arrives after the batch was replaced must not end the
@@ -2077,5 +2111,116 @@ mod discovery_tests {
         assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
         attest(&provider, &route).await;
         assert_eq!(relay.count("GET /v1/models"), 2);
+    }
+
+    /// One batch serves several proofs — a pin takes three per model seconds
+    /// apart — so they take its usable instances in turn, and skip the ones
+    /// with no token or no valid key.
+    #[tokio::test]
+    async fn repeated_proofs_over_one_batch_take_the_instances_in_turn() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![
+                    ("i-0", "other", 0),
+                    ("i-1", "instance", 10),
+                    ("i-2", "other", 10),
+                    ("i-3", "other", 10),
+                ],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        let mut proved = Vec::new();
+        for _ in 0..4 {
+            let evidence: ChutesLiveEvidence =
+                serde_json::from_slice(&attest(&provider, &route).await).unwrap();
+            proved.push(evidence.instance_id);
+        }
+        assert_eq!(
+            proved,
+            ["i-1", "i-2", "i-3", "i-1"],
+            "usable instances in turn, never the one with no token"
+        );
+        assert_eq!(relay.count("GET /e2e/instances/"), 1, "one discovery");
+        assert_eq!(relay.count("GET /instances/"), 4);
+    }
+
+    #[test]
+    fn a_declared_token_lifetime_is_bounded_and_never_overflows_the_clock() {
+        assert_eq!(token_lifetime(None), DEFAULT_TOKEN_LIFETIME);
+        assert_eq!(token_lifetime(Some(0)), DEFAULT_TOKEN_LIFETIME);
+        assert_eq!(token_lifetime(Some(60)), Duration::from_secs(60));
+        assert_eq!(token_lifetime(Some(u64::MAX)), MAX_TOKEN_LIFETIME);
+        // The addition panics on overflow: the cap keeps it finite.
+        assert!(Instant::now() + token_lifetime(Some(u64::MAX)) > Instant::now());
+    }
+
+    /// A declaration no provider should make is cut to the cap, not fatal.
+    #[tokio::test]
+    async fn an_absurd_declared_lifetime_is_capped_not_fatal() {
+        let (relay, provider, route) =
+            spawn(vec![one_instance(10, u64::MAX)], vec![Answer::Chat], None).await;
+        let evidence = attest(&provider, &route).await;
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        assert_eq!(relay.count("GET /e2e/instances/"), 1);
+    }
+
+    /// An attested instance with no token left is reported as a rotation, and
+    /// the report says that is what happened.
+    #[tokio::test]
+    async fn an_instance_out_of_tokens_is_a_rotation_without_an_attestation() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(2, LONG)],
+            vec![Answer::Chat, Answer::Chat],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        for _ in 0..2 {
+            provider
+                .chat(&route, chat_request(&evidence))
+                .await
+                .unwrap();
+        }
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("no token left");
+        assert!(error.is_key_rotation(), "{error}");
+        assert!(error.to_string().contains("spent"), "{error}");
+        assert_eq!(relay.count("POST /e2e/invoke"), 2);
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "the live batch is kept"
+        );
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the adapter attests nothing itself"
+        );
+    }
+
+    /// A listing whose every instance lacks a token or a valid key has
+    /// nothing to prove.
+    #[tokio::test]
+    async fn a_listing_with_nothing_usable_has_nothing_to_attest() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(vec![("i-0", "other", 0)], LONG)],
+            vec![],
+            None,
+        )
+        .await;
+        let error = provider
+            .fetch_evidence(&route, &evidence_request())
+            .await
+            .expect_err("no usable instance");
+        assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
+        assert_eq!(relay.count("GET /instances/"), 0);
     }
 }
