@@ -285,6 +285,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3232,6 +3233,220 @@ impl ConfidentialInference {
             })
     }
 }
+/// How a dispatch attempt ended. Only the provider call itself can fail in a
+/// way a fresh verification cures; anything before it is final as it is.
+enum AttemptFailure {
+    Dispatch(ProviderError),
+    Final(ClientError),
+}
+
+impl From<ClientError> for AttemptFailure {
+    fn from(error: ClientError) -> Self {
+        Self::Final(error)
+    }
+}
+
+impl From<ProviderError> for AttemptFailure {
+    fn from(error: ProviderError) -> Self {
+        Self::Final(ClientError::Provider(error))
+    }
+}
+
+/// One embeddings attempt on a verified route.
+async fn attempt_embeddings(
+    verified: VerifiedRoute,
+    request: &EmbeddingsRequest,
+) -> std::result::Result<ConfidentialResponse<EmbeddingsResponse>, AttemptFailure> {
+    let adapter = verified.client.adapter(&verified.route.provider)?;
+    let compatibility = verified
+        .client
+        .inner
+        .compatibility_matrix
+        .provider(&verified.route.provider)?;
+    compatibility.validate_route(&verified.route_definition)?;
+    if !compatibility.route_execution_status.allows_chat_execution()
+        || !compatibility.supports_endpoint(OpenAiEndpoint::Embeddings)
+    {
+        return Err(ClientError::Provider(ProviderError::Compatibility(format!(
+            "route {} cannot execute embeddings requests",
+            verified.route.route_id
+        )))
+        .into());
+    }
+    let provider_request = compatibility
+        .adapt_embeddings_request(&verified.route_definition, request)?
+        .with_verified_evidence_digest(verified.verdict.raw_evidence_digest.clone());
+    let started_at = Instant::now();
+    let response = adapter
+        .embeddings(&verified.route_definition, provider_request)
+        .instrument(tracing::info_span!(
+            "confidential-inference.provider_embeddings",
+            provider = %verified.route.provider,
+            route_id = %verified.route.route_id,
+            requested_model = %verified.route.requested_model,
+            provider_model = %verified.route.provider_model
+        ))
+        .await;
+    verified.client.record_latency(
+        ConfidentialInferenceRouteMetricLabels::from_route(
+            &verified.route_definition,
+            &verified.route,
+        ),
+        ConfidentialInferenceMetricStep::ProviderEmbeddings,
+        started_at.elapsed(),
+        response.is_ok(),
+    );
+    let response = response.map_err(AttemptFailure::Dispatch)?;
+    verified
+        .verdict
+        .validate_summary_consistency()
+        .map_err(|error| ClientError::ResponseVerificationFailed {
+            route_id: verified.route.route_id.clone(),
+            message: error.to_string(),
+        })?;
+    Ok(ConfidentialResponse {
+        response,
+        provider: verified.route.provider.clone(),
+        provider_model: verified.route.provider_model.clone(),
+        requested_model: verified.route.requested_model.clone(),
+        verdict: verified.verdict.clone(),
+        response_channel_bound: verified.verdict.response_channel_bound,
+        response_integrity_result: verified.verdict.response_integrity_result.clone(),
+        route: verified.route,
+    })
+}
+
+/// One streaming chat attempt on a verified route, up to the point the
+/// provider has accepted the request and the stream is returned.
+async fn attempt_chat_stream(
+    verified: VerifiedRoute,
+    request: &ChatCompletionRequest,
+) -> std::result::Result<ConfidentialChatStream, AttemptFailure> {
+    if !verified.route.streaming_allowed {
+        return Err(ClientError::StreamingNotSupported {
+            route_id: verified.route.route_id.clone(),
+        }
+        .into());
+    }
+    verified
+        .verdict
+        .validate_summary_consistency()
+        .map_err(|error| ClientError::ResponseVerificationFailed {
+            route_id: verified.route.route_id.clone(),
+            message: error.to_string(),
+        })?;
+    let adapter = verified.client.adapter(&verified.route.provider)?;
+    let compatibility = verified
+        .client
+        .inner
+        .compatibility_matrix
+        .provider(&verified.route.provider)?;
+    compatibility.validate_route(&verified.route_definition)?;
+    if !compatibility.route_execution_status.allows_chat_execution() {
+        return Err(ClientError::Provider(ProviderError::Compatibility(format!(
+            "route {} cannot execute chat requests",
+            verified.route.route_id
+        )))
+        .into());
+    }
+    let provider_request = compatibility
+        .adapt_chat_request(&verified.route_definition, request)?
+        .with_verified_evidence_digest(verified.verdict.raw_evidence_digest.clone());
+    let started_at = Instant::now();
+    let stream = adapter
+        .chat_stream(&verified.route_definition, provider_request)
+        .instrument(tracing::info_span!(
+            "confidential-inference.provider_chat_stream",
+            provider = %verified.route.provider,
+            route_id = %verified.route.route_id,
+            provider_model = %verified.route.provider_model
+        ))
+        .await;
+    verified.client.record_latency(
+        ConfidentialInferenceRouteMetricLabels::from_route(
+            &verified.route_definition,
+            &verified.route,
+        ),
+        ConfidentialInferenceMetricStep::ProviderChat,
+        started_at.elapsed(),
+        stream.is_ok(),
+    );
+    let stream = stream.map_err(AttemptFailure::Dispatch)?;
+    Ok(ConfidentialChatStream {
+        stream,
+        buffer: Vec::new(),
+        done: false,
+        provider: verified.route.provider.clone(),
+        provider_model: verified.route.provider_model.clone(),
+        route: verified.route,
+        verdict: verified.verdict,
+        terminal_usage: None,
+    })
+}
+
+/// One chat attempt on a verified route.
+async fn attempt_chat(
+    verified: VerifiedRoute,
+    request: &ChatCompletionRequest,
+) -> std::result::Result<ConfidentialResponse<ChatCompletionResponse>, AttemptFailure> {
+    let adapter = verified.client.adapter(&verified.route.provider)?;
+    let compatibility = verified
+        .client
+        .inner
+        .compatibility_matrix
+        .provider(&verified.route.provider)?;
+    compatibility.validate_route(&verified.route_definition)?;
+    if !compatibility.route_execution_status.allows_chat_execution() {
+        return Err(ClientError::Provider(ProviderError::Compatibility(format!(
+            "route {} cannot execute chat requests",
+            verified.route.route_id
+        )))
+        .into());
+    }
+    let provider_request = compatibility
+        .adapt_chat_request(&verified.route_definition, request)?
+        .with_verified_evidence_digest(verified.verdict.raw_evidence_digest.clone());
+    let started_at = Instant::now();
+    let response = adapter
+        .chat(&verified.route_definition, provider_request)
+        .instrument(tracing::info_span!(
+            "confidential-inference.provider_chat",
+            provider = %verified.route.provider,
+            route_id = %verified.route.route_id,
+            evidence_family = %verified.route.evidence_family,
+            requested_model = %verified.route.requested_model,
+            provider_model = %verified.route.provider_model,
+            canonical_model = %verified.route.canonical_model
+        ))
+        .await;
+    verified.client.record_latency(
+        ConfidentialInferenceRouteMetricLabels::from_route(
+            &verified.route_definition,
+            &verified.route,
+        ),
+        ConfidentialInferenceMetricStep::ProviderChat,
+        started_at.elapsed(),
+        response.is_ok(),
+    );
+    let response = response.map_err(AttemptFailure::Dispatch)?;
+    verified
+        .verdict
+        .validate_summary_consistency()
+        .map_err(|error| ClientError::ResponseVerificationFailed {
+            route_id: verified.route.route_id.clone(),
+            message: error.to_string(),
+        })?;
+    Ok(ConfidentialResponse {
+        response,
+        provider: verified.route.provider.clone(),
+        provider_model: verified.route.provider_model.clone(),
+        requested_model: verified.route.requested_model.clone(),
+        verdict: verified.verdict.clone(),
+        response_channel_bound: verified.verdict.response_channel_bound,
+        response_integrity_result: verified.verdict.response_integrity_result.clone(),
+        route: verified.route,
+    })
+}
 
 fn retry_key_rotation(evidence_family: &str, error: &ProviderError, refreshes: usize) -> bool {
     let max_refreshes = if evidence_family == "redpill_aci_verified_tls" {
@@ -4256,93 +4471,16 @@ impl VerifiedRoute {
         request: EmbeddingsRequest,
     ) -> Result<ConfidentialResponse<EmbeddingsResponse>> {
         ensure_float_embedding_encoding(&request)?;
-        let mut refreshed = self;
-        let mut refreshed_after_rotation = false;
-        loop {
-            let adapter = refreshed.client.adapter(&refreshed.route.provider)?;
-            let compatibility = refreshed
-                .client
-                .inner
-                .compatibility_matrix
-                .provider(&refreshed.route.provider)?;
-            compatibility.validate_route(&refreshed.route_definition)?;
-            if !compatibility.route_execution_status.allows_chat_execution()
-                || !compatibility.supports_endpoint(OpenAiEndpoint::Embeddings)
-            {
-                return Err(ClientError::Provider(ProviderError::Compatibility(
-                    format!(
-                        "route {} cannot execute embeddings requests",
-                        refreshed.route.route_id
-                    ),
-                )));
-            }
-            let provider_request = compatibility
-                .adapt_embeddings_request(&refreshed.route_definition, &request)?
-                .with_verified_evidence_digest(refreshed.verdict.raw_evidence_digest.clone());
-            let started_at = Instant::now();
-            let response = adapter
-                .embeddings(&refreshed.route_definition, provider_request)
-                .instrument(tracing::info_span!(
-                    "confidential-inference.provider_embeddings",
-                    provider = %refreshed.route.provider,
-                    route_id = %refreshed.route.route_id,
-                    requested_model = %refreshed.route.requested_model,
-                    provider_model = %refreshed.route.provider_model
-                ))
-                .await;
-            refreshed.client.record_latency(
-                ConfidentialInferenceRouteMetricLabels::from_route(
-                    &refreshed.route_definition,
-                    &refreshed.route,
-                ),
-                ConfidentialInferenceMetricStep::ProviderEmbeddings,
-                started_at.elapsed(),
-                response.is_ok(),
-            );
-            match response {
-                Ok(response) => {
-                    refreshed
-                        .verdict
-                        .validate_summary_consistency()
-                        .map_err(|error| ClientError::ResponseVerificationFailed {
-                            route_id: refreshed.route.route_id.clone(),
-                            message: error.to_string(),
-                        })?;
-                    return Ok(ConfidentialResponse {
-                        provider: refreshed.route.provider.clone(),
-                        provider_model: refreshed.route.provider_model.clone(),
-                        requested_model: refreshed.route.requested_model.clone(),
-                        response_channel_bound: refreshed.verdict.response_channel_bound,
-                        response_integrity_result: refreshed
-                            .verdict
-                            .response_integrity_result
-                            .clone(),
-                        route: refreshed.route,
-                        verdict: refreshed.verdict,
-                        response,
-                    });
-                }
-                Err(error) if error.is_key_rotation() && !refreshed_after_rotation => {
-                    refreshed_after_rotation = true;
-                    refreshed = refreshed
-                        .client
-                        .refresh_selected_route_after_key_rotation(
-                            refreshed.route_definition.clone(),
-                            refreshed.route.clone(),
-                            VerificationRequestMode::Embeddings,
-                            started_at,
-                        )
-                        .await?;
-                }
-                Err(error) => {
-                    return Err(ClientError::ProviderEmbeddings {
-                        route_id: refreshed.route.route_id.clone(),
-                        outcome: error.embeddings_dispatch_outcome(),
-                        error,
-                    });
-                }
-            }
-        }
+        self.dispatch_with_recovery(
+            VerificationRequestMode::Embeddings,
+            |route_id, error| ClientError::ProviderEmbeddings {
+                route_id,
+                outcome: error.embeddings_dispatch_outcome(),
+                error,
+            },
+            |verified| attempt_embeddings(verified.clone(), &request),
+        )
+        .await
     }
 
     pub async fn chat_stream(
@@ -4385,110 +4523,16 @@ impl VerifiedRoute {
         self,
         request: ChatCompletionRequest,
     ) -> Result<ConfidentialChatStream> {
-        let mut refreshed = self;
-        let request_mode = VerificationRequestMode::for_chat_request(&request);
-        let mut rotation_refreshes = 0;
-        // Cached per-session evidence can outlive the adapter's session key or
-        // invocation nonces. That failure happens before any response byte is
-        // produced, so refresh the exact route and retry within the same
-        // bounded budget non-streaming dispatch uses; anything after the
-        // stream is returned is the caller's to handle.
-        loop {
-            if !refreshed.route.streaming_allowed {
-                return Err(ClientError::StreamingNotSupported {
-                    route_id: refreshed.route.route_id.clone(),
-                });
-            }
-            refreshed
-                .verdict
-                .validate_summary_consistency()
-                .map_err(|error| ClientError::ResponseVerificationFailed {
-                    route_id: refreshed.route.route_id.clone(),
-                    message: error.to_string(),
-                })?;
-            let adapter = refreshed.client.adapter(&refreshed.route.provider)?;
-            let compatibility = refreshed
-                .client
-                .inner
-                .compatibility_matrix
-                .provider(&refreshed.route.provider)?;
-            compatibility.validate_route(&refreshed.route_definition)?;
-            if !compatibility.route_execution_status.allows_chat_execution() {
-                return Err(ClientError::Provider(ProviderError::Compatibility(
-                    format!(
-                        "route {} cannot execute chat requests",
-                        refreshed.route.route_id
-                    ),
-                )));
-            }
-            let provider_request = compatibility
-                .adapt_chat_request(&refreshed.route_definition, &request)?
-                .with_verified_evidence_digest(refreshed.verdict.raw_evidence_digest.clone());
-            let started_at = Instant::now();
-            let stream = adapter
-                .chat_stream(&refreshed.route_definition, provider_request)
-                .instrument(tracing::info_span!(
-                    "confidential-inference.provider_chat_stream",
-                    provider = %refreshed.route.provider,
-                    route_id = %refreshed.route.route_id,
-                    provider_model = %refreshed.route.provider_model
-                ))
-                .await;
-            refreshed.client.record_latency(
-                ConfidentialInferenceRouteMetricLabels::from_route(
-                    &refreshed.route_definition,
-                    &refreshed.route,
-                ),
-                ConfidentialInferenceMetricStep::ProviderChat,
-                started_at.elapsed(),
-                stream.is_ok(),
-            );
-            match stream {
-                Ok(stream) => {
-                    return Ok(ConfidentialChatStream {
-                        stream,
-                        buffer: Vec::new(),
-                        done: false,
-                        provider: refreshed.route.provider.clone(),
-                        provider_model: refreshed.route.provider_model.clone(),
-                        route: refreshed.route,
-                        verdict: refreshed.verdict,
-                        terminal_usage: None,
-                    });
-                }
-                Err(error)
-                    if retry_key_rotation(
-                        &refreshed.route.evidence_family,
-                        &error,
-                        rotation_refreshes,
-                    ) =>
-                {
-                    tracing::warn!(
-                        provider = %refreshed.route.provider,
-                        route_id = %refreshed.route.route_id,
-                        refresh_attempt = rotation_refreshes + 1,
-                        "provider reported key rotation before streaming; refreshing evidence before retry"
-                    );
-                    rotation_refreshes += 1;
-                    refreshed = refreshed
-                        .client
-                        .refresh_selected_route_after_key_rotation(
-                            refreshed.route_definition.clone(),
-                            refreshed.route.clone(),
-                            request_mode,
-                            started_at,
-                        )
-                        .await?;
-                }
-                Err(error) => {
-                    return Err(ClientError::ProviderChat {
-                        route_id: refreshed.route.route_id.clone(),
-                        outcome: error.chat_dispatch_outcome(),
-                        error,
-                    });
-                }
-            }
-        }
+        self.dispatch_with_recovery(
+            VerificationRequestMode::for_chat_request(&request),
+            |route_id, error| ClientError::ProviderChat {
+                route_id,
+                outcome: error.chat_dispatch_outcome(),
+                error,
+            },
+            |verified| attempt_chat_stream(verified.clone(), &request),
+        )
+        .await
     }
 
     pub async fn chat(
@@ -4540,108 +4584,68 @@ impl VerifiedRoute {
         self,
         request: ChatCompletionRequest,
     ) -> Result<ConfidentialResponse<ChatCompletionResponse>> {
+        self.dispatch_with_recovery(
+            VerificationRequestMode::NonStreamingChat,
+            |route_id, error| ClientError::ProviderChat {
+                route_id,
+                outcome: error.chat_dispatch_outcome(),
+                error,
+            },
+            |verified| attempt_chat(verified.clone(), &request),
+        )
+        .await
+    }
+
+    /// Dispatches on a verified route and, when the provider reports a key
+    /// rotation at dispatch time, verifies the route again and dispatches once
+    /// more within the budget [`retry_key_rotation`] allows. Cached per-session
+    /// evidence can outlive the adapter's session key or invocation tokens;
+    /// that failure comes before any response byte, so for a stream it is
+    /// still settled here — anything after the stream is returned is the
+    /// caller's to handle. A failure of the provider call itself is returned
+    /// as `fail` describes it once no refresh is left; any other failure is
+    /// returned as it is.
+    async fn dispatch_with_recovery<T, F, Fut>(
+        self,
+        request_mode: VerificationRequestMode,
+        fail: fn(String, ProviderError) -> ClientError,
+        mut attempt: F,
+    ) -> Result<T>
+    where
+        F: FnMut(&Self) -> Fut,
+        Fut: Future<Output = std::result::Result<T, AttemptFailure>>,
+    {
         let mut refreshed = self;
-        let request_mode = VerificationRequestMode::NonStreamingChat;
         let mut rotation_refreshes = 0;
-
         loop {
-            let adapter = refreshed.client.adapter(&refreshed.route.provider)?;
-            let compatibility = refreshed
-                .client
-                .inner
-                .compatibility_matrix
-                .provider(&refreshed.route.provider)?;
-            compatibility.validate_route(&refreshed.route_definition)?;
-            if !compatibility.route_execution_status.allows_chat_execution() {
-                return Err(ClientError::Provider(ProviderError::Compatibility(
-                    format!(
-                        "route {} is {:?} and cannot execute chat requests",
-                        refreshed.route.route_id, compatibility.route_execution_status
-                    ),
-                )));
+            // The instant this attempt goes out on the verdict it holds: a
+            // verdict stored after it is another request's refresh, not the
+            // one a reported rotation discredits.
+            let dispatched_at = Instant::now();
+            let error = match attempt(&refreshed).await {
+                Ok(response) => return Ok(response),
+                Err(AttemptFailure::Final(error)) => return Err(error),
+                Err(AttemptFailure::Dispatch(error)) => error,
+            };
+            if !retry_key_rotation(&refreshed.route.evidence_family, &error, rotation_refreshes) {
+                return Err(fail(refreshed.route.route_id.clone(), error));
             }
-            let provider_request = compatibility
-                .adapt_chat_request(&refreshed.route_definition, &request)?
-                .with_verified_evidence_digest(refreshed.verdict.raw_evidence_digest.clone());
-            let chat_started_at = Instant::now();
-            let response = adapter
-                .chat(&refreshed.route_definition, provider_request)
-                .instrument(tracing::info_span!(
-                    "confidential-inference.provider_chat",
-                    provider = %refreshed.route.provider,
-                    route_id = %refreshed.route.route_id,
-                    evidence_family = %refreshed.route.evidence_family,
-                    requested_model = %refreshed.route.requested_model,
-                    provider_model = %refreshed.route.provider_model,
-                    canonical_model = %refreshed.route.canonical_model
-                ))
-                .await;
-            let chat_succeeded = response.is_ok();
-            refreshed.client.record_latency(
-                ConfidentialInferenceRouteMetricLabels::from_route(
-                    &refreshed.route_definition,
-                    &refreshed.route,
-                ),
-                ConfidentialInferenceMetricStep::ProviderChat,
-                chat_started_at.elapsed(),
-                chat_succeeded,
+            tracing::warn!(
+                provider = %refreshed.route.provider,
+                route_id = %refreshed.route.route_id,
+                refresh_attempt = rotation_refreshes + 1,
+                "provider reported key rotation; refreshing evidence before retry"
             );
-
-            match response {
-                Ok(response) => {
-                    refreshed
-                        .verdict
-                        .validate_summary_consistency()
-                        .map_err(|error| ClientError::ResponseVerificationFailed {
-                            route_id: refreshed.route.route_id.clone(),
-                            message: error.to_string(),
-                        })?;
-                    return Ok(ConfidentialResponse {
-                        provider: refreshed.route.provider.clone(),
-                        provider_model: refreshed.route.provider_model.clone(),
-                        requested_model: refreshed.route.requested_model.clone(),
-                        response_channel_bound: refreshed.verdict.response_channel_bound,
-                        response_integrity_result: refreshed
-                            .verdict
-                            .response_integrity_result
-                            .clone(),
-                        route: refreshed.route,
-                        verdict: refreshed.verdict,
-                        response,
-                    });
-                }
-                Err(error)
-                    if retry_key_rotation(
-                        &refreshed.route.evidence_family,
-                        &error,
-                        rotation_refreshes,
-                    ) =>
-                {
-                    tracing::warn!(
-                        provider = %refreshed.route.provider,
-                        route_id = %refreshed.route.route_id,
-                        refresh_attempt = rotation_refreshes + 1,
-                        "provider reported key rotation; refreshing evidence before retry"
-                    );
-                    rotation_refreshes += 1;
-                    refreshed = refreshed
-                        .client
-                        .refresh_selected_route_after_key_rotation(
-                            refreshed.route_definition.clone(),
-                            refreshed.route.clone(),
-                            request_mode,
-                            chat_started_at,
-                        )
-                        .await?;
-                }
-                Err(error) => {
-                    return Err(ClientError::ProviderChat {
-                        route_id: refreshed.route.route_id.clone(),
-                        outcome: error.chat_dispatch_outcome(),
-                        error,
-                    });
-                }
-            }
+            rotation_refreshes += 1;
+            refreshed = refreshed
+                .client
+                .refresh_selected_route_after_key_rotation(
+                    refreshed.route_definition.clone(),
+                    refreshed.route.clone(),
+                    request_mode,
+                    dispatched_at,
+                )
+                .await?;
         }
     }
 
@@ -5503,6 +5507,45 @@ mod tests {
                     "test provider key changed after cached verification",
                 ));
             }
+            self.inner.chat(route, request).await
+        }
+    }
+
+    /// Notes the verified-evidence digest each chat dispatch carries, then
+    /// behaves like the provider it wraps.
+    #[derive(Clone)]
+    struct DigestNotingProvider {
+        inner: CountingProvider,
+        dispatch_digests: Arc<Mutex<Vec<Option<String>>>>,
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for DigestNotingProvider {
+        fn provider_id(&self) -> &str {
+            self.inner.provider_id()
+        }
+
+        fn routes(&self) -> Vec<RouteDefinition> {
+            self.inner.routes()
+        }
+
+        async fn fetch_evidence(
+            &self,
+            route: &RouteDefinition,
+            request: &EvidenceRequest,
+        ) -> std::result::Result<Vec<u8>, ProviderError> {
+            self.inner.fetch_evidence(route, request).await
+        }
+
+        async fn chat(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<ChatCompletionResponse, ProviderError> {
+            self.dispatch_digests
+                .lock()
+                .unwrap()
+                .push(request.verified_evidence_digest().map(str::to_owned));
             self.inner.chat(route, request).await
         }
     }
@@ -8532,7 +8575,17 @@ mod tests {
                 .send()
                 .await
                 .unwrap_err();
-            assert!(matches!(error, ClientError::ProviderEmbeddings { .. }));
+            let expected_outcome = match failure {
+                ScriptedChatFailure::HttpStatus(status) => DispatchOutcome::Rejected { status },
+                _ => DispatchOutcome::Unknown,
+            };
+            assert!(
+                matches!(
+                    &error,
+                    ClientError::ProviderEmbeddings { outcome, .. } if *outcome == expected_outcome
+                ),
+                "{error:?}"
+            );
             assert_eq!(primary_attempts.load(Ordering::SeqCst), 1);
             assert_eq!(fallback_fetches.load(Ordering::SeqCst), 0);
             assert_eq!(fallback_attempts.load(Ordering::SeqCst), 0);
@@ -9064,9 +9117,28 @@ mod tests {
         assert_eq!(response.verdict.status, VerificationStatus::Verified);
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
         assert_eq!(chat_attempts.load(Ordering::SeqCst), 2);
+        {
+            let events = audit.records.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert!(events.iter().all(|event| !event.cache_hit));
+        }
+
+        // The refresh replaced the verdict the rotation discredited — under
+        // the request's own cache key, leaving no stale copy behind — and it
+        // is the one the next request is served from.
+        assert_eq!(client.inner.verdict_cache.lock().unwrap().len(), 1);
+        client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("served from the refresh"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "no third fetch");
+        assert_eq!(chat_attempts.load(Ordering::SeqCst), 3);
         let events = audit.records.lock().unwrap();
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().all(|event| !event.cache_hit));
+        assert_eq!(events.len(), 3);
+        assert!(events[2].cache_hit);
     }
 
     /// Provider state that expires once, as a batch of one-time tokens or a
@@ -9263,6 +9335,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.dispatch_outcome(), DispatchOutcome::NotDispatched);
+        assert!(
+            matches!(
+                &error,
+                ClientError::ProviderChat {
+                    outcome: DispatchOutcome::NotDispatched,
+                    error: ProviderError::KeyRotation { .. },
+                    ..
+                }
+            ),
+            "an exhausted rotation is a dispatch failure, not a provider error: {error:?}"
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
     }
@@ -9300,6 +9383,183 @@ mod tests {
             1,
             "one evidence fetch serves every attempt within the verdict TTL"
         );
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_carries_the_digest_of_the_evidence_its_verdict_verified() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let dispatch_digests = Arc::new(Mutex::new(Vec::new()));
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .with_provider(DigestNotingProvider {
+                inner: CountingProvider::valid(fetches.clone()),
+                dispatch_digests: dispatch_digests.clone(),
+            })
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap();
+
+        let first = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("bind me to the evidence"))
+            .send()
+            .await
+            .unwrap();
+        let second = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("me too"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "the second request is served from the cache"
+        );
+        assert_eq!(
+            *dispatch_digests.lock().unwrap(),
+            vec![
+                Some(first.verdict.raw_evidence_digest.clone()),
+                Some(second.verdict.raw_evidence_digest.clone())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn embeddings_on_a_route_verified_for_chat_still_need_endpoint_support() {
+        let mut compatibility = ProviderCompatibilityMatrix::bundled().unwrap();
+        compatibility
+            .providers
+            .get_mut("demo")
+            .unwrap()
+            .supported_openai_endpoints
+            .retain(|endpoint| *endpoint != OpenAiEndpoint::Embeddings);
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .compatibility_matrix(compatibility)
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap();
+
+        // `verify_route` selects for verification, so it does not filter by
+        // endpoint: the check inside dispatch is the only one left.
+        let verified = client.verify_route("demo", "gpt-oss-120b").await.unwrap();
+        let error = verified
+            .embeddings(EmbeddingsRequest {
+                model: "gpt-oss-120b".into(),
+                input: EmbeddingInput::Text("no adapter endpoint".into()),
+                dimensions: None,
+                encoding_format: None,
+                extra: Default::default(),
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ClientError::Provider(ProviderError::Compatibility(_))
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.dispatch_outcome(), DispatchOutcome::NotDispatched);
+    }
+
+    #[tokio::test]
+    async fn a_cached_verdict_that_contradicts_itself_is_refused() {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let chat_bodies = Arc::new(Mutex::new(Vec::new()));
+        let stream_attempts = Arc::new(AtomicUsize::new(0));
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .registry(custom_signed_streaming_demo_registry())
+            .trusted_artifact_signing_key(custom_trusted_signing_key())
+            .compatibility_matrix(streaming_demo_compatibility_matrix())
+            .with_provider(StreamingRotatingProvider {
+                inner: CountingProvider::valid_with_body_capture(
+                    fetches.clone(),
+                    chat_bodies.clone(),
+                ),
+                stream_attempts: stream_attempts.clone(),
+                failures: 0,
+            })
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap();
+        let streaming_request = || ChatCompletionRequest {
+            model: "gpt-oss-120b".into(),
+            messages: vec![ChatMessage::user("warm, then send")],
+            stream: Some(true),
+            max_tokens: None,
+            temperature: None,
+            extra: Default::default(),
+        };
+        // Each request mode caches its own verdict: fill both.
+        client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("fill the cache"))
+            .send()
+            .await
+            .unwrap();
+        let mut stream = client
+            .send_chat_stream_for("demo", "gpt-oss-120b", streaming_request())
+            .await
+            .unwrap();
+        while let Some(chunk) = stream.next().await {
+            chunk.unwrap();
+        }
+        assert_eq!(chat_bodies.lock().unwrap().len(), 1);
+        assert_eq!(stream_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+
+        // Channel-bound verdicts that say their request was not bound.
+        client
+            .inner
+            .verdict_cache
+            .lock()
+            .unwrap()
+            .values_mut()
+            .for_each(|cached| cached.verdict.request_channel_bound = false);
+
+        let error = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("too late"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ClientError::ResponseVerificationFailed { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            chat_bodies.lock().unwrap().len(),
+            2,
+            "a non-streaming response is checked after the call"
+        );
+
+        let error = client
+            .send_chat_stream_for("demo", "gpt-oss-120b", streaming_request())
+            .await
+            .err()
+            .expect("a contradictory verdict is refused before the stream starts");
+        assert!(
+            matches!(error, ClientError::ResponseVerificationFailed { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            stream_attempts.load(Ordering::SeqCst),
+            1,
+            "a stream is checked before the provider is called"
+        );
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "no re-verification");
     }
 
     #[tokio::test]

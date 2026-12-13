@@ -4,6 +4,17 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### One dispatch loop for chat, streaming and embeddings
+
+The three dispatch paths each carried their own copy of the loop that
+verifies a route again when the provider reports a key rotation at dispatch
+time, before any response byte exists. They share one function now; each path
+supplies its request and how a failed provider call is reported. No behaviour
+changes, with two edges made uniform: embeddings now uses the same
+per-provider refresh budget as chat and streaming (it allowed one refresh for
+every provider; the difference shows only for RedPill, which does not serve
+embeddings), and the rotation is logged the same way on every path.
+
 ### Chutes keeps its invocation tokens apart from the attested instance
 
 Chutes lists its E2E instances with ten one-time invocation tokens each and
