@@ -4,6 +4,38 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Chutes keeps its invocation tokens apart from the attested instance
+
+Chutes lists its E2E instances with ten one-time invocation tokens each and
+dates them — `nonce_expires_in` in the discovery response, 60 seconds, 75
+server-side — while an instance's key is made inside the TEE at startup and
+lives with the instance. The adapter kept the first listed instance with its
+ten tokens beside the evidence, for the evidence's lifetime (five minutes),
+and read neither date. From a minute after a discovery until its ten tokens
+were spent, every request was refused with 403; at a conversational cadence
+that was most requests.
+
+The adapter now keeps each discovery whole, per chute — every listed instance
+with its tokens, a deadline taken from `nonce_expires_in` less a margin and
+anchored when the call was made, and a generation — and the attested-instance
+record holds only the instance and its key. A request takes a token for
+exactly that instance and key from the stored batch. An expired batch is
+replaced first by one discovery call, which attests nothing; only an instance
+the batch has no token for — no longer listed with the same key, or out of
+tokens — is reported as a rotation. Discoveries are single-flight per chute; a
+token Chutes refuses (404, 410, 426, or a `403` naming the token) ends the
+batch it came from and only that batch, and the rotation says what the relay
+answered; the model listing is resolved once per route instead of on every
+attestation; and a declared token lifetime is capped at two minutes.
+
+Each proof over a batch takes its next usable instance in turn. A pin's three
+captures of a model run seconds apart and now share one discovery, so they
+prove three instances where keeping the first would have proved one.
+
+Trusting an instance's key for the evidence lifetime while refreshing only
+its tokens adds no assumption: requests within that lifetime already went to
+the same key.
+
 ### One refresh for one rotation; adapter state says how long it is good for
 
 When a provider reported a key or nonce rotation, the SDK fetched fresh
