@@ -60,8 +60,8 @@ pub use ppq::PpqPrivateHttpProvider;
 pub use provider::{
     DispatchOutcome, EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderChatStream,
     ProviderEmbeddingsRequest, ProviderError, ProviderRequestConfidentiality,
-    ProviderResponseManageRequest, ResponseManageOperation, Result, SdkAppE2eeConfig,
-    SdkAppE2eeSecretKey, SdkAppE2eeSession, SdkEncryptedChatEnvelope,
+    ProviderResponseManageRequest, RememberedEvidence, ResponseManageOperation, Result,
+    SdkAppE2eeConfig, SdkAppE2eeSecretKey, SdkAppE2eeSession, SdkEncryptedChatEnvelope,
     SdkEncryptedChatResponseEnvelope, SDK_APP_E2EE_ALG,
 };
 pub use redpill::RedpillHttpProvider;
@@ -124,6 +124,7 @@ pub mod fuzzing {
             requested_model: "fuzz-model".into(),
             policy_digest: "sha256:fuzz".into(),
             nonce: Some("00".repeat(32)),
+            accept_kept_evidence: false,
         }
     }
 

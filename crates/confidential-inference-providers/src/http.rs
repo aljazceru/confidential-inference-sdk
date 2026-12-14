@@ -1511,6 +1511,7 @@ mod tests {
                     requested_model: "llama-3.3-70b".into(),
                     policy_digest: "sha256:policy".into(),
                     nonce: None,
+                    accept_kept_evidence: false,
                 },
             )
             .await
@@ -1543,6 +1544,7 @@ mod tests {
                     requested_model: "llama-3.3-70b".into(),
                     policy_digest: "sha256:policy".into(),
                     nonce: None,
+                    accept_kept_evidence: false,
                 },
             )
             .await
@@ -1571,6 +1573,7 @@ mod tests {
             requested_model: "llama-3.3-70b".into(),
             policy_digest: "sha256:policy".into(),
             nonce: None,
+            accept_kept_evidence: false,
         };
 
         let raw = provider
@@ -1668,6 +1671,7 @@ mod tests {
             requested_model: "llama-3.3-70b".into(),
             policy_digest: "sha256:policy".into(),
             nonce: None,
+            accept_kept_evidence: false,
         };
 
         // First fetch captures the first certificate under digest A.
@@ -1738,6 +1742,7 @@ mod tests {
                     requested_model: "llama-3.3-70b".into(),
                     policy_digest: "sha256:policy".into(),
                     nonce: None,
+                    accept_kept_evidence: false,
                 },
             )
             .await
@@ -1802,6 +1807,7 @@ mod tests {
                     requested_model: "llama-3.3-70b".into(),
                     policy_digest: "sha256:policy".into(),
                     nonce: None,
+                    accept_kept_evidence: false,
                 },
             )
             .await
@@ -1923,6 +1929,7 @@ mod tests {
                     requested_model: "gpt-oss-120b".into(),
                     policy_digest: "sha256:policy".into(),
                     nonce: Some(sdk_nonce),
+                    accept_kept_evidence: false,
                 },
             )
             .await

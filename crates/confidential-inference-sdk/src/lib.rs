@@ -11,6 +11,9 @@ pub struct ConfidentialChatStream {
     pub provider_model: String,
     pub route: AttestedRoute,
     pub verdict: AttestationVerdict,
+    /// What it took to get the stream, if anything. Known before the first
+    /// chunk, like the verdict.
+    pub recovery: Vec<DispatchRecovery>,
     pub terminal_usage: Option<confidential_inference_openai::Usage>,
 }
 
@@ -1678,6 +1681,7 @@ impl ConfidentialInference {
             response_channel_bound,
             response_integrity_result,
             route,
+            recovery,
         } = chat_response;
 
         Ok(ConfidentialResponse {
@@ -1689,6 +1693,7 @@ impl ConfidentialInference {
             response_channel_bound,
             response_integrity_result,
             route,
+            recovery,
         })
     }
 
@@ -2262,18 +2267,19 @@ impl ConfidentialInference {
                 &self.inner.reference_values_digest,
             );
 
-            if let Some(verdict) = self.cached_verdict(&cache_key) {
+            if let Some(cached) = self.valid_cached_verdict(&cache_key) {
                 self.record_cache_metric(
                     &cache_key,
                     ConfidentialInferenceVerificationCacheEvent::Hit,
                 );
                 tracing::debug!("using cached attestation verdict");
-                self.record_verdict(&verdict, true);
+                self.record_verdict(&cached.verdict, true);
                 return Ok(VerifiedRoute {
                     client: self.clone(),
                     route_definition,
                     route: attested_route,
-                    verdict,
+                    verdict: cached.verdict,
+                    recovery: cached.recovery,
                 });
             }
             self.record_cache_metric(
@@ -2294,8 +2300,14 @@ impl ConfidentialInference {
                     .await;
             }
 
-            let verdict = self
-                .fetch_and_verify_route(adapter, &route_definition, &attested_route, policy_digest)
+            let (verdict, recovery) = self
+                .fetch_and_verify_route(
+                    adapter,
+                    &route_definition,
+                    &attested_route,
+                    policy_digest,
+                    self.accepts_kept_evidence(&route_definition),
+                )
                 .await?;
             self.record_verdict(&verdict, false);
             let verdict = self.enforce_verdict(verdict)?;
@@ -2305,6 +2317,7 @@ impl ConfidentialInference {
                 route_definition,
                 route: attested_route,
                 verdict,
+                recovery,
             })
         }
         .instrument(span)
@@ -2327,18 +2340,19 @@ impl ConfidentialInference {
         cache_key: VerificationCacheKey,
     ) -> Result<VerifiedRoute> {
         loop {
-            if let Some(verdict) = self.cached_verdict(&cache_key) {
+            if let Some(cached) = self.valid_cached_verdict(&cache_key) {
                 self.record_cache_metric(
                     &cache_key,
                     ConfidentialInferenceVerificationCacheEvent::Hit,
                 );
                 tracing::debug!("single-flight waiter using cached attestation verdict");
-                self.record_verdict(&verdict, true);
+                self.record_verdict(&cached.verdict, true);
                 return Ok(VerifiedRoute {
                     client: self.clone(),
                     route_definition,
                     route: attested_route,
-                    verdict,
+                    verdict: cached.verdict,
+                    recovery: cached.recovery,
                 });
             }
             self.record_cache_metric(
@@ -2364,17 +2378,18 @@ impl ConfidentialInference {
                             ConfidentialInferenceSingleFlightEvent::WaitTimeout,
                             Some(wait_started_at.elapsed()),
                         );
-                        if let Some(verdict) = self.cached_verdict(&cache_key) {
+                        if let Some(cached) = self.valid_cached_verdict(&cache_key) {
                             self.record_cache_metric(
                                 &cache_key,
                                 ConfidentialInferenceVerificationCacheEvent::Hit,
                             );
-                            self.record_verdict(&verdict, true);
+                            self.record_verdict(&cached.verdict, true);
                             return Ok(VerifiedRoute {
                                 client: self.clone(),
                                 route_definition,
                                 route: attested_route,
-                                verdict,
+                                verdict: cached.verdict,
+                                recovery: cached.recovery,
                             });
                         }
                         return Err(ClientError::VerificationWaitTimeout {
@@ -2435,18 +2450,25 @@ impl ConfidentialInference {
             key: cache_key.clone(),
         };
         async {
-            let verdict = self
-                .fetch_and_verify_route(adapter, &route_definition, &attested_route, policy_digest)
+            let (verdict, recovery) = self
+                .fetch_and_verify_route(
+                    adapter,
+                    &route_definition,
+                    &attested_route,
+                    policy_digest,
+                    self.accepts_kept_evidence(&route_definition),
+                )
                 .await?;
             self.record_verdict(&verdict, false);
             let verdict = self.enforce_verdict(verdict)?;
-            self.store_cached_verdict(cache_key.clone(), &verdict);
+            self.store_cached_verdict(cache_key.clone(), &verdict, recovery.clone());
 
             Ok(VerifiedRoute {
                 client: self.clone(),
                 route_definition,
                 route: attested_route,
                 verdict,
+                recovery,
             })
         }
         .await
@@ -2493,8 +2515,14 @@ impl ConfidentialInference {
             &cache_key,
             ConfidentialInferenceVerificationCacheEvent::Miss,
         );
-        let verdict = self
-            .fetch_and_verify_route(adapter, &route_definition, &attested_route, policy_digest)
+        let (verdict, recovery) = self
+            .fetch_and_verify_route(
+                adapter,
+                &route_definition,
+                &attested_route,
+                policy_digest,
+                self.accepts_kept_evidence(&route_definition),
+            )
             .await?;
         self.record_verdict(&verdict, false);
         let verdict = self.enforce_verdict(verdict)?;
@@ -2504,6 +2532,7 @@ impl ConfidentialInference {
             route_definition,
             route: attested_route,
             verdict,
+            recovery,
         })
     }
 
@@ -2513,7 +2542,8 @@ impl ConfidentialInference {
         route_definition: &RouteDefinition,
         attested_route: &AttestedRoute,
         policy_digest: String,
-    ) -> Result<AttestationVerdict> {
+        accept_kept_evidence: bool,
+    ) -> Result<(AttestationVerdict, Vec<DispatchRecovery>)> {
         let compatibility = self
             .inner
             .compatibility_matrix
@@ -2527,103 +2557,195 @@ impl ConfidentialInference {
             RouteSelectionPurpose::Chat,
         );
         let known_unsupported_modes = compatibility.known_unsupported_modes.clone();
-        let evidence_request = EvidenceRequest {
+        let mut evidence_request = EvidenceRequest {
             requested_model: attested_route.requested_model.clone(),
             policy_digest,
             nonce: self.evidence_nonce_for(route_definition),
+            accept_kept_evidence,
         };
-        let fetch_started_at = Instant::now();
-        let raw_evidence = adapter
-            .fetch_evidence(route_definition, &evidence_request)
-            .instrument(tracing::info_span!(
-                "confidential-inference.evidence_fetch",
-                provider = %route_definition.provider,
-                route_id = %route_definition.route_id,
-                evidence_family = %route_definition.evidence_family,
-                requested_model = %attested_route.requested_model,
-                provider_model = %attested_route.provider_model,
-                canonical_model = %attested_route.canonical_model
-            ))
-            .await;
-        self.record_latency(
-            ConfidentialInferenceRouteMetricLabels::from_route(route_definition, attested_route),
-            ConfidentialInferenceMetricStep::EvidenceFetch,
-            fetch_started_at.elapsed(),
-            raw_evidence.is_ok(),
-        );
-        let raw_evidence = raw_evidence?;
-        // The digest dispatched on provider requests must bind the exact
-        // evidence bytes the adapter returned, so capture it before the bytes
-        // move into the verification request.
-        let fetched_evidence_digest = sha256_digest(&raw_evidence);
-        tracing::debug!(
-            raw_evidence_bytes = raw_evidence.len(),
-            raw_evidence_digest = %fetched_evidence_digest,
-            "provider evidence fetched"
-        );
-        let tinfoil_quote_verifier = self
-            .tinfoil_quote_verifier_for_raw_evidence(
-                &raw_evidence,
-                route_definition,
-                attested_route,
-            )
-            .await?;
-        let gpu_attestation_verifier = self
-            .gpu_attestation_verifier_for_raw_evidence(&raw_evidence)
-            .await?;
-        let verification = VerificationRequest {
-            route: attested_route.clone(),
-            route_execution_status,
-            chat_executable,
-            known_unsupported_modes,
-            expected_freshness_nonce: self
-                .expected_freshness_nonce_for(route_definition, &evidence_request),
-            policy: self.inner.policy.clone(),
-            reference_values: self.inner.reference_values.clone(),
-            reference_signature: self.inner.reference_signature.clone(),
-            reference_values_digest: self.inner.reference_values_digest.clone(),
-            reference_values_source: self.inner.reference_values_source.clone(),
-            registry_digest: self.inner.registry_digest.clone(),
-            registry_version: self.inner.registry.version.clone(),
-            registry_source: self.inner.registry_source.clone(),
-            registry_sync_completed_at: self.inner.registry.source_sync_run.completed_at.clone(),
-            registry_signature: self.inner.registry_signature.clone(),
-            raw_evidence,
-        };
-        let _span = tracing::info_span!(
-            "confidential-inference.evidence_verify",
-            provider = %attested_route.provider,
-            route_id = %attested_route.route_id,
-            evidence_family = %attested_route.evidence_family,
-            requested_model = %attested_route.requested_model,
-            provider_model = %attested_route.provider_model,
-            canonical_model = %attested_route.canonical_model
-        )
-        .entered();
-        let verify_started_at = Instant::now();
-        let verdict = verify_evidence_with_attestation_verifiers(
-            verification,
-            tinfoil_quote_verifier.as_ref(),
-            gpu_attestation_verifier.as_ref(),
-        );
-        self.record_latency(
-            ConfidentialInferenceRouteMetricLabels::from_route(route_definition, attested_route),
-            ConfidentialInferenceMetricStep::EvidenceVerification,
-            verify_started_at.elapsed(),
-            verdict.is_ok(),
-        );
-        let verdict = verdict?;
-        debug_assert_eq!(
-            verdict.raw_evidence_digest, fetched_evidence_digest,
-            "verdict digest must cover the exact fetched evidence bytes"
-        );
-        tracing::info!(
-            status = ?verdict.status,
-            request_allowed = verdict.request_allowed,
-            would_block_under_enforce = verdict.would_block_under_enforce,
-            "evidence verification completed"
-        );
-        Ok(verdict)
+        let mut recovery = Vec::new();
+        // Kept evidence is taken until some fails to verify.
+        let mut accept_kept_evidence = accept_kept_evidence;
+        loop {
+            let route_execution_status = route_execution_status.clone();
+            let known_unsupported_modes = known_unsupported_modes.clone();
+            let fetch_started_at = Instant::now();
+            // Evidence the adapter kept for an instance of this route proves
+            // it as well as a new attestation does, and costs no call. It
+            // quotes the nonce of the request it was fetched for, so it is
+            // verified as that request's evidence.
+            let remembered = if accept_kept_evidence {
+                adapter
+                    .remembered_evidence(route_definition, &evidence_request)
+                    .await?
+            } else {
+                None
+            };
+            let from_kept = remembered.is_some();
+            let raw_evidence = match remembered {
+                Some(remembered) => {
+                    evidence_request.nonce = remembered.request.nonce;
+                    tracing::debug!("using kept provider evidence");
+                    Ok(remembered.bytes)
+                }
+                None => {
+                    adapter
+                        .fetch_evidence(route_definition, &evidence_request)
+                        .instrument(tracing::info_span!(
+                            "confidential-inference.evidence_fetch",
+                            provider = %route_definition.provider,
+                            route_id = %route_definition.route_id,
+                            evidence_family = %route_definition.evidence_family,
+                            requested_model = %attested_route.requested_model,
+                            provider_model = %attested_route.provider_model,
+                            canonical_model = %attested_route.canonical_model
+                        ))
+                        .await
+                }
+            };
+            self.record_latency(
+                ConfidentialInferenceRouteMetricLabels::from_route(
+                    route_definition,
+                    attested_route,
+                ),
+                ConfidentialInferenceMetricStep::EvidenceFetch,
+                fetch_started_at.elapsed(),
+                raw_evidence.is_ok(),
+            );
+            let raw_evidence = raw_evidence?;
+            // The digest dispatched on provider requests must bind the exact
+            // evidence bytes the adapter returned, so capture it before the bytes
+            // move into the verification request.
+            let fetched_evidence_digest = sha256_digest(&raw_evidence);
+            tracing::debug!(
+                raw_evidence_bytes = raw_evidence.len(),
+                raw_evidence_digest = %fetched_evidence_digest,
+                "provider evidence fetched"
+            );
+            let tinfoil_quote_verifier = self
+                .tinfoil_quote_verifier_for_raw_evidence(
+                    &raw_evidence,
+                    route_definition,
+                    attested_route,
+                )
+                .await?;
+            let gpu_attestation_verifier = self
+                .gpu_attestation_verifier_for_raw_evidence(&raw_evidence)
+                .await?;
+            let verification = VerificationRequest {
+                route: attested_route.clone(),
+                route_execution_status,
+                chat_executable,
+                known_unsupported_modes,
+                expected_freshness_nonce: self
+                    .expected_freshness_nonce_for(route_definition, &evidence_request),
+                policy: self.inner.policy.clone(),
+                reference_values: self.inner.reference_values.clone(),
+                reference_signature: self.inner.reference_signature.clone(),
+                reference_values_digest: self.inner.reference_values_digest.clone(),
+                reference_values_source: self.inner.reference_values_source.clone(),
+                registry_digest: self.inner.registry_digest.clone(),
+                registry_version: self.inner.registry.version.clone(),
+                registry_source: self.inner.registry_source.clone(),
+                registry_sync_completed_at: self
+                    .inner
+                    .registry
+                    .source_sync_run
+                    .completed_at
+                    .clone(),
+                registry_signature: self.inner.registry_signature.clone(),
+                raw_evidence,
+            };
+            // The span is entered for the verification alone: its guard must
+            // not be held across the await below.
+            let verdict = {
+                let _span = tracing::info_span!(
+                    "confidential-inference.evidence_verify",
+                    provider = %attested_route.provider,
+                    route_id = %attested_route.route_id,
+                    evidence_family = %attested_route.evidence_family,
+                    requested_model = %attested_route.requested_model,
+                    provider_model = %attested_route.provider_model,
+                    canonical_model = %attested_route.canonical_model
+                )
+                .entered();
+                let verify_started_at = Instant::now();
+                let verdict = verify_evidence_with_attestation_verifiers(
+                    verification,
+                    tinfoil_quote_verifier.as_ref(),
+                    gpu_attestation_verifier.as_ref(),
+                );
+                self.record_latency(
+                    ConfidentialInferenceRouteMetricLabels::from_route(
+                        route_definition,
+                        attested_route,
+                    ),
+                    ConfidentialInferenceMetricStep::EvidenceVerification,
+                    verify_started_at.elapsed(),
+                    verdict.is_ok(),
+                );
+                verdict
+            };
+            let verdict = match verdict {
+                Ok(verdict) => verdict,
+                // Kept evidence that no longer verifies — its instance's
+                // certificate has run out, or a measurement was revoked — is
+                // given up for good, and a fresh attestation is taken.
+                Err(error) if from_kept => {
+                    tracing::warn!(
+                        provider = %route_definition.provider,
+                        route_id = %route_definition.route_id,
+                        %error,
+                        "kept provider evidence no longer verifies; attesting anew"
+                    );
+                    adapter
+                        .reject_evidence(route_definition, &fetched_evidence_digest)
+                        .await?;
+                    accept_kept_evidence = false;
+                    evidence_request.nonce = self.evidence_nonce_for(route_definition);
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            debug_assert_eq!(
+                verdict.raw_evidence_digest, fetched_evidence_digest,
+                "verdict digest must cover the exact fetched evidence bytes"
+            );
+            tracing::info!(
+                status = ?verdict.status,
+                request_allowed = verdict.request_allowed,
+                would_block_under_enforce = verdict.would_block_under_enforce,
+                "evidence verification completed"
+            );
+            if verdict.request_allowed {
+                return Ok((verdict, recovery));
+            }
+            // The policy refused the instance this evidence proves. The adapter
+            // may have another to prove: one more is tried, and one only.
+            let another = adapter
+                .reject_evidence(route_definition, &verdict.raw_evidence_digest)
+                .await?;
+            if !another || !recovery.is_empty() {
+                return Ok((verdict, recovery));
+            }
+            self.record_verdict(&verdict, false);
+            self.record_policy_failures(&verdict);
+            tracing::warn!(
+                provider = %verdict.provider,
+                route_id = %verdict.route_id,
+                "policy refused the instance proved for the route; proving another"
+            );
+            recovery.push(DispatchRecovery::PolicyDenied);
+            evidence_request.nonce = self.evidence_nonce_for(route_definition);
+        }
+    }
+
+    /// Whether kept evidence may stand in for a fresh attestation on a
+    /// route: only under [`FreshnessPolicy::PerInstance`], and never where
+    /// the registry demands per-request freshness.
+    fn accepts_kept_evidence(&self, route_definition: &RouteDefinition) -> bool {
+        matches!(self.inner.policy.freshness, FreshnessPolicy::PerInstance)
+            && !self.requires_per_request_freshness(route_definition)
     }
 
     async fn tinfoil_quote_verifier_for_raw_evidence(
@@ -3069,10 +3191,6 @@ impl ConfidentialInference {
         (self.inner.time_source)()
     }
 
-    fn cached_verdict(&self, key: &VerificationCacheKey) -> Option<AttestationVerdict> {
-        self.valid_cached_verdict(key).map(|cached| cached.verdict)
-    }
-
     /// Whether the cache still holds a verdict stored no later than
     /// `stored_until` — one that predates the caller's failed dispatch. A
     /// verdict stored after that is another request's refresh, kept as it is.
@@ -3097,7 +3215,12 @@ impl ConfidentialInference {
         None
     }
 
-    fn store_cached_verdict(&self, key: VerificationCacheKey, verdict: &AttestationVerdict) {
+    fn store_cached_verdict(
+        &self,
+        key: VerificationCacheKey,
+        verdict: &AttestationVerdict,
+        recovery: Vec<DispatchRecovery>,
+    ) {
         if !self.cache_enabled_for(&key) {
             return;
         }
@@ -3108,6 +3231,7 @@ impl ConfidentialInference {
                 key.clone(),
                 CachedVerdict {
                     verdict: verdict.clone(),
+                    recovery,
                     inserted_at: Instant::now(),
                     inserted_wall_clock_epoch_ms,
                 },
@@ -3169,7 +3293,7 @@ impl ConfidentialInference {
 
         match self.inner.policy.freshness {
             FreshnessPolicy::PerRequest => None,
-            FreshnessPolicy::PerSession => Some(ttl_ms),
+            FreshnessPolicy::PerSession | FreshnessPolicy::PerInstance => Some(ttl_ms),
             FreshnessPolicy::AllowCachedBindingMillis { millis } => {
                 let limit = ttl_ms.min(millis.0);
                 (limit > 0).then_some(limit)
@@ -3313,6 +3437,7 @@ async fn attempt_embeddings(
         response_channel_bound: verified.verdict.response_channel_bound,
         response_integrity_result: verified.verdict.response_integrity_result.clone(),
         route: verified.route,
+        recovery: verified.recovery,
     })
 }
 
@@ -3380,6 +3505,7 @@ async fn attempt_chat_stream(
         provider_model: verified.route.provider_model.clone(),
         route: verified.route,
         verdict: verified.verdict,
+        recovery: verified.recovery,
         terminal_usage: None,
     })
 }
@@ -3445,6 +3571,7 @@ async fn attempt_chat(
         response_channel_bound: verified.verdict.response_channel_bound,
         response_integrity_result: verified.verdict.response_integrity_result.clone(),
         route: verified.route,
+        recovery: verified.recovery,
     })
 }
 
@@ -4426,6 +4553,8 @@ pub struct VerifiedRoute {
     route_definition: RouteDefinition,
     route: AttestedRoute,
     verdict: AttestationVerdict,
+    /// What it took to get a verdict the policy allows so far, in order.
+    recovery: Vec<DispatchRecovery>,
 }
 
 impl VerifiedRoute {
@@ -4637,6 +4766,7 @@ impl VerifiedRoute {
                 "provider reported key rotation; refreshing evidence before retry"
             );
             rotation_refreshes += 1;
+            let mut earlier = std::mem::take(&mut refreshed.recovery);
             refreshed = refreshed
                 .client
                 .refresh_selected_route_after_key_rotation(
@@ -4646,6 +4776,9 @@ impl VerifiedRoute {
                     dispatched_at,
                 )
                 .await?;
+            earlier.push(DispatchRecovery::KeyRotation);
+            earlier.append(&mut refreshed.recovery);
+            refreshed.recovery = earlier;
         }
     }
 
@@ -4704,8 +4837,26 @@ impl VerifiedRoute {
             response_integrity_result: refreshed.verdict.response_integrity_result.clone(),
             route: refreshed.route,
             verdict: refreshed.verdict,
+            recovery: refreshed.recovery,
         })
     }
+}
+
+/// What the client had to do to dispatch a request all the same, because
+/// the provider's state had moved on. Empty when nothing was needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchRecovery {
+    /// The provider reported a key rotation as the request was sent: the
+    /// route was verified again and the request sent once more.
+    KeyRotation,
+    /// The policy refused the instance first proved for the route: another
+    /// was proved instead, and the request went to it. The refused instance
+    /// is left out of later proofs, so this is reported with each request
+    /// served by the verdict that recovered — and with no request after it.
+    /// Reference values that cover the instance would leave nothing to
+    /// recover from.
+    PolicyDenied,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -4718,6 +4869,9 @@ pub struct ConfidentialResponse<T> {
     pub response_channel_bound: bool,
     pub response_integrity_result: ResponseIntegrityResult,
     pub route: AttestedRoute,
+    /// What it took to dispatch, if anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recovery: Vec<DispatchRecovery>,
 }
 
 fn serialize_response_json<T: Serialize>(response: &ConfidentialResponse<T>) -> Result<String> {
@@ -5184,6 +5338,10 @@ impl VerificationCacheKey {
 #[derive(Clone)]
 struct CachedVerdict {
     verdict: AttestationVerdict,
+    /// What it took to get a verdict the policy allows. Served with the
+    /// verdict: a request that meets it in the cache was dispatched on the
+    /// same terms as the one that did the work.
+    recovery: Vec<DispatchRecovery>,
     inserted_at: Instant,
     inserted_wall_clock_epoch_ms: u64,
 }
@@ -5305,8 +5463,8 @@ mod tests {
     use confidential_inference_providers::{
         CacheabilityClass, CredentialKind, DcapTdxCollateralFetcher, DcapTdxCollateralResolver,
         DemoProvider, ModelIdRewrite, ModelListingBehavior, ProviderChatRequest,
-        ProviderRequestConfidentiality, SdkAppE2eeSecretKey, SourceSyncRun, StreamingSupport,
-        TinfoilFixtureProvider, TokenParameterRewrite, VeniceFixtureProvider,
+        ProviderRequestConfidentiality, RememberedEvidence, SdkAppE2eeSecretKey, SourceSyncRun,
+        StreamingSupport, TinfoilFixtureProvider, TokenParameterRewrite, VeniceFixtureProvider,
     };
     use ed25519_compact::{KeyPair, Seed};
     use flate2::{write::GzEncoder, Compression};
@@ -9040,6 +9198,7 @@ mod tests {
             requested_model: "model".into(),
             policy_digest: "sha256:test".into(),
             nonce: Some("0123456789abcdef".into()),
+            accept_kept_evidence: false,
         };
         let expected = chutes_provider_nonce("0123456789abcdef");
         for family in ["chutes_e2ee", "chutes_live_e2ee"] {
@@ -11934,6 +12093,7 @@ mod tests {
             provider_model: verified.route.provider_model.clone(),
             route: verified.route.clone(),
             verdict: verified.verdict.clone(),
+            recovery: Vec::new(),
             terminal_usage: None,
         }
     }
@@ -12016,5 +12176,706 @@ mod tests {
         assert!(error.to_string().contains("encoding_format"), "{error}");
         assert_eq!(error.dispatch_outcome(), DispatchOutcome::NotDispatched);
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
+    }
+
+    /// A route served by two instances, one under a measurement the reference
+    /// values do not cover. It keeps what it fetched the way the Chutes
+    /// adapter does, so the evidence step runs end to end against it.
+    #[derive(Clone)]
+    struct TwoInstanceProvider {
+        inner: DemoProvider,
+        /// How many dispatches to fail with a key rotation first.
+        rotations: usize,
+        /// The measurement the second instance reports instead of the
+        /// covered one, when the test wants both uncovered.
+        second_measurement: Option<&'static str>,
+        /// A third instance, under this measurement.
+        third_measurement: Option<&'static str>,
+        /// Set by a test to make the adapter go on offering kept evidence it
+        /// was told to give up, as one that kept it wrongly would.
+        offers_refused: Arc<AtomicBool>,
+        fetches: Arc<AtomicUsize>,
+        remembered_asks: Arc<AtomicUsize>,
+        dispatches: Arc<AtomicUsize>,
+        state: Arc<Mutex<TwoInstances>>,
+    }
+
+    #[derive(Default)]
+    struct TwoInstances {
+        /// Each instance's evidence, uncovered first.
+        instances: Vec<Vec<u8>>,
+        kept: Vec<(EvidenceRequest, Vec<u8>)>,
+        refused: Vec<String>,
+    }
+
+    impl TwoInstanceProvider {
+        fn new(rotations: usize, second_measurement: Option<&'static str>) -> Self {
+            Self {
+                inner: DemoProvider::valid(),
+                rotations,
+                second_measurement,
+                third_measurement: None,
+                offers_refused: Arc::new(AtomicBool::new(false)),
+                fetches: Arc::new(AtomicUsize::new(0)),
+                remembered_asks: Arc::new(AtomicUsize::new(0)),
+                dispatches: Arc::new(AtomicUsize::new(0)),
+                state: Arc::new(Mutex::new(TwoInstances::default())),
+            }
+        }
+    }
+
+    impl TwoInstanceProvider {
+        fn with_another_uncovered_instance(mut self, measurement: &'static str) -> Self {
+            self.third_measurement = Some(measurement);
+            self
+        }
+
+        fn goes_on_offering_refused_evidence(&self) {
+            self.offers_refused.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The same evidence under another TEE measurement.
+    fn under_measurement(evidence: &[u8], measurement: &str) -> Vec<u8> {
+        let mut evidence: serde_json::Value = serde_json::from_slice(evidence).unwrap();
+        evidence["tee_measurement"] = serde_json::Value::String(measurement.into());
+        serde_json::to_vec(&evidence).unwrap()
+    }
+
+    const UNCOVERED: &str = "sha256:an-uncovered-instance";
+
+    #[async_trait]
+    impl ProviderAdapter for TwoInstanceProvider {
+        fn provider_id(&self) -> &str {
+            self.inner.provider_id()
+        }
+
+        fn routes(&self) -> Vec<RouteDefinition> {
+            self.inner.routes()
+        }
+
+        async fn fetch_evidence(
+            &self,
+            route: &RouteDefinition,
+            request: &EvidenceRequest,
+        ) -> std::result::Result<Vec<u8>, ProviderError> {
+            let fetched = self.fetches.fetch_add(1, Ordering::SeqCst);
+            let covered = self.inner.fetch_evidence(route, request).await?;
+            let mut state = self.state.lock().unwrap();
+            if state.instances.is_empty() {
+                state.instances = vec![
+                    under_measurement(&covered, UNCOVERED),
+                    match self.second_measurement {
+                        Some(measurement) => under_measurement(&covered, measurement),
+                        None => covered,
+                    },
+                ];
+                if let Some(measurement) = self.third_measurement {
+                    let another = under_measurement(&state.instances[0], measurement);
+                    state.instances.insert(1, another);
+                }
+            }
+            // In turn among the ones not refused; once none is left, in turn
+            // among all, as the Chutes adapter does.
+            let mut candidates: Vec<&Vec<u8>> = state
+                .instances
+                .iter()
+                .filter(|evidence| !state.refused.contains(&sha256_digest(evidence)))
+                .collect();
+            if candidates.is_empty() {
+                candidates = state.instances.iter().collect();
+            }
+            let bytes = candidates[fetched % candidates.len()].clone();
+            if request.accept_kept_evidence {
+                state.kept.push((request.clone(), bytes.clone()));
+            }
+            Ok(bytes)
+        }
+
+        async fn remembered_evidence(
+            &self,
+            _route: &RouteDefinition,
+            request: &EvidenceRequest,
+        ) -> std::result::Result<Option<RememberedEvidence>, ProviderError> {
+            self.remembered_asks.fetch_add(1, Ordering::SeqCst);
+            if !request.accept_kept_evidence {
+                return Ok(None);
+            }
+            let state = self.state.lock().unwrap();
+            Ok(state
+                .kept
+                .iter()
+                .rfind(|(kept, bytes)| {
+                    kept.requested_model == request.requested_model
+                        && kept.policy_digest == request.policy_digest
+                        && (self.offers_refused.load(Ordering::SeqCst)
+                            || !state.refused.contains(&sha256_digest(bytes)))
+                })
+                .map(|(kept, bytes)| RememberedEvidence {
+                    request: kept.clone(),
+                    bytes: bytes.clone(),
+                }))
+        }
+
+        async fn reject_evidence(
+            &self,
+            _route: &RouteDefinition,
+            evidence_digest: &str,
+        ) -> std::result::Result<bool, ProviderError> {
+            let mut state = self.state.lock().unwrap();
+            state.refused.push(evidence_digest.to_owned());
+            Ok(state
+                .instances
+                .iter()
+                .any(|evidence| !state.refused.contains(&sha256_digest(evidence))))
+        }
+
+        async fn chat(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<ChatCompletionResponse, ProviderError> {
+            if self.dispatches.fetch_add(1, Ordering::SeqCst) < self.rotations {
+                // As the Chutes adapter does: the entry that reported the
+                // rotation loses its kept evidence.
+                if let Some(digest) = request.verified_evidence_digest() {
+                    self.state
+                        .lock()
+                        .unwrap()
+                        .kept
+                        .retain(|(_, bytes)| sha256_digest(bytes) != digest);
+                }
+                return Err(ProviderError::key_rotation(
+                    route.route_id.clone(),
+                    "test provider key changed after verification",
+                ));
+            }
+            self.inner.chat(route, request).await
+        }
+
+        async fn chat_stream(
+            &self,
+            _route: &RouteDefinition,
+            _request: ProviderChatRequest,
+        ) -> std::result::Result<crate::ProviderChatStream, ProviderError> {
+            Ok(Box::pin(futures_util::stream::iter(vec![Ok(chunk_json(
+                "ok",
+                Some("stop"),
+                true,
+            )
+            .into_bytes())])))
+        }
+    }
+
+    fn two_instance_client(
+        provider: TwoInstanceProvider,
+        policy: VerificationPolicy,
+    ) -> ConfidentialInferenceBuilder {
+        ConfidentialInference::builder()
+            .with_demo_provider()
+            .with_provider(provider)
+            .policy(policy)
+    }
+
+    /// `require_attested_e2ee`, with kept evidence allowed to stand in for a
+    /// fresh attestation.
+    fn per_instance() -> VerificationPolicy {
+        let mut policy = VerificationPolicy::require_attested_e2ee();
+        policy.freshness = FreshnessPolicy::PerInstance;
+        policy
+    }
+
+    async fn chat(
+        client: &ConfidentialInference,
+        content: &str,
+    ) -> ConfidentialResponse<ChatCompletionResponse> {
+        client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user(content))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    /// The policy refused the instance first proved; the adapter proved
+    /// another, the request went to it, and the response says so. Every
+    /// request the recovered verdict then serves says so too — one lost
+    /// response must not hide that the reference values have a gap.
+    #[tokio::test]
+    async fn a_refused_instance_is_replaced_by_another_and_each_request_on_that_verdict_says_so() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let audit = Arc::new(MemoryVerdictStore::default());
+        let metrics = Arc::new(InMemoryConfidentialInferenceMetricsRecorder::default());
+        let client = two_instance_client(
+            provider.clone(),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .verdict_store(audit.clone())
+        .metrics_recorder(metrics.clone())
+        .build()
+        .await
+        .unwrap();
+
+        let first = chat(&client, "first").await;
+
+        assert_eq!(first.recovery, vec![DispatchRecovery::PolicyDenied]);
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            2,
+            "the refused instance, then another"
+        );
+        assert_eq!(
+            first.verdict.raw_evidence_digest,
+            sha256_digest(&provider.state.lock().unwrap().instances[1]),
+            "dispatched on the evidence of the instance that was allowed"
+        );
+        {
+            let records = audit.records.lock().unwrap();
+            assert_eq!(records.len(), 2, "both verdicts are on record");
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|record| !record.request_allowed)
+                    .count(),
+                1
+            );
+            assert!(records.iter().all(|record| !record.cache_hit));
+        }
+        assert!(
+            metrics
+                .events()
+                .iter()
+                .any(|event| matches!(event, ConfidentialInferenceMetricEvent::PolicyFailure(_))),
+            "the refusal that was recovered from is a policy failure on record"
+        );
+
+        let second = chat(&client, "second").await;
+        assert_eq!(
+            second.recovery,
+            vec![DispatchRecovery::PolicyDenied],
+            "a request served from the cache was dispatched on the same terms"
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 2, "from the cache");
+        assert_eq!(
+            provider.remembered_asks.load(Ordering::SeqCst),
+            0,
+            "the default policy is never answered with kept evidence"
+        );
+    }
+
+    /// Once that verdict has expired, the allowed instance's kept evidence
+    /// stands in for an attestation, and nothing is refused that time.
+    #[tokio::test]
+    async fn after_the_verdict_expires_the_kept_evidence_of_the_allowed_instance_stands_in() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let mut policy = per_instance();
+        policy.verdict_ttl_millis = Millis(300);
+        let client = two_instance_client(provider.clone(), policy)
+            .build()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            chat(&client, "first").await.recovery,
+            vec![DispatchRecovery::PolicyDenied]
+        );
+        chat(&client, "second").await;
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            2,
+            "the verdict is cached as under `per_session`"
+        );
+        assert_eq!(provider.remembered_asks.load(Ordering::SeqCst), 2);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let later = chat(&client, "later").await;
+        assert!(later.recovery.is_empty(), "nothing was refused this time");
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            2,
+            "no third attestation: the kept evidence stood in"
+        );
+    }
+
+    /// Kept evidence is verified again, not trusted: altered after it was
+    /// kept, it is refused like any other, and the request still goes out on
+    /// evidence that passed.
+    #[tokio::test]
+    async fn kept_evidence_is_verified_again_not_trusted() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let mut policy = per_instance();
+        policy.verdict_ttl_millis = Millis(300);
+        let client = two_instance_client(provider.clone(), policy)
+            .build()
+            .await
+            .unwrap();
+        chat(&client, "first").await;
+
+        {
+            let mut state = provider.state.lock().unwrap();
+            let allowed = state.instances[1].clone();
+            let tampered = under_measurement(&allowed, "sha256:a-measurement-nobody-pins");
+            for (_, bytes) in state.kept.iter_mut() {
+                if *bytes == allowed {
+                    *bytes = tampered.clone();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let later = chat(&client, "later").await;
+        assert_eq!(
+            later.recovery,
+            vec![DispatchRecovery::PolicyDenied],
+            "the altered evidence was refused, and another instance proved"
+        );
+        assert_eq!(
+            later.verdict.raw_evidence_digest,
+            sha256_digest(&provider.state.lock().unwrap().instances[1]),
+            "dispatched on evidence that passed verification"
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 3);
+    }
+
+    /// When the policy covers none of the instances, one more is proved
+    /// after the first refusal and one only: the request ends in the policy
+    /// denial the caller already knows, and nothing of it is cached.
+    #[tokio::test]
+    async fn two_refusals_end_in_the_policy_denial_after_exactly_two_proofs() {
+        let provider = TwoInstanceProvider::new(0, Some("sha256:another-uncovered-instance"));
+        let client = two_instance_client(
+            provider.clone(),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        for (fetches, why) in [
+            (2, "the refused one, then the other"),
+            (3, "nothing is left to try"),
+        ] {
+            let error = client
+                .chat_completions()
+                .model("gpt-oss-120b")
+                .message(ChatMessage::user("nobody covered"))
+                .send()
+                .await
+                .expect_err("no instance the policy covers");
+            assert!(
+                matches!(error, ClientError::PolicyDenied { .. }),
+                "{error:?}"
+            );
+            assert_eq!(provider.fetches.load(Ordering::SeqCst), fetches, "{why}");
+        }
+    }
+
+    /// A provider with one instance has nothing to swap in: the refusal is
+    /// final at the first proof.
+    #[tokio::test]
+    async fn a_provider_with_one_instance_keeps_a_refusal_final() {
+        // Both instances under one measurement are one instance.
+        let provider = TwoInstanceProvider::new(0, Some(UNCOVERED));
+        let client = two_instance_client(
+            provider.clone(),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        let error = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("uncovered"))
+            .send()
+            .await
+            .expect_err("the only instance is not covered");
+        assert!(
+            matches!(error, ClientError::PolicyDenied { .. }),
+            "{error:?}"
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 1);
+    }
+
+    /// A key rotation reported as the request goes out adds its own entry,
+    /// after the refusal, and the route is verified again on kept evidence.
+    #[tokio::test]
+    async fn a_rotation_after_a_refusal_reports_both_in_order() {
+        let provider = TwoInstanceProvider::new(1, None);
+        let client = two_instance_client(provider.clone(), per_instance())
+            .build()
+            .await
+            .unwrap();
+
+        let response = chat(&client, "refuse, then rotate").await;
+
+        assert_eq!(
+            response.recovery,
+            vec![
+                DispatchRecovery::PolicyDenied,
+                DispatchRecovery::KeyRotation
+            ]
+        );
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            3,
+            "verified again on a fresh attestation: the entry that reported the rotation \
+             lost its kept evidence"
+        );
+        assert_eq!(provider.dispatches.load(Ordering::SeqCst), 2);
+    }
+
+    /// The whole sequence in one request: refused, rotated, refused again,
+    /// then through — each step in its place.
+    #[tokio::test]
+    async fn a_rotation_into_another_refusal_reports_the_whole_sequence() {
+        let provider = TwoInstanceProvider::new(1, None)
+            .with_another_uncovered_instance("sha256:another-uncovered-instance");
+        let client = two_instance_client(provider.clone(), per_instance())
+            .build()
+            .await
+            .unwrap();
+
+        let response = chat(&client, "refuse, rotate, refuse, through").await;
+
+        assert_eq!(
+            response.recovery,
+            vec![
+                DispatchRecovery::PolicyDenied,
+                DispatchRecovery::KeyRotation,
+                DispatchRecovery::PolicyDenied
+            ]
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 4);
+    }
+
+    /// A stream says what it took before its first chunk, like the verdict.
+    #[tokio::test]
+    async fn a_stream_says_what_it_took_before_the_first_chunk() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let client = two_instance_client(provider.clone(), per_instance())
+            .registry(custom_signed_streaming_demo_registry())
+            .trusted_artifact_signing_key(custom_trusted_signing_key())
+            .compatibility_matrix(streaming_demo_compatibility_matrix())
+            .build()
+            .await
+            .unwrap();
+
+        let stream = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("stream"))
+            .streaming()
+            .await
+            .unwrap();
+
+        assert_eq!(stream.recovery, vec![DispatchRecovery::PolicyDenied]);
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    /// Only `PerInstance` lets kept evidence stand in; every other freshness
+    /// policy is never asked and attests anew. The refusal still counts, so
+    /// the refused instance is passed over.
+    #[tokio::test]
+    async fn only_per_instance_is_answered_with_kept_evidence() {
+        let cases = [
+            (FreshnessPolicy::PerRequest, false),
+            (FreshnessPolicy::PerSession, false),
+            (FreshnessPolicy::PerInstance, true),
+            (
+                FreshnessPolicy::AllowCachedBindingMillis {
+                    millis: Millis(600_000),
+                },
+                false,
+            ),
+        ];
+        for (freshness, accepts) in cases {
+            let mut policy = VerificationPolicy::require_attested_e2ee();
+            policy.freshness = freshness.clone();
+            let client = ConfidentialInference::builder()
+                .with_demo_provider()
+                .policy(policy)
+                .build()
+                .await
+                .unwrap();
+            let route = client
+                .inner
+                .registry
+                .matching_routes(None, "gpt-oss-120b")
+                .remove(0)
+                .1;
+            assert_eq!(
+                client.accepts_kept_evidence(route),
+                accepts,
+                "{freshness:?}"
+            );
+        }
+
+        // A route whose registry entry demands per-request freshness is never
+        // served kept evidence, whatever the policy.
+        let client = ConfidentialInference::builder()
+            .with_demo_provider()
+            .build()
+            .await
+            .unwrap();
+        let mut route = client
+            .inner
+            .registry
+            .matching_routes(None, "gpt-oss-120b")
+            .remove(0)
+            .1
+            .clone();
+        route.freshness_class = confidential_inference_attestation::FreshnessClass::PerRequest;
+        let client = two_instance_client(TwoInstanceProvider::new(0, None), per_instance())
+            .build()
+            .await
+            .unwrap();
+        assert!(!client.accepts_kept_evidence(&route));
+    }
+
+    /// Kept evidence that stops verifying is given up, and the request still
+    /// goes out — on a fresh attestation of an instance that is left.
+    #[tokio::test]
+    async fn kept_evidence_that_stops_verifying_is_given_up_and_the_request_still_goes_out() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let mut policy = per_instance();
+        policy.verdict_ttl_millis = Millis(300);
+        let client = two_instance_client(provider.clone(), policy)
+            .build()
+            .await
+            .unwrap();
+        chat(&client, "first").await;
+
+        provider.state.lock().unwrap().kept[1].1 = b"{ not evidence".to_vec();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let later = chat(&client, "later").await;
+        assert!(later.recovery.is_empty(), "nothing was refused this time");
+        assert_eq!(
+            later.verdict.raw_evidence_digest,
+            sha256_digest(&provider.state.lock().unwrap().instances[1]),
+            "attested anew, on the instance that is left"
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 3);
+        assert!(
+            provider
+                .state
+                .lock()
+                .unwrap()
+                .refused
+                .contains(&sha256_digest(b"{ not evidence")),
+            "the client told the adapter to give that evidence up"
+        );
+    }
+
+    /// Kept evidence that fails verification is asked for at most once,
+    /// whatever the adapter does: one that goes on offering it gets a fresh
+    /// attestation all the same, and no endless asking.
+    #[tokio::test]
+    async fn kept_evidence_that_stops_verifying_is_asked_for_once_whatever_the_adapter_offers() {
+        let provider = TwoInstanceProvider::new(0, None);
+        let mut policy = per_instance();
+        policy.verdict_ttl_millis = Millis(300);
+        let client = two_instance_client(provider.clone(), policy)
+            .build()
+            .await
+            .unwrap();
+        chat(&client, "first").await;
+
+        provider.goes_on_offering_refused_evidence();
+        provider.state.lock().unwrap().kept[1].1 = b"{ not evidence".to_vec();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let later = tokio::time::timeout(Duration::from_secs(5), chat(&client, "later"))
+            .await
+            .expect("the asking ends");
+        assert!(later.recovery.is_empty(), "nothing was refused this time");
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            3,
+            "one fresh attestation, and no second round of asking"
+        );
+    }
+
+    /// However many instances are refused, one more is tried after the first
+    /// refusal and one only.
+    #[tokio::test]
+    async fn a_third_refusal_is_not_tried_for() {
+        let provider = TwoInstanceProvider::new(0, Some("sha256:second-uncovered"))
+            .with_another_uncovered_instance("sha256:third-uncovered");
+        let client = two_instance_client(
+            provider.clone(),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        let error = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("three uncovered"))
+            .send()
+            .await
+            .expect_err("no instance the policy covers");
+        assert!(
+            matches!(error, ClientError::PolicyDenied { .. }),
+            "{error:?}"
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 2);
+    }
+
+    /// The Responses API wraps a chat response; what it took carries over.
+    #[tokio::test]
+    async fn the_responses_api_carries_what_it_took_too() {
+        let client = two_instance_client(
+            TwoInstanceProvider::new(0, None),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .build()
+        .await
+        .unwrap();
+
+        let response = client
+            .responses()
+            .model("gpt-oss-120b")
+            .text_input("through the other instance")
+            .max_output_tokens(64)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.recovery, vec![DispatchRecovery::PolicyDenied]);
+    }
+
+    /// What a client sends out over JSON carries the signal, and leaves it
+    /// out when there is nothing to say.
+    #[tokio::test]
+    async fn a_response_leaves_an_empty_recovery_out_of_its_json() {
+        let client = two_instance_client(
+            TwoInstanceProvider::new(0, None),
+            VerificationPolicy::require_attested_e2ee(),
+        )
+        .build()
+        .await
+        .unwrap();
+        let recovered = serde_json::to_value(chat(&client, "first").await).unwrap();
+        assert_eq!(recovered["recovery"], serde_json::json!(["policy_denied"]));
+
+        let mut policy = per_instance();
+        policy.verdict_ttl_millis = Millis(300);
+        let client = two_instance_client(TwoInstanceProvider::new(0, None), policy)
+            .build()
+            .await
+            .unwrap();
+        chat(&client, "first").await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let untouched = serde_json::to_value(chat(&client, "later").await).unwrap();
+        assert!(untouched.get("recovery").is_none());
+        let round_trip: ConfidentialResponse<ChatCompletionResponse> =
+            serde_json::from_value(untouched).unwrap();
+        assert!(round_trip.recovery.is_empty());
     }
 }

@@ -1,8 +1,8 @@
-use confidential_inference_attestation::{CheckResult, VerificationStatus};
+use confidential_inference_attestation::{CheckResult, FreshnessPolicy, VerificationStatus};
 use confidential_inference_openai::ChatMessage;
 use confidential_inference_sdk::{ClientError, ConfidentialInference};
 use confidential_inference_trust::{
-    keygen, load_signing_key, pin_chutes, pin_tinfoil, ppq, redpill,
+    keygen, load_signing_key, parse_freshness, pin_chutes, pin_tinfoil, ppq, redpill,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +14,7 @@ use std::{
 const USAGE: &str = "usage:
   confidential-inference-trust keygen --out <dir>
   confidential-inference-trust pin chutes --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
-      --key-dir <dir> --out <dir> [--captures <n>] [--valid-days <d>] [--smoke-chat <prompt>]
+      --key-dir <dir> --out <dir> [--captures <n>] [--valid-days <d>] [--freshness <mode>] [--smoke-chat <prompt>]
   confidential-inference-trust pin tinfoil --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
       --key-dir <dir> --out <dir> [--valid-days <d>] [--smoke-chat <prompt>]
   confidential-inference-trust pin ppq --model <provider-model[,provider-model...]> --canonical-model <name[,name...]>
@@ -24,7 +24,9 @@ const USAGE: &str = "usage:
 
 pin chutes reads CHUTES_API_KEY; pin tinfoil reads TINFOIL_API_KEY; pin ppq reads PPQ_API_KEY;
 pin redpill reads REDPILL_API_KEY. Tinfoil and PPQ pins require Sigstore-verified release measurements;
-Chutes pins observed verified evidence. Artifacts are valid for --valid-days (default 7).";
+Chutes pins observed verified evidence. Artifacts are valid for --valid-days (default 7).
+--freshness (pin chutes) is the mode the node serves under: per_session (default) or per_instance, which
+lets it attest an instance once for as long as the instance keeps its key.";
 
 fn main() {
     // The library reports progress as `tracing` events; print them for the CLI.
@@ -55,6 +57,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "--out",
                     "--captures",
                     "--valid-days",
+                    "--freshness",
                     "--smoke-chat",
                 ],
                 "tinfoil" | "ppq" | "redpill" => &[
@@ -77,6 +80,12 @@ fn run() -> Result<(), Box<dyn Error>> {
                 out: PathBuf::from(required(&flags, "--out")?),
                 captures: optional_number(&flags, "--captures", 3)?,
                 valid_days: optional_number(&flags, "--valid-days", 7)?,
+                freshness: parse_freshness(
+                    flags
+                        .get("--freshness")
+                        .map(String::as_str)
+                        .unwrap_or("per_session"),
+                )?,
                 smoke_chat: flags.get("--smoke-chat").cloned(),
             };
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -94,6 +103,8 @@ struct PinOptions {
     out: PathBuf,
     captures: u64,
     valid_days: u64,
+    /// Chutes only: the freshness the pin records for the node to serve under.
+    freshness: FreshnessPolicy,
     smoke_chat: Option<String>,
 }
 
@@ -111,6 +122,7 @@ async fn pin(provider: &str, options: PinOptions) -> Result<(), Box<dyn Error>> 
                 options.valid_days,
                 &[],
                 &signer,
+                options.freshness.clone(),
             )
             .await?;
             (pinned, left_out)

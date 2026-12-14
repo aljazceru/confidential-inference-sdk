@@ -95,6 +95,7 @@ fn request(model: &str) -> EvidenceRequest {
         requested_model: model.into(),
         policy_digest: "sha256:live-smoke-test".into(),
         nonce: Some(TEST_NONCE.into()),
+        accept_kept_evidence: false,
     }
 }
 

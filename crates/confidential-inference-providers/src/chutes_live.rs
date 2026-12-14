@@ -32,7 +32,7 @@ use crate::provider::EvidenceStateStore;
 use crate::tls::{reqwest_client_builder, CONNECT_TIMEOUT, FETCH_REQUEST_TIMEOUT, READ_TIMEOUT};
 use crate::{
     EvidenceRequest, ProviderAdapter, ProviderChatRequest, ProviderChatStream, ProviderError,
-    ProviderRequestConfidentiality, Result, RouteDefinition,
+    ProviderRequestConfidentiality, RememberedEvidence, Result, RouteDefinition,
 };
 
 const ML_KEM_768_PUBLIC_KEY_BYTES: usize = 1_184;
@@ -95,6 +95,22 @@ struct AttestedChutesInstance {
     chute_id: String,
     instance_id: String,
     e2e_public_key_base64: String,
+    /// The evidence as fetched and the request it answered, for a client
+    /// that may be back for it: proving this instance again is then a
+    /// verification and no attestation call.
+    evidence: Option<KeptEvidence>,
+}
+
+#[derive(Clone, Debug)]
+struct KeptEvidence {
+    request: EvidenceRequest,
+    bytes: Vec<u8>,
+}
+
+/// The instance an evidence proved, by id and key.
+fn same_instance(instance: &DiscoveredInstance, attested: &AttestedChutesInstance) -> bool {
+    instance.instance_id == attested.instance_id
+        && instance.e2e_pubkey == attested.e2e_public_key_base64
 }
 
 /// A one-time token, and the batch it was taken from.
@@ -145,13 +161,48 @@ impl DiscoveryBatch {
         if !self.is_live() {
             return None;
         }
-        let instance = self.instances.iter_mut().find(|instance| {
-            instance.instance_id == attested.instance_id
-                && instance.e2e_pubkey == attested.e2e_public_key_base64
-        })?;
+        let instance = self
+            .instances
+            .iter_mut()
+            .find(|instance| same_instance(instance, attested))?;
         instance.nonces.pop_front().map(|nonce| InvocationToken {
             nonce,
             generation: self.generation,
+        })
+    }
+}
+
+/// Instances the client's policy refused. A refusal is a property of the
+/// instance under a policy the client keeps for its life, so it lasts as
+/// long as this adapter does; the oldest fall out once a route has more than
+/// a chute could list.
+#[derive(Debug, Default)]
+struct RefusedInstances {
+    by_route: Mutex<BTreeMap<String, VecDeque<(String, String)>>>,
+}
+
+impl RefusedInstances {
+    const MAX_PER_ROUTE: usize = 32;
+
+    fn refuse(&self, route_id: &str, instance_id: &str, key: &str) -> Result<()> {
+        let mut by_route = self.by_route.lock().map_err(|_| {
+            ProviderError::Adapter("Chutes refused-instance state lock is poisoned".into())
+        })?;
+        let refused = by_route.entry(route_id.to_owned()).or_default();
+        refused.push_back((instance_id.to_owned(), key.to_owned()));
+        while refused.len() > Self::MAX_PER_ROUTE {
+            refused.pop_front();
+        }
+        Ok(())
+    }
+
+    fn contains(&self, route_id: &str, instance_id: &str, key: &str) -> bool {
+        self.by_route.lock().is_ok_and(|by_route| {
+            by_route.get(route_id).is_some_and(|refused| {
+                refused.iter().any(|(refused_id, refused_key)| {
+                    refused_id == instance_id && refused_key == key
+                })
+            })
         })
     }
 }
@@ -181,18 +232,31 @@ impl DiscoveryCache {
     /// The instance the next evidence fetch proves: the batch's usable ones
     /// taken in turn. One batch serves several proofs — a pin takes three per
     /// model seconds apart, and a denied or failed one is tried again at
-    /// once — and they must not all land on the first listed.
-    fn next_instance<'a>(&self, batch: &'a DiscoveryBatch) -> Option<&'a DiscoveredInstance> {
+    /// once — and they must not all land on the first listed. Instances the
+    /// client's policy refused are skipped while any other is left; once
+    /// none is, they are proved like the rest, so a route the policy covers
+    /// no instance of still ends in a refusal the client can report.
+    fn next_instance<'a>(
+        &self,
+        batch: &'a DiscoveryBatch,
+        wanted: impl Fn(&DiscoveredInstance) -> bool,
+    ) -> Option<&'a DiscoveredInstance> {
         let usable: Vec<&DiscoveredInstance> = batch
             .instances
             .iter()
             .filter(|instance| instance.is_usable())
             .collect();
-        if usable.is_empty() {
+        let wanted: Vec<&DiscoveredInstance> = usable
+            .iter()
+            .copied()
+            .filter(|instance| wanted(instance))
+            .collect();
+        let candidates = if wanted.is_empty() { usable } else { wanted };
+        if candidates.is_empty() {
             return None;
         }
-        let pick = self.picks.fetch_add(1, Ordering::Relaxed) as usize % usable.len();
-        usable.get(pick).copied()
+        let pick = self.picks.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
+        candidates.get(pick).copied()
     }
 
     /// Ends the batch a refused token came from, unless a newer batch has
@@ -224,6 +288,7 @@ pub struct ChutesHttpProvider {
     client: reqwest::Client,
     nras_client: Option<NvidiaNrasRemoteClient>,
     attested_instances: Arc<Mutex<EvidenceStateStore<AttestedChutesInstance>>>,
+    refused_instances: Arc<RefusedInstances>,
     discoveries: Arc<DiscoveryCache>,
     /// Model → chute by route id: Chutes does not change it for a name, so it
     /// is resolved again only when a discovery finds the chute gone.
@@ -264,6 +329,7 @@ impl ChutesHttpProvider {
             client,
             nras_client,
             attested_instances: Arc::new(Mutex::new(EvidenceStateStore::new())),
+            refused_instances: Arc::new(RefusedInstances::default()),
             discoveries: Arc::new(DiscoveryCache::default()),
             chute_ids: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -451,6 +517,33 @@ impl ChutesHttpProvider {
         route: &RouteDefinition,
         request: &ProviderChatRequest,
     ) -> Result<(AttestedChutesInstance, InvocationToken)> {
+        let taken = self.take_attested_invocation_for(route, request).await;
+        // The entry that reported a rotation is no longer good to dispatch
+        // on, so its evidence is not offered in place of an attestation
+        // either: the client would be sent back to the instance that just
+        // failed. Another instance's is, and a fresh attestation comes next.
+        if taken.as_ref().is_err_and(ProviderError::is_key_rotation) {
+            self.drop_kept_evidence(route, request);
+        }
+        taken
+    }
+
+    fn drop_kept_evidence(&self, route: &RouteDefinition, request: &ProviderChatRequest) {
+        let Some(digest) = request.verified_evidence_digest() else {
+            return;
+        };
+        if let Ok(mut store) = self.attested_instances.lock() {
+            if let Some(attested) = store.get_mut(&route.route_id, digest) {
+                attested.evidence = None;
+            }
+        }
+    }
+
+    async fn take_attested_invocation_for(
+        &self,
+        route: &RouteDefinition,
+        request: &ProviderChatRequest,
+    ) -> Result<(AttestedChutesInstance, InvocationToken)> {
         let attested = self
             .attested_instances
             .lock()
@@ -520,6 +613,7 @@ impl ChutesHttpProvider {
     async fn refused_token<T>(
         &self,
         route: &RouteDefinition,
+        request: &ProviderChatRequest,
         token: &InvocationToken,
         outcome: Result<T>,
     ) -> Result<T> {
@@ -531,6 +625,7 @@ impl ChutesHttpProvider {
                 self.discoveries
                     .expire(&route.route_id, token.generation)
                     .await;
+                self.drop_kept_evidence(route, request);
                 Err(ProviderError::key_rotation(
                     route.route_id.clone(),
                     format!(
@@ -581,7 +676,13 @@ impl ProviderAdapter for ChutesHttpProvider {
         let chute_id = self.chute_id(route).await?;
         let instance = self
             .discoveries
-            .next_instance(&self.discovery_batch(route, &chute_id).await?)
+            .next_instance(&self.discovery_batch(route, &chute_id).await?, |instance| {
+                !self.refused_instances.contains(
+                    &route.route_id,
+                    &instance.instance_id,
+                    &instance.e2e_pubkey,
+                )
+            })
             .ok_or_else(|| {
                 ProviderError::Unavailable("Chutes has no active ML-KEM-768 E2EE instance".into())
             })?
@@ -616,7 +717,6 @@ impl ProviderAdapter for ChutesHttpProvider {
             gpu_attestation,
         };
         let serialized = serde_json::to_vec(&capture)?;
-
         self.attested_instances
             .lock()
             .map_err(|_| {
@@ -630,9 +730,96 @@ impl ProviderAdapter for ChutesHttpProvider {
                     chute_id,
                     instance_id: instance.instance_id,
                     e2e_public_key_base64: instance.e2e_pubkey,
+                    evidence: request.accept_kept_evidence.then(|| KeptEvidence {
+                        request: request.clone(),
+                        bytes: serialized.clone(),
+                    }),
                 },
             );
         Ok(serialized)
+    }
+
+    async fn remembered_evidence(
+        &self,
+        route: &RouteDefinition,
+        request: &EvidenceRequest,
+    ) -> Result<Option<RememberedEvidence>> {
+        if !request.accept_kept_evidence {
+            return Ok(None);
+        }
+        ensure_chutes_route(route, &self.provider_id)?;
+        let chute_id = self.chute_id(route).await?;
+        let batch = self.discovery_batch(route, &chute_id).await?;
+        let store = self.attested_instances.lock().map_err(|_| {
+            ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
+        })?;
+        let found = store
+            .entries_for_route(&route.route_id)
+            .filter_map(|(_, attested)| attested.evidence.as_ref().map(|kept| (attested, kept)))
+            .find(|(attested, kept)| {
+                kept.request.requested_model == request.requested_model
+                    && kept.request.policy_digest == request.policy_digest
+                    // Live: listed now under the key it was attested with.
+                    // Chutes makes that key inside the TEE when the instance
+                    // starts, so the same key is the same launch — the
+                    // measurements the evidence attested.
+                    && batch
+                        .instances
+                        .iter()
+                        .any(|instance| same_instance(instance, attested))
+                    && !self.refused_instances.contains(
+                        &route.route_id,
+                        &attested.instance_id,
+                        &attested.e2e_public_key_base64,
+                    )
+            })
+            .map(|(_, kept)| RememberedEvidence {
+                request: kept.request.clone(),
+                bytes: kept.bytes.clone(),
+            });
+        Ok(found)
+    }
+
+    async fn reject_evidence(
+        &self,
+        route: &RouteDefinition,
+        evidence_digest: &str,
+    ) -> Result<bool> {
+        ensure_chutes_route(route, &self.provider_id)?;
+        let refused = {
+            let mut store = self.attested_instances.lock().map_err(|_| {
+                ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
+            })?;
+            store
+                .get_mut(&route.route_id, evidence_digest)
+                .map(|attested| {
+                    attested.evidence = None;
+                    (
+                        attested.chute_id.clone(),
+                        attested.instance_id.clone(),
+                        attested.e2e_public_key_base64.clone(),
+                    )
+                })
+        };
+        // Evidence this adapter did not fetch says nothing about what else it
+        // could prove.
+        let Some((chute_id, instance_id, key)) = refused else {
+            return Ok(false);
+        };
+        self.refused_instances
+            .refuse(&route.route_id, &instance_id, &key)?;
+        let batch = self.discovery_batch(route, &chute_id).await?;
+        Ok(batch
+            .instances
+            .iter()
+            .filter(|instance| instance.is_usable())
+            .any(|instance| {
+                !self.refused_instances.contains(
+                    &route.route_id,
+                    &instance.instance_id,
+                    &instance.e2e_pubkey,
+                )
+            }))
     }
 
     async fn chat(
@@ -653,6 +840,7 @@ impl ProviderAdapter for ChutesHttpProvider {
         let body = self
             .refused_token(
                 route,
+                &request,
                 &token,
                 checked_response_bytes(response, "Chutes E2EE invocation").await,
             )
@@ -686,6 +874,7 @@ impl ProviderAdapter for ChutesHttpProvider {
         let response = self
             .refused_token(
                 route,
+                &request,
                 &token,
                 checked_stream_response(response, "Chutes E2EE stream").await,
             )
@@ -1155,6 +1344,7 @@ mod tests {
             requested_model: "m".into(),
             policy_digest: "sha256:test".into(),
             nonce: None,
+            accept_kept_evidence: false,
         };
         let error = provider
             .fetch_evidence(&route, &request)
@@ -1171,6 +1361,7 @@ mod tests {
             requested_model: "m".into(),
             policy_digest: "sha256:test".into(),
             nonce: Some("00".repeat(32)),
+            accept_kept_evidence: false,
         };
         let error = provider
             .fetch_evidence(&route, &request)
@@ -1799,6 +1990,7 @@ mod discovery_tests {
             requested_model: "m".into(),
             policy_digest: "sha256:test".into(),
             nonce: Some("00".repeat(32)),
+            accept_kept_evidence: false,
         }
     }
 
@@ -2222,5 +2414,553 @@ mod discovery_tests {
             .expect_err("no usable instance");
         assert!(matches!(error, ProviderError::Unavailable(_)), "{error}");
         assert_eq!(relay.count("GET /instances/"), 0);
+    }
+
+    /// What a client asks when it may be back for evidence it already has.
+    fn accepting_kept() -> EvidenceRequest {
+        EvidenceRequest {
+            accept_kept_evidence: true,
+            ..evidence_request()
+        }
+    }
+
+    fn proved_instance(evidence: &[u8]) -> String {
+        serde_json::from_slice::<ChutesLiveEvidence>(evidence)
+            .unwrap()
+            .instance_id
+    }
+
+    /// A request that accepts no kept evidence — a pin's — gets the instance
+    /// attested for it and keeps nothing.
+    async fn kept_entries(route: &RouteDefinition, provider: &ChutesHttpProvider) -> usize {
+        provider
+            .attested_instances
+            .lock()
+            .unwrap()
+            .entries_for_route(&route.route_id)
+            .filter(|(_, attested)| attested.evidence.is_some())
+            .count()
+    }
+
+    /// Kept evidence proves its instance again with no attestation: one call
+    /// to see whether the instance is still listed under its key, and the
+    /// bytes the adapter already has.
+    #[tokio::test]
+    async fn a_live_instance_is_proved_again_from_kept_evidence_without_an_attestation() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, LONG), one_instance(10, LONG)],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let fetched = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the instance is listed under the same key");
+
+        assert_eq!(kept.bytes, fetched);
+        assert_eq!(
+            kept.request.nonce,
+            evidence_request().nonce,
+            "it comes with the request it answered, whose nonce it quotes"
+        );
+        assert_eq!(relay.count("GET /instances/"), 1, "no second attestation");
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "the live batch says whether the instance is still listed"
+        );
+        // The kept bytes are the attested instance's: a request goes out on
+        // them, and a dispatch that succeeded costs the kept copy nothing.
+        provider
+            .chat(&route, chat_request(&kept.bytes))
+            .await
+            .unwrap();
+        assert_eq!(relay.count("POST /e2e/invoke"), 1);
+        assert!(
+            provider
+                .remembered_evidence(&route, &accepting_kept())
+                .await
+                .unwrap()
+                .is_some(),
+            "still kept after a dispatch that succeeded"
+        );
+    }
+
+    /// Two instances under one key are two instances: a refusal of one is
+    /// not a refusal of the other.
+    #[tokio::test]
+    async fn two_instances_under_one_key_are_two_instances() {
+        let (_relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 10), ("i-2", "instance", 10)],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        let first = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let second = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_eq!(proved_instance(&first), "i-1");
+        assert_eq!(proved_instance(&second), "i-2");
+
+        assert!(provider
+            .reject_evidence(&route, &sha256_digest(&first))
+            .await
+            .unwrap());
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the other instance, under the same key");
+        assert_eq!(kept.bytes, second);
+    }
+
+    /// A request that accepts no kept evidence is offered none, and the
+    /// evidence fetched for it is kept for nobody.
+    #[tokio::test]
+    async fn evidence_fetched_for_a_request_that_accepts_none_is_kept_for_nobody() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, LONG), one_instance(10, LONG)],
+            vec![],
+            None,
+        )
+        .await;
+        provider
+            .fetch_evidence(&route, &evidence_request())
+            .await
+            .unwrap();
+        assert_eq!(kept_entries(&route, &provider).await, 0, "nothing is kept");
+
+        let fetched = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_eq!(
+            kept_entries(&route, &provider).await,
+            1,
+            "kept for a client that may be back"
+        );
+        assert!(
+            provider
+                .remembered_evidence(&route, &evidence_request())
+                .await
+                .unwrap()
+                .is_none(),
+            "and offered to nobody who did not accept it"
+        );
+        let again = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("offered to one who does");
+        assert_eq!(again.bytes, fetched);
+        assert_eq!(relay.count("GET /instances/"), 2);
+    }
+
+    /// Kept evidence answers for one model under one policy: what was fetched
+    /// for another is not offered.
+    #[tokio::test]
+    async fn kept_evidence_of_another_model_or_policy_is_not_offered() {
+        let (_relay, provider, route) = spawn(
+            vec![one_instance(10, LONG), one_instance(10, LONG)],
+            vec![],
+            None,
+        )
+        .await;
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        for (model, policy) in [("other-model", "sha256:test"), ("m", "sha256:other-policy")] {
+            let asked = EvidenceRequest {
+                requested_model: model.into(),
+                policy_digest: policy.into(),
+                ..accepting_kept()
+            };
+            assert!(
+                provider
+                    .remembered_evidence(&route, &asked)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{model} / {policy}"
+            );
+        }
+    }
+
+    /// Kept evidence proves an instance and a key. Once the instance is
+    /// listed under another key, it is another launch: nothing the client
+    /// verified is offered.
+    #[tokio::test]
+    async fn an_instance_no_longer_listed_with_the_same_key_is_not_offered_again() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, SHORT),
+                Listing::Dated(vec![("i-1", "other", 10)], LONG),
+            ],
+            vec![],
+            None,
+        )
+        .await;
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert!(
+            provider
+                .remembered_evidence(&route, &accepting_kept())
+                .await
+                .unwrap()
+                .is_some(),
+            "while the batch that listed it lives"
+        );
+        tokio::time::sleep(WAIT_OUT).await;
+
+        assert!(
+            provider
+                .remembered_evidence(&route, &accepting_kept())
+                .await
+                .unwrap()
+                .is_none(),
+            "the instance was rekeyed: the kept evidence is not offered"
+        );
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "seen through a fresh batch"
+        );
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the adapter attests nothing itself"
+        );
+    }
+
+    /// A refusal is final for that evidence, and the adapter says whether
+    /// another instance can be proved. Once none is left it proves one all
+    /// the same, so a route the policy covers no instance of still ends in a
+    /// refusal the client can report.
+    #[tokio::test]
+    async fn refused_evidence_is_not_offered_again_and_another_instance_is_proved() {
+        let listed = || {
+            vec![
+                Listing::Dated(vec![("i-1", "instance", 10), ("i-2", "other", 10)], LONG),
+                Listing::Dated(vec![("i-1", "instance", 10), ("i-2", "other", 10)], LONG),
+            ]
+        };
+        let (relay, provider, route) = spawn(listed(), vec![], None).await;
+        let first = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let second = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_ne!(proved_instance(&first), proved_instance(&second));
+
+        assert!(
+            !provider
+                .reject_evidence(&route, "sha256:evidence-this-adapter-never-fetched")
+                .await
+                .unwrap(),
+            "evidence the adapter did not fetch says nothing about what else it could prove"
+        );
+        assert!(
+            provider
+                .reject_evidence(&route, &sha256_digest(&first))
+                .await
+                .unwrap(),
+            "another instance is listed"
+        );
+        assert_eq!(
+            kept_entries(&route, &provider).await,
+            1,
+            "the refused evidence is no longer kept"
+        );
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the other instance's evidence");
+        assert_eq!(
+            kept.bytes, second,
+            "the refused evidence is not offered again"
+        );
+        assert!(
+            !provider
+                .reject_evidence(&route, &sha256_digest(&second))
+                .await
+                .unwrap(),
+            "nothing is left to prove"
+        );
+        assert!(provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .is_none());
+
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.count("GET /instances/"),
+            3,
+            "an instance is proved all the same"
+        );
+    }
+
+    /// A refusal is the instance's, not one evidence's: other evidence of the
+    /// same instance, kept from an earlier proof, is not offered either.
+    #[tokio::test]
+    async fn other_evidence_of_a_refused_instance_is_not_offered_either() {
+        let (_relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 10), ("i-2", "other", 10)],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        let mut proofs = Vec::new();
+        for _ in 0..4 {
+            proofs.push(
+                provider
+                    .fetch_evidence(&route, &accepting_kept())
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            proofs
+                .iter()
+                .map(|p| proved_instance(p))
+                .collect::<Vec<_>>(),
+            ["i-1", "i-2", "i-1", "i-2"]
+        );
+
+        provider
+            .reject_evidence(&route, &sha256_digest(&proofs[0]))
+            .await
+            .unwrap();
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the other instance's evidence");
+        assert_eq!(
+            kept.bytes, proofs[1],
+            "neither the refused evidence nor the same instance's other proof is offered"
+        );
+        assert_eq!(kept_entries(&route, &provider).await, 1);
+    }
+
+    /// An instance replaced by another under the same key is gone: its kept
+    /// evidence is not offered for the new one.
+    #[tokio::test]
+    async fn an_instance_replaced_by_another_under_the_same_key_is_not_proved_again() {
+        let (_relay, provider, route) = spawn(
+            vec![
+                Listing::Dated(vec![("i-1", "instance", 10)], SHORT),
+                Listing::Dated(vec![("i-2", "instance", 10)], LONG),
+            ],
+            vec![],
+            None,
+        )
+        .await;
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        tokio::time::sleep(WAIT_OUT).await;
+
+        assert!(
+            provider
+                .remembered_evidence(&route, &accepting_kept())
+                .await
+                .unwrap()
+                .is_none(),
+            "the instance the kept evidence proves is no longer listed, whatever key the new one holds"
+        );
+    }
+
+    /// With a single instance a refusal leaves nothing to prove.
+    #[tokio::test]
+    async fn a_refused_only_instance_leaves_the_refusal_final() {
+        let (_relay, provider, route) = spawn(vec![one_instance(10, LONG)], vec![], None).await;
+        let only = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert!(!provider
+            .reject_evidence(&route, &sha256_digest(&only))
+            .await
+            .unwrap());
+    }
+
+    /// A refused instance is passed over while another is listed, for every
+    /// later request through the adapter. A tool that must see every instance
+    /// there is proves with an adapter of its own.
+    #[tokio::test]
+    async fn a_refused_instance_is_passed_over_while_another_is_listed() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![
+                    ("i-1", "instance", 10),
+                    ("i-2", "other", 10),
+                    ("i-3", "other", 10),
+                ],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        let first = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let _second = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_eq!(proved_instance(&first), "i-1");
+        provider
+            .reject_evidence(&route, &sha256_digest(&first))
+            .await
+            .unwrap();
+
+        let third = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_ne!(
+            proved_instance(&third),
+            "i-1",
+            "the refused instance is passed over"
+        );
+
+        let pin = provider
+            .fetch_evidence(&route, &evidence_request())
+            .await
+            .unwrap();
+        assert_ne!(
+            proved_instance(&pin),
+            "i-1",
+            "a request that accepts no kept evidence is shown the others too"
+        );
+        assert_eq!(relay.count("GET /instances/"), 4);
+        assert_eq!(relay.count("GET /e2e/instances/"), 1);
+    }
+
+    /// An entry that reports a rotation is no longer good to dispatch on, so
+    /// its evidence is not offered in place of an attestation either: the
+    /// client would be sent straight back to the instance that just failed.
+    #[tokio::test]
+    async fn the_evidence_of_an_entry_that_reported_a_rotation_is_not_offered_again() {
+        let (_relay, provider, route) = spawn(
+            vec![one_instance(2, LONG)],
+            vec![Answer::Chat, Answer::Chat],
+            None,
+        )
+        .await;
+        let evidence = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            provider
+                .chat(&route, chat_request(&evidence))
+                .await
+                .unwrap();
+        }
+
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("out of tokens");
+        assert!(error.is_key_rotation(), "{error}");
+        assert!(
+            provider
+                .remembered_evidence(&route, &accepting_kept())
+                .await
+                .unwrap()
+                .is_none(),
+            "the evidence whose entry reported a rotation is not offered"
+        );
+        assert_eq!(kept_entries(&route, &provider).await, 0);
+    }
+
+    /// Only that entry's: another instance's evidence is kept, and offered.
+    #[tokio::test]
+    async fn only_the_entry_that_reported_a_rotation_loses_its_kept_evidence() {
+        let (_relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 1), ("i-2", "other", 10)],
+                LONG,
+            )],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let first = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let second = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_eq!(proved_instance(&first), "i-1");
+        provider.chat(&route, chat_request(&first)).await.unwrap();
+        let error = provider
+            .chat(&route, chat_request(&first))
+            .await
+            .expect_err("its one token is spent");
+        assert!(error.is_key_rotation(), "{error}");
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the other instance's evidence");
+        assert_eq!(kept.bytes, second);
+    }
+
+    /// A token the relay refuses is a rotation too, and drops the same.
+    #[tokio::test]
+    async fn a_refused_token_drops_the_kept_evidence_too() {
+        let (_relay, provider, route) = spawn(
+            vec![one_instance(10, LONG)],
+            vec![Answer::Refused(410, GONE)],
+            None,
+        )
+        .await;
+        let evidence = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("the relay refused the token");
+        assert!(error.is_key_rotation(), "{error}");
+        assert_eq!(kept_entries(&route, &provider).await, 0);
     }
 }

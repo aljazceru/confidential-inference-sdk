@@ -81,6 +81,7 @@ fn provider_evidence_normalizer_corpus_matches_expected_outcomes() {
             requested_model: case.requested_model.clone(),
             policy_digest: "sha256:provider-normalizer-corpus".into(),
             nonce: None,
+            accept_kept_evidence: false,
         };
         let raw = serde_json::to_vec(&case.raw_payload).unwrap();
         let result = match case.evidence_family.as_str() {
@@ -512,6 +513,7 @@ fn normalize_case(
         requested_model: case.requested_model.clone(),
         policy_digest: "sha256:provider-normalizer-corpus".into(),
         nonce: None,
+        accept_kept_evidence: false,
     };
     let raw = serde_json::to_vec(&case.raw_payload).unwrap();
     match case.evidence_family.as_str() {
