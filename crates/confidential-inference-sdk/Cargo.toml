@@ -25,13 +25,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 zeroize.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 base64 = { version = "0.23", default-features = false, features = ["std"] }
 ed25519-compact = { version = "2.1.1", default-features = false, features = ["std"] }
 flate2.workspace = true
-futures-util.workspace = true
 tokio.workspace = true
 tracing-core.workspace = true
 tracing-subscriber.workspace = true

@@ -4,6 +4,36 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### A route keeps several instances attested, and dispatch chooses among them
+
+One attested instance per route left a request with nowhere to go when Chutes
+capped that instance — about sixteen simultaneous requests; the relay answers
+`429 Instance is at maximum capacity` — and cost a re-attestation whenever the
+provider replaced the instance, which it does.
+
+- A route now keeps a **set** of instances attested: three for Chutes,
+  attested together, so the cold start costs the time of one. Each has its own
+  verdict in the cache (the cache key gains a slot) with its own lifetime.
+- Before a dispatch the client asks the adapter **which verified instance it
+  would use now** and binds the request to that evidence. The Chutes adapter
+  picks, among the ones with a live token, one that did not just answer it is
+  at capacity and has the most tokens left.
+- When the provider reports a **rotation**, or the instance answers that it is
+  **at capacity** (nothing processed), the request goes to another attested
+  instance before any attestation is made. Only once none is left is the route
+  attested again, within the same budget as before. Both are reported in
+  `recovery`: `key_rotation`, and `instance_at_capacity` (new).
+- An instance the policy refuses among those attested together is reported by
+  each member of the set and left out of later proofs, as one refused on a
+  single-instance route is.
+
+`ProviderAdapter` gains `attested_set_size` and `choose_evidence`, with defaults
+that keep one instance and choose it: every other provider behaves as before.
+`ProviderError` gains `AtCapacity` (a 429 to the caller, nothing processed).
+Measured on the local node, 98 requests in the usual five scenarios: 3
+attestations in all, 8 capacity refusals each handed to another instance, no
+request lost; 40 concurrent in a median 2.0 s.
+
 ### The Chutes adapter keeps its tokens across listings
 
 Chutes lists a random five of a model's instances per listing call and mints

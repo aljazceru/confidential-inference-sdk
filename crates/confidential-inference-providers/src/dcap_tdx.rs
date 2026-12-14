@@ -1119,6 +1119,7 @@ fn provider_error_kind(error: &ProviderError) -> &'static str {
         ProviderError::KeyRotation { .. } => "key_rotation",
         ProviderError::Http(_) => "http",
         ProviderError::HttpStatus { .. } => "http_status",
+        ProviderError::AtCapacity { .. } => "at_capacity",
         ProviderError::Json(_) => "json",
     }
 }

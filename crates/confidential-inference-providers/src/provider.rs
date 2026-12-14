@@ -74,6 +74,12 @@ pub enum ProviderError {
         status: u16,
         message: String,
     },
+    /// The instance answered that it is at capacity right now, and processed
+    /// nothing. Another instance of the route may take the request.
+    AtCapacity {
+        route_id: String,
+        message: String,
+    },
     Json(serde_json::Error),
 }
 
@@ -87,6 +93,11 @@ impl ProviderError {
 
     pub fn is_key_rotation(&self) -> bool {
         matches!(self, ProviderError::KeyRotation { .. })
+    }
+
+    /// The instance was at capacity and processed nothing.
+    pub fn is_at_capacity(&self) -> bool {
+        matches!(self, ProviderError::AtCapacity { .. })
     }
 
     /// The provider has nothing to attest right now (no running instance for
@@ -104,7 +115,9 @@ impl ProviderError {
     /// already have been processed must never be replayed elsewhere.
     pub fn is_retryable_outage(&self) -> bool {
         match self {
-            ProviderError::Unavailable(_) | ProviderError::Http(_) => true,
+            ProviderError::Unavailable(_)
+            | ProviderError::Http(_)
+            | ProviderError::AtCapacity { .. } => true,
             ProviderError::HttpStatus { status, .. } => {
                 matches!(*status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
             }
@@ -129,6 +142,8 @@ impl ProviderError {
             ProviderError::HttpStatus { status, .. } => {
                 DispatchOutcome::Rejected { status: *status }
             }
+            // Answered before anything was forwarded: a 429 to the caller.
+            ProviderError::AtCapacity { .. } => DispatchOutcome::Rejected { status: 429 },
             // Transport failures can occur after the request was sent;
             // adapter/JSON failures include undecryptable or unparsable
             // responses to work the provider performed.
@@ -220,6 +235,11 @@ impl Display for ProviderError {
                     redact_sensitive(message)
                 )
             }
+            ProviderError::AtCapacity { route_id, message } => write!(
+                formatter,
+                "provider instance on route {route_id} is at capacity: {}",
+                redact_sensitive(message)
+            ),
             ProviderError::Json(error) => write!(formatter, "json failed: {error}"),
         }
     }
@@ -576,6 +596,13 @@ impl<T> EvidenceStateStore<T> {
             .iter()
             .filter(move |((entry_route, _), _)| entry_route == route_id)
             .map(|((_, digest), (_, _, value))| (digest.as_str(), value))
+    }
+
+    /// The entry for one evidence of a route.
+    pub(crate) fn get(&self, route_id: &str, evidence_digest: &str) -> Option<&T> {
+        self.entries
+            .get(&(route_id.to_owned(), evidence_digest.to_owned()))
+            .map(|(_, _, value)| value)
     }
 
     /// The entry for one evidence of a route, to change what it keeps.
@@ -1109,6 +1136,24 @@ pub trait ProviderAdapter: Send + Sync {
         _evidence_digest: &str,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    /// How many instances of a route the client keeps attested at once, so a
+    /// request has another to go to when one is refused, out of tokens or at
+    /// capacity. One, unless the provider runs several instances behind a
+    /// model and the adapter can tell them apart.
+    fn attested_set_size(&self) -> usize {
+        1
+    }
+
+    /// Which of the evidences the client verified the adapter would dispatch
+    /// on now. `None` when it would none of them.
+    async fn choose_evidence(
+        &self,
+        _route: &RouteDefinition,
+        evidence_digests: &[String],
+    ) -> Result<Option<String>> {
+        Ok(evidence_digests.first().cloned())
     }
 
     async fn chat(

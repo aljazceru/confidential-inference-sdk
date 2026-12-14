@@ -2267,7 +2267,10 @@ impl ConfidentialInference {
                 &self.inner.reference_values_digest,
             );
 
-            if let Some(cached) = self.valid_cached_verdict(&cache_key) {
+            if let Some((slot, cached)) = self
+                .dispatchable_member(&route_definition, &adapter, &cache_key)
+                .await?
+            {
                 self.record_cache_metric(
                     &cache_key,
                     ConfidentialInferenceVerificationCacheEvent::Hit,
@@ -2276,6 +2279,7 @@ impl ConfidentialInference {
                 self.record_verdict(&cached.verdict, true);
                 return Ok(VerifiedRoute {
                     client: self.clone(),
+                    cache_key: cache_key.in_slot(slot),
                     route_definition,
                     route: attested_route,
                     verdict: cached.verdict,
@@ -2314,6 +2318,7 @@ impl ConfidentialInference {
 
             Ok(VerifiedRoute {
                 client: self.clone(),
+                cache_key,
                 route_definition,
                 route: attested_route,
                 verdict,
@@ -2340,7 +2345,10 @@ impl ConfidentialInference {
         cache_key: VerificationCacheKey,
     ) -> Result<VerifiedRoute> {
         loop {
-            if let Some(cached) = self.valid_cached_verdict(&cache_key) {
+            if let Some((slot, cached)) = self
+                .dispatchable_member(&route_definition, &adapter, &cache_key)
+                .await?
+            {
                 self.record_cache_metric(
                     &cache_key,
                     ConfidentialInferenceVerificationCacheEvent::Hit,
@@ -2349,6 +2357,7 @@ impl ConfidentialInference {
                 self.record_verdict(&cached.verdict, true);
                 return Ok(VerifiedRoute {
                     client: self.clone(),
+                    cache_key: cache_key.in_slot(slot),
                     route_definition,
                     route: attested_route,
                     verdict: cached.verdict,
@@ -2378,7 +2387,10 @@ impl ConfidentialInference {
                             ConfidentialInferenceSingleFlightEvent::WaitTimeout,
                             Some(wait_started_at.elapsed()),
                         );
-                        if let Some(cached) = self.valid_cached_verdict(&cache_key) {
+                        if let Some((slot, cached)) = self
+                            .dispatchable_member(&route_definition, &adapter, &cache_key)
+                            .await?
+                        {
                             self.record_cache_metric(
                                 &cache_key,
                                 ConfidentialInferenceVerificationCacheEvent::Hit,
@@ -2386,6 +2398,7 @@ impl ConfidentialInference {
                             self.record_verdict(&cached.verdict, true);
                             return Ok(VerifiedRoute {
                                 client: self.clone(),
+                                cache_key: cache_key.in_slot(slot),
                                 route_definition,
                                 route: attested_route,
                                 verdict: cached.verdict,
@@ -2450,21 +2463,110 @@ impl ConfidentialInference {
             key: cache_key.clone(),
         };
         async {
-            let (verdict, recovery) = self
-                .fetch_and_verify_route(
-                    adapter,
+            // Every instance of the set is attested at once: the cold start
+            // costs the time of one.
+            let set_size = self.attested_set_size(adapter.as_ref(), &cache_key);
+            let results = futures_util::future::join_all((0..set_size).map(|_| {
+                self.fetch_and_verify_route(
+                    adapter.clone(),
                     &route_definition,
                     &attested_route,
-                    policy_digest,
+                    policy_digest.clone(),
                     self.accepts_kept_evidence(&route_definition),
                 )
-                .await?;
-            self.record_verdict(&verdict, false);
+            }))
+            .await;
+            let mut members = Vec::new();
+            let mut first_denied = None;
+            let mut first_error = None;
+            for (slot, result) in results.into_iter().enumerate() {
+                match result {
+                    Ok((verdict, recovery)) => {
+                        self.record_verdict(&verdict, false);
+                        if verdict.request_allowed {
+                            members.push((
+                                slot,
+                                verdict.raw_evidence_digest.clone(),
+                                verdict,
+                                recovery,
+                            ));
+                        } else {
+                            // As on a route with one instance: the instance is
+                            // left out of later proofs, and the gap in the
+                            // reference values is on record.
+                            self.record_policy_failures(&verdict);
+                            adapter
+                                .reject_evidence(&route_definition, &verdict.raw_evidence_digest)
+                                .await?;
+                            if first_denied.is_none() {
+                                first_denied = Some((verdict, recovery));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            if members.is_empty() {
+                if let Some((verdict, recovery)) = first_denied {
+                    let verdict = self.enforce_verdict(verdict)?;
+                    return Ok(VerifiedRoute {
+                        client: self.clone(),
+                        cache_key: cache_key.in_slot(0),
+                        route_definition,
+                        route: attested_route,
+                        verdict,
+                        recovery,
+                    });
+                }
+                return Err(first_error.expect("no member and no verdict"));
+            }
+            // Each member was attested alongside an instance the policy
+            // refused — proved by its own slot, or by another — so each
+            // request it serves says so, as one served by a verdict that
+            // replaced a refused instance does.
+            let refusal_recovered = first_denied.is_some()
+                || members
+                    .iter()
+                    .any(|(_, _, _, recovery)| recovery.contains(&DispatchRecovery::PolicyDenied));
+            if refusal_recovered {
+                tracing::warn!(
+                    provider = %route_definition.provider,
+                    route_id = %route_definition.route_id,
+                    "policy refused an instance attested for the route; the others serve"
+                );
+                for (_, _, _, recovery) in &mut members {
+                    if !recovery.contains(&DispatchRecovery::PolicyDenied) {
+                        recovery.push(DispatchRecovery::PolicyDenied);
+                    }
+                }
+            }
+            for (slot, _, verdict, recovery) in &members {
+                self.store_cached_verdict(cache_key.in_slot(*slot), verdict, recovery.clone());
+            }
+            let digests: Vec<(usize, String)> = members
+                .iter()
+                .map(|(slot, digest, _, _)| (*slot, digest.clone()))
+                .collect();
+            // The adapter's pick; its first member when the adapter would
+            // none, and the dispatch reports that.
+            let slot = self
+                .choose_member(&adapter, &route_definition, &digests, &[])
+                .await?
+                .unwrap_or(members[0].0);
+            let index = members
+                .iter()
+                .position(|(member, _, _, _)| *member == slot)
+                .unwrap();
+            let (_, _, verdict, recovery) = members.remove(index);
             let verdict = self.enforce_verdict(verdict)?;
-            self.store_cached_verdict(cache_key.clone(), &verdict, recovery.clone());
 
             Ok(VerifiedRoute {
                 client: self.clone(),
+                cache_key: cache_key.in_slot(slot),
                 route_definition,
                 route: attested_route,
                 verdict,
@@ -2496,8 +2598,11 @@ impl ConfidentialInference {
             &self.inner.registry_digest,
             &self.inner.reference_values_digest,
         );
-        if self.cached_verdict_predates(&cache_key, dispatched_at) {
-            self.invalidate_cached_verdict(&cache_key);
+        for slot in 0..self.attested_set_size(adapter.as_ref(), &cache_key) {
+            let key = cache_key.in_slot(slot);
+            if self.cached_verdict_predates(&key, dispatched_at) {
+                self.invalidate_cached_verdict(&key);
+            }
         }
         if self.cache_enabled_for(&cache_key) {
             return self
@@ -2529,11 +2634,131 @@ impl ConfidentialInference {
 
         Ok(VerifiedRoute {
             client: self.clone(),
+            cache_key,
             route_definition,
             route: attested_route,
             verdict,
             recovery,
         })
+    }
+
+    /// How many instances of the route the client keeps attested at once:
+    /// what the adapter offers, and one wherever verdicts are not cached.
+    fn attested_set_size(
+        &self,
+        adapter: &dyn ProviderAdapter,
+        cache_key: &VerificationCacheKey,
+    ) -> usize {
+        if self.cache_enabled_for(cache_key) {
+            adapter.attested_set_size().max(1)
+        } else {
+            1
+        }
+    }
+
+    /// The slots of the route's attested set whose verdict the cache holds.
+    fn cached_members(
+        &self,
+        cache_key: &VerificationCacheKey,
+        count: usize,
+    ) -> Vec<(usize, CachedVerdict)> {
+        (0..count)
+            .filter_map(|slot| {
+                self.valid_cached_verdict(&cache_key.in_slot(slot))
+                    .map(|cached| (slot, cached))
+            })
+            .collect()
+    }
+
+    /// The slot the adapter would dispatch on now, among members this
+    /// request has not set aside. `None` when there is none, or when the
+    /// adapter would none of them.
+    async fn choose_member(
+        &self,
+        adapter: &Arc<dyn ProviderAdapter>,
+        route_definition: &RouteDefinition,
+        members: &[(usize, String)],
+        set_aside: &[String],
+    ) -> Result<Option<usize>> {
+        let candidates: Vec<(usize, String)> = members
+            .iter()
+            .filter(|(_, digest)| !set_aside.contains(digest))
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        let digests: Vec<String> = candidates
+            .iter()
+            .map(|(_, digest)| digest.clone())
+            .collect();
+        let Some(chosen) = adapter.choose_evidence(route_definition, &digests).await? else {
+            return Ok(None);
+        };
+        Ok(candidates
+            .iter()
+            .find(|(_, digest)| *digest == chosen)
+            .or(candidates.first())
+            .map(|(slot, _)| *slot))
+    }
+
+    /// A member of the route's attested set to dispatch on now.
+    async fn dispatchable_member(
+        &self,
+        route_definition: &RouteDefinition,
+        adapter: &Arc<dyn ProviderAdapter>,
+        cache_key: &VerificationCacheKey,
+    ) -> Result<Option<(usize, CachedVerdict)>> {
+        let members = self.cached_members(
+            cache_key,
+            self.attested_set_size(adapter.as_ref(), cache_key),
+        );
+        let digests: Vec<(usize, String)> = members
+            .iter()
+            .map(|(slot, cached)| (*slot, cached.verdict.raw_evidence_digest.clone()))
+            .collect();
+        let Some(slot) = self
+            .choose_member(adapter, route_definition, &digests, &[])
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(members.into_iter().find(|(member, _)| *member == slot))
+    }
+
+    /// Another member of the route's attested set — none this request set
+    /// aside — that the adapter can dispatch on now.
+    async fn other_member(
+        &self,
+        current: &VerifiedRoute,
+        set_aside: &[String],
+    ) -> Result<Option<VerifiedRoute>> {
+        let adapter = self.adapter(&current.route_definition.provider)?;
+        let members = self.cached_members(
+            &current.cache_key,
+            self.attested_set_size(adapter.as_ref(), &current.cache_key),
+        );
+        let digests: Vec<(usize, String)> = members
+            .iter()
+            .map(|(slot, cached)| (*slot, cached.verdict.raw_evidence_digest.clone()))
+            .collect();
+        let Some(slot) = self
+            .choose_member(&adapter, &current.route_definition, &digests, set_aside)
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(members
+            .into_iter()
+            .find(|(member, _)| *member == slot)
+            .map(|(_, cached)| VerifiedRoute {
+                client: self.clone(),
+                cache_key: current.cache_key.in_slot(slot),
+                route_definition: current.route_definition.clone(),
+                route: current.route.clone(),
+                verdict: cached.verdict,
+                recovery: cached.recovery,
+            }))
     }
 
     async fn fetch_and_verify_route(
@@ -4550,6 +4775,9 @@ impl Default for ConfidentialInferenceBuilder {
 #[derive(Clone)]
 pub struct VerifiedRoute {
     client: ConfidentialInference,
+    /// The cache entry this verdict is: the route's attested set, one slot
+    /// per instance.
+    cache_key: VerificationCacheKey,
     route_definition: RouteDefinition,
     route: AttestedRoute,
     verdict: AttestationVerdict,
@@ -4746,6 +4974,8 @@ impl VerifiedRoute {
     {
         let mut refreshed = self;
         let mut rotation_refreshes = 0;
+        // Members of the route's attested set this request found unusable.
+        let mut set_aside: Vec<String> = Vec::new();
         loop {
             // The instant this attempt goes out on the verdict it holds: a
             // verdict stored after it is another request's refresh, not the
@@ -4756,7 +4986,50 @@ impl VerifiedRoute {
                 Err(AttemptFailure::Final(error)) => return Err(error),
                 Err(AttemptFailure::Dispatch(error)) => error,
             };
-            if !retry_key_rotation(&refreshed.route.evidence_family, &error, rotation_refreshes) {
+            // An instance at capacity processed nothing, and one the
+            // provider reports rotated is off the route for good: another
+            // attested instance of the route takes the request first.
+            let recovered = if error.is_at_capacity() {
+                DispatchRecovery::InstanceAtCapacity
+            } else if retry_key_rotation(
+                &refreshed.route.evidence_family,
+                &error,
+                rotation_refreshes,
+            ) {
+                // Only a verdict stored before this attempt is the one the
+                // report discredits; a later one is another request's.
+                if refreshed
+                    .client
+                    .cached_verdict_predates(&refreshed.cache_key, dispatched_at)
+                {
+                    refreshed
+                        .client
+                        .invalidate_cached_verdict(&refreshed.cache_key);
+                }
+                DispatchRecovery::KeyRotation
+            } else {
+                return Err(fail(refreshed.route.route_id.clone(), error));
+            };
+            set_aside.push(refreshed.verdict.raw_evidence_digest.clone());
+            if let Some(mut other) = refreshed
+                .client
+                .other_member(&refreshed, &set_aside)
+                .await?
+            {
+                tracing::warn!(
+                    provider = %refreshed.route.provider,
+                    route_id = %refreshed.route.route_id,
+                    recovery = ?recovered,
+                    "dispatching on another attested instance of the route"
+                );
+                let mut earlier = std::mem::take(&mut refreshed.recovery);
+                earlier.push(recovered);
+                earlier.append(&mut other.recovery);
+                refreshed = other;
+                refreshed.recovery = earlier;
+                continue;
+            }
+            if recovered != DispatchRecovery::KeyRotation {
                 return Err(fail(refreshed.route.route_id.clone(), error));
             }
             tracing::warn!(
@@ -4857,6 +5130,10 @@ pub enum DispatchRecovery {
     /// Reference values that cover the instance would leave nothing to
     /// recover from.
     PolicyDenied,
+    /// The instance the request was bound to answered that it is at capacity
+    /// and processed nothing: another attested instance of the route took the
+    /// request.
+    InstanceAtCapacity,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -5276,6 +5553,8 @@ struct VerificationCacheKey {
     streaming_allowed: bool,
     request_mode: &'static str,
     per_request_freshness: bool,
+    /// Which instance of the route's attested set the verdict is for.
+    slot: usize,
 }
 
 impl VerificationCacheKey {
@@ -5320,6 +5599,14 @@ impl VerificationCacheKey {
             request_mode: request_mode.as_str(),
             per_request_freshness: route_definition.freshness_class
                 == confidential_inference_attestation::FreshnessClass::PerRequest,
+            slot: 0,
+        }
+    }
+
+    fn in_slot(&self, slot: usize) -> Self {
+        Self {
+            slot,
+            ..self.clone()
         }
     }
 
@@ -12375,6 +12662,393 @@ mod tests {
             .with_demo_provider()
             .with_provider(provider)
             .policy(policy)
+    }
+
+    /// A route behind which several instances run, all attested alike: each
+    /// attestation proves another, named in the evidence. The relay reports
+    /// some rotated and some at capacity, as the test sets up.
+    #[derive(Clone)]
+    struct InstanceSetProvider {
+        inner: DemoProvider,
+        size: usize,
+        fetch_delay: Duration,
+        fetches: Arc<AtomicUsize>,
+        /// Evidence digest → instance.
+        known: Arc<Mutex<Vec<(String, String)>>>,
+        /// Instances the relay is to report rotated; those it did, below.
+        gone: Arc<Mutex<Vec<String>>>,
+        rotated: Arc<Mutex<Vec<String>>>,
+        busy: Arc<Mutex<Vec<String>>>,
+        /// Instances the policy does not cover.
+        uncovered: Arc<Mutex<Vec<String>>>,
+        /// The evidences the client told the adapter to leave out.
+        refused: Arc<Mutex<Vec<String>>>,
+        /// The instance the adapter names when it is among the candidates.
+        preferred: Arc<Mutex<Option<String>>>,
+    }
+
+    impl InstanceSetProvider {
+        fn new(size: usize, fetch_delay: Duration) -> Self {
+            Self {
+                inner: DemoProvider::valid(),
+                size,
+                fetch_delay,
+                fetches: Arc::new(AtomicUsize::new(0)),
+                known: Arc::new(Mutex::new(Vec::new())),
+                gone: Arc::new(Mutex::new(Vec::new())),
+                rotated: Arc::new(Mutex::new(Vec::new())),
+                busy: Arc::new(Mutex::new(Vec::new())),
+                uncovered: Arc::new(Mutex::new(Vec::new())),
+                refused: Arc::new(Mutex::new(Vec::new())),
+                preferred: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn instance_of(&self, digest: &str) -> String {
+            self.known
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(known, _)| known == digest)
+                .map(|(_, instance)| instance.clone())
+                .expect("evidence this provider fetched")
+        }
+
+        fn set_aside(&self, list: &Mutex<Vec<String>>, instance: &str) {
+            list.lock().unwrap().push(instance.to_owned());
+        }
+    }
+
+    /// The covered evidence, as another instance's: issued a moment apart.
+    /// The issue time is carried through and decided on nothing, and it
+    /// makes the bytes — so the digest — the instance's own.
+    fn as_instance(covered: &[u8], instance: &str) -> Vec<u8> {
+        let n: u64 = instance
+            .trim_start_matches("instance-")
+            .parse()
+            .unwrap_or(0);
+        let mut evidence: serde_json::Value = serde_json::from_slice(covered).unwrap();
+        evidence["issued_at"] =
+            serde_json::Value::String(format!("2098-12-31T23:50:{:02}Z", n % 60));
+        serde_json::to_vec(&evidence).unwrap()
+    }
+
+    #[async_trait]
+    impl ProviderAdapter for InstanceSetProvider {
+        fn provider_id(&self) -> &str {
+            self.inner.provider_id()
+        }
+
+        fn routes(&self) -> Vec<RouteDefinition> {
+            self.inner.routes()
+        }
+
+        fn attested_set_size(&self) -> usize {
+            self.size
+        }
+
+        async fn fetch_evidence(
+            &self,
+            route: &RouteDefinition,
+            request: &EvidenceRequest,
+        ) -> std::result::Result<Vec<u8>, ProviderError> {
+            let n = self.fetches.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.fetch_delay).await;
+            let covered = self.inner.fetch_evidence(route, request).await?;
+            let instance = format!("instance-{n}");
+            let bytes = as_instance(&covered, &instance);
+            let bytes = if self.uncovered.lock().unwrap().contains(&instance) {
+                under_measurement(&bytes, UNCOVERED)
+            } else {
+                bytes
+            };
+            self.known
+                .lock()
+                .unwrap()
+                .push((sha256_digest(&bytes), instance));
+            Ok(bytes)
+        }
+
+        async fn choose_evidence(
+            &self,
+            _route: &RouteDefinition,
+            evidence_digests: &[String],
+        ) -> std::result::Result<Option<String>, ProviderError> {
+            // As a provider's: an instance is off the route once the relay
+            // reported it rotated, and not before.
+            let rotated = self.rotated.lock().unwrap().clone();
+            let preferred = self.preferred.lock().unwrap().clone();
+            Ok(evidence_digests
+                .iter()
+                .find(|digest| preferred.as_deref() == Some(self.instance_of(digest).as_str()))
+                .or_else(|| {
+                    evidence_digests
+                        .iter()
+                        .find(|digest| !rotated.contains(&self.instance_of(digest)))
+                })
+                .cloned())
+        }
+
+        async fn reject_evidence(
+            &self,
+            _route: &RouteDefinition,
+            evidence_digest: &str,
+        ) -> std::result::Result<bool, ProviderError> {
+            self.refused
+                .lock()
+                .unwrap()
+                .push(evidence_digest.to_owned());
+            Ok(true)
+        }
+
+        async fn chat(
+            &self,
+            route: &RouteDefinition,
+            request: ProviderChatRequest,
+        ) -> std::result::Result<ChatCompletionResponse, ProviderError> {
+            let instance = self.instance_of(request.verified_evidence_digest().unwrap());
+            if self.gone.lock().unwrap().contains(&instance) {
+                self.rotated.lock().unwrap().push(instance);
+                return Err(ProviderError::key_rotation(
+                    route.route_id.clone(),
+                    "test provider: instance rotated",
+                ));
+            }
+            if self.busy.lock().unwrap().contains(&instance) {
+                return Err(ProviderError::AtCapacity {
+                    route_id: route.route_id.clone(),
+                    message: "test provider: instance at capacity".into(),
+                });
+            }
+            self.inner.chat(route, request).await
+        }
+    }
+
+    async fn set_client(provider: &InstanceSetProvider) -> ConfidentialInference {
+        ConfidentialInference::builder()
+            .with_demo_provider()
+            .with_provider(provider.clone())
+            .policy(VerificationPolicy::require_attested_e2ee())
+            .build()
+            .await
+            .unwrap()
+    }
+
+    /// A route keeps a set of instances attested, attested together — the
+    /// cold start costs the time of one — and later requests choose among
+    /// them without attesting.
+    #[tokio::test]
+    async fn a_route_keeps_several_instances_attested_and_the_cold_start_costs_the_time_of_one() {
+        let provider = InstanceSetProvider::new(3, Duration::from_millis(300));
+        let client = set_client(&provider).await;
+
+        let started = Instant::now();
+        let first = chat(&client, "first").await;
+        let cold = started.elapsed();
+        let second = chat(&client, "second").await;
+
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            3,
+            "the set, attested once"
+        );
+        assert!(
+            cold < Duration::from_millis(800),
+            "three attestations at once, not in turn: {cold:?}"
+        );
+        assert_eq!(
+            first.recovery,
+            Vec::new(),
+            "nothing to recover from on a cold start"
+        );
+        assert_eq!(second.recovery, Vec::new());
+        assert_eq!(
+            provider.instance_of(&second.verdict.raw_evidence_digest),
+            "instance-0",
+            "the adapter's pick among equals is the first"
+        );
+        // The request is bound to the evidence the adapter named, not to the
+        // first the client holds.
+        *provider.preferred.lock().unwrap() = Some("instance-2".into());
+        let third = chat(&client, "third").await;
+        assert_eq!(
+            provider.instance_of(&third.verdict.raw_evidence_digest),
+            "instance-2",
+            "the adapter's pick"
+        );
+        assert_eq!(third.recovery, Vec::new());
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 3, "still the set");
+    }
+
+    /// An instance the provider reports rotated is off the route: the request
+    /// goes to another attested instance at once, with no attestation, and
+    /// the response says so.
+    #[tokio::test]
+    async fn a_rotated_instance_hands_the_request_to_another_attested_one() {
+        let provider = InstanceSetProvider::new(3, Duration::ZERO);
+        let client = set_client(&provider).await;
+        let first = chat(&client, "first").await;
+        let rotated = provider.instance_of(&first.verdict.raw_evidence_digest);
+        provider.set_aside(&provider.gone, &rotated);
+
+        let second = chat(&client, "second").await;
+
+        assert_eq!(second.recovery, vec![DispatchRecovery::KeyRotation]);
+        assert_ne!(
+            provider.instance_of(&second.verdict.raw_evidence_digest),
+            rotated,
+            "dispatched on another instance's evidence"
+        );
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            3,
+            "no attestation: another was attested already"
+        );
+        let third = chat(&client, "third").await;
+        assert_eq!(
+            third.recovery,
+            Vec::new(),
+            "the rotated one is off the route for good"
+        );
+        assert_ne!(
+            provider.instance_of(&third.verdict.raw_evidence_digest),
+            rotated
+        );
+    }
+
+    /// An instance at capacity processed nothing: another attested instance
+    /// takes the request, and the response says so. The busy one stays
+    /// attested.
+    #[tokio::test]
+    async fn an_instance_at_capacity_hands_the_request_to_another_attested_one() {
+        let provider = InstanceSetProvider::new(3, Duration::ZERO);
+        let client = set_client(&provider).await;
+        let first = chat(&client, "first").await;
+        let busy = provider.instance_of(&first.verdict.raw_evidence_digest);
+        provider.set_aside(&provider.busy, &busy);
+
+        let second = chat(&client, "second").await;
+
+        assert_eq!(second.recovery, vec![DispatchRecovery::InstanceAtCapacity]);
+        assert_ne!(
+            provider.instance_of(&second.verdict.raw_evidence_digest),
+            busy
+        );
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 3, "no attestation");
+        provider.busy.lock().unwrap().clear();
+        let third = chat(&client, "third").await;
+        assert_eq!(
+            third.recovery,
+            Vec::new(),
+            "an instance at capacity is not off the route"
+        );
+        assert_eq!(
+            provider.instance_of(&third.verdict.raw_evidence_digest),
+            busy,
+            "it is attested still, and chosen again"
+        );
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            3,
+            "nothing attested again"
+        );
+    }
+
+    /// One of the instances attested together is not covered by the policy:
+    /// the others serve, each request they serve says a refusal was recovered
+    /// from — so the reference values learn of it — and the instance is left
+    /// out of later proofs.
+    #[tokio::test]
+    async fn a_refused_instance_among_those_attested_together_is_reported_and_left_out() {
+        let provider = InstanceSetProvider::new(3, Duration::ZERO);
+        provider.set_aside(&provider.uncovered, "instance-1");
+        let client = set_client(&provider).await;
+
+        let first = chat(&client, "first").await;
+
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            4,
+            "the set, and one more for the slot that met the uncovered instance"
+        );
+        assert_eq!(first.recovery, vec![DispatchRecovery::PolicyDenied]);
+        assert_ne!(
+            provider.instance_of(&first.verdict.raw_evidence_digest),
+            "instance-1"
+        );
+        let refused = provider.refused.lock().unwrap().clone();
+        assert_eq!(
+            refused.len(),
+            1,
+            "the uncovered instance, and only it: {refused:?}"
+        );
+        let second = chat(&client, "second").await;
+        assert_eq!(second.recovery, vec![DispatchRecovery::PolicyDenied]);
+        assert_ne!(
+            provider.instance_of(&second.verdict.raw_evidence_digest),
+            "instance-1"
+        );
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            4,
+            "from the cache: nothing attested again"
+        );
+    }
+
+    /// Once every attested instance was set aside, the route is attested
+    /// again — once — and the request goes to a new instance.
+    #[tokio::test]
+    async fn once_every_attested_instance_is_set_aside_the_route_is_attested_again_once() {
+        let provider = InstanceSetProvider::new(3, Duration::ZERO);
+        let client = set_client(&provider).await;
+        for instance in ["instance-0", "instance-1", "instance-2"] {
+            provider.set_aside(&provider.gone, instance);
+        }
+
+        let response = chat(&client, "first").await;
+
+        assert_eq!(
+            provider.fetches.load(Ordering::SeqCst),
+            6,
+            "the set, attested once more"
+        );
+        assert_eq!(
+            response.recovery,
+            vec![DispatchRecovery::KeyRotation; 3],
+            "each attested instance reported rotated, then a new one served"
+        );
+        assert_eq!(
+            provider.instance_of(&response.verdict.raw_evidence_digest),
+            "instance-3"
+        );
+    }
+
+    /// With every attested instance at capacity the request is answered as
+    /// the provider answered it — a 429, nothing processed — and nothing is
+    /// attested on that account.
+    #[tokio::test]
+    async fn with_every_instance_at_capacity_the_request_is_answered_429() {
+        let provider = InstanceSetProvider::new(3, Duration::ZERO);
+        let client = set_client(&provider).await;
+        chat(&client, "first").await;
+        for instance in ["instance-0", "instance-1", "instance-2"] {
+            provider.set_aside(&provider.busy, instance);
+        }
+
+        let error = client
+            .chat_completions()
+            .model("gpt-oss-120b")
+            .message(ChatMessage::user("second"))
+            .send()
+            .await
+            .expect_err("every instance at capacity");
+
+        let ClientError::ProviderChat { outcome, error, .. } = &error else {
+            panic!("a chat dispatch failure: {error:?}");
+        };
+        assert!(error.is_at_capacity(), "{error}");
+        assert_eq!(*outcome, crate::DispatchOutcome::Rejected { status: 429 });
+        assert_eq!(provider.fetches.load(Ordering::SeqCst), 3, "no attestation");
     }
 
     /// `require_attested_e2ee`, with kept evidence allowed to stand in for a
