@@ -13,11 +13,11 @@ use confidential_inference_attestation::{
     verify_chutes_live_report_data_binding, verify_tinfoil_quote_with_vcek_and_crl,
     verify_tinfoil_release_measurement, verify_tinfoil_sigstore_release, AliasConfidence,
     ArtifactSignature, BoundDataRequirement, ChannelBindingKind, ChutesLiveEvidence,
-    ChutesLiveReportDataBinding, FreshnessClass, GpuAttestationVerifier, GpuTeeKind,
-    ModelBindingRequirement, NvidiaGpuAttestationVerificationRequest, ReferenceValuesEnvelope,
-    ReferenceValuesPayload, ResponseIntegrityRequirement, TinfoilQuoteVerificationRequest,
-    TinfoilQuoteVerifier, TinfoilSignedRelease, TrustTier, TrustedSigningKey, VerificationPolicy,
-    VerifiedTinfoilQuote,
+    ChutesLiveReportDataBinding, FreshnessClass, FreshnessPolicy, GpuAttestationVerifier,
+    GpuTeeKind, ModelBindingRequirement, NvidiaGpuAttestationVerificationRequest,
+    ReferenceValuesEnvelope, ReferenceValuesPayload, ResponseIntegrityRequirement,
+    TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, TinfoilSignedRelease, TrustTier,
+    TrustedSigningKey, VerificationPolicy, VerifiedTinfoilQuote,
 };
 use confidential_inference_providers::{
     generate_chutes_live_reference_values_for_routes,
@@ -327,6 +327,7 @@ async fn verified_chutes_measurement(
                 requested_model: route.provider_model.clone(),
                 policy_digest: "sha256:operator-pin-capture".into(),
                 nonce: Some(random_nonce_hex()?),
+                accept_kept_evidence: false,
             },
         )
         .await?;
@@ -612,6 +613,20 @@ pub fn merge_chutes_observations(
         .collect()
 }
 
+/// The freshness a Chutes pin records, by the name the CLI takes for it.
+/// `per_session` is the default. `per_instance` lets a node attest an
+/// instance once for as long as it keeps its key, instead of once per
+/// verdict; see [`FreshnessPolicy::PerInstance`].
+pub fn parse_freshness(mode: &str) -> Result<FreshnessPolicy, String> {
+    match mode.trim() {
+        "per_session" => Ok(FreshnessPolicy::PerSession),
+        "per_instance" => Ok(FreshnessPolicy::PerInstance),
+        other => Err(format!(
+            "unknown freshness {other:?}: expected per_session or per_instance"
+        )),
+    }
+}
+
 /// How long a pin's artifacts stay valid: `valid_days` from `now_ms`. One
 /// operator policy for every provider — a node serves a bundle until this
 /// expiry and fails closed at it.
@@ -660,6 +675,7 @@ pub async fn pin_chutes(
     valid_days: u64,
     prior: &[ChutesObservation],
     signer: &ArtifactSigner,
+    freshness: FreshnessPolicy,
 ) -> Result<(PinnedProvider, Vec<ChutesObservation>, Vec<SkippedModel>), Box<dyn Error>> {
     if models.is_empty() || captures == 0 || valid_days == 0 {
         return Err("Chutes pin requires models and positive capture/validity values".into());
@@ -785,10 +801,12 @@ pub async fn pin_chutes(
             .collect(),
     )?;
 
-    // The policy this pin verifies under and records: exactly the builder
-    // default the self-check ran under before, now explicit so the two cannot
-    // drift apart.
-    let policy = VerificationPolicy::require_attested_e2ee();
+    // The policy this pin records, and its bundles are served under: the
+    // builder default the self-check ran under, with the freshness the
+    // operator chose. The captures above verify their measurements directly,
+    // and attest every time, whatever this says.
+    let mut policy = VerificationPolicy::require_attested_e2ee();
+    policy.freshness = freshness;
     let pinned = finish_pin(
         signer,
         PinParts {
@@ -911,6 +929,7 @@ async fn verified_tinfoil_capture(
                 requested_model: route.provider_model.clone(),
                 policy_digest: "sha256:operator-pin-capture".into(),
                 nonce: None,
+                accept_kept_evidence: false,
             },
         )
         .await?;
@@ -1106,6 +1125,21 @@ mod pin_policy_tests;
 #[cfg(test)]
 mod chutes_pin_tests {
     use super::*;
+
+    /// The two freshness modes a pin can record, by name, and nothing else.
+    #[test]
+    fn freshness_modes_parse_by_name() {
+        assert_eq!(
+            parse_freshness("per_session").unwrap(),
+            FreshnessPolicy::PerSession
+        );
+        assert_eq!(
+            parse_freshness(" per_instance ").unwrap(),
+            FreshnessPolicy::PerInstance
+        );
+        let error = parse_freshness("per_request").unwrap_err();
+        assert!(error.contains("per_request"), "{error}");
+    }
 
     /// The pin's route and compatibility profile must agree on freshness:
     /// route loading refuses a mismatch, so a drift here fails every pin.

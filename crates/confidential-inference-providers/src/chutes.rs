@@ -655,6 +655,7 @@ mod tests {
             requested_model: "gpt-oss-120b".into(),
             policy_digest: "sha256:policy".into(),
             nonce: None,
+            accept_kept_evidence: false,
         }
     }
 
@@ -663,6 +664,7 @@ mod tests {
             requested_model: "gpt-oss-120b".into(),
             policy_digest: "sha256:policy".into(),
             nonce: Some(nonce.into()),
+            accept_kept_evidence: false,
         }
     }
 }

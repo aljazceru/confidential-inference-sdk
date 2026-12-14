@@ -60,6 +60,7 @@ async fn verified_capture(
                 requested_model: route.provider_model.clone(),
                 policy_digest: policy_digest.into(),
                 nonce: None,
+                accept_kept_evidence: false,
             },
         )
         .await?;

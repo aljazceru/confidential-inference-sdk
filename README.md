@@ -285,7 +285,7 @@ cargo run -p confidential-inference-trust-cli -- keygen --out keys/
 cargo run -p confidential-inference-trust-cli -- pin chutes \
   --model <provider-model[,provider-model...]> --canonical-model <name[,name...]> \
   --key-dir keys/ --out pinned/chutes/ \
-  [--captures <n>] [--valid-days <d>] [--smoke-chat <prompt>]
+  [--captures <n>] [--valid-days <d>] [--freshness <mode>] [--smoke-chat <prompt>]
 
 # Pin Tinfoil, PPQ private, or RedPill ACI deployments
 # (reads TINFOIL_API_KEY / PPQ_API_KEY / REDPILL_API_KEY).
@@ -293,6 +293,14 @@ cargo run -p confidential-inference-trust-cli -- pin <tinfoil|ppq|redpill> \
   --model <provider-model[,provider-model...]> --canonical-model <name[,name...]> \
   --key-dir keys/ --out pinned/<provider>/ [--smoke-chat <prompt>]
 ```
+
+`--freshness` is the mode the pinned node serves Chutes under, recorded in the
+bundle's policy. The default, `per_session`, attests an instance anew whenever
+no cached verdict is left. `per_instance` lets the node attest an instance once
+and keep verifying that evidence for as long as Chutes lists the instance under
+the key it was attested with: the key is made inside the TEE at start, so the
+same key is the same launch. See the `FreshnessPolicy` docs for what each mode
+assumes.
 
 Comma-separated `--model`/`--canonical-model` lists (equal length, no
 duplicates) pin several models into one registry, reference-values envelope,

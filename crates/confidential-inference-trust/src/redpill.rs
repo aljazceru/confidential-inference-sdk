@@ -96,6 +96,7 @@ async fn verified_measurement(
                 requested_model: route.provider_model.clone(),
                 policy_digest: POLICY_DIGEST.into(),
                 nonce: Some(nonce.clone()),
+                accept_kept_evidence: false,
             },
         )
         .await?;

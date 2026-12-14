@@ -244,6 +244,21 @@ pub struct EvidenceRequest {
     pub requested_model: String,
     pub policy_digest: String,
     pub nonce: Option<String>,
+    /// Whether evidence the adapter kept from an earlier request may stand
+    /// in for a fresh attestation: that of an instance which still holds the
+    /// key it was attested with ([`ProviderAdapter::remembered_evidence`]),
+    /// verified again all the same. `false`: only evidence fetched for this
+    /// request.
+    pub accept_kept_evidence: bool,
+}
+
+/// Evidence an adapter fetched earlier, with the request it answered. The
+/// client verifies it against that request — its nonce included — because
+/// the evidence quotes that one and no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RememberedEvidence {
+    pub request: EvidenceRequest,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -550,6 +565,24 @@ impl<T> EvidenceStateStore<T> {
             };
             self.entries.remove(&oldest);
         }
+    }
+
+    /// Every entry kept for a route, by evidence digest.
+    pub(crate) fn entries_for_route<'a>(
+        &'a self,
+        route_id: &'a str,
+    ) -> impl Iterator<Item = (&'a str, &'a T)> {
+        self.entries
+            .iter()
+            .filter(move |((entry_route, _), _)| entry_route == route_id)
+            .map(|((_, digest), (_, _, value))| (digest.as_str(), value))
+    }
+
+    /// The entry for one evidence of a route, to change what it keeps.
+    pub(crate) fn get_mut(&mut self, route_id: &str, evidence_digest: &str) -> Option<&mut T> {
+        self.entries
+            .get_mut(&(route_id.to_owned(), evidence_digest.to_owned()))
+            .map(|(_, _, value)| value)
     }
 
     /// Resolves the request's verified-evidence digest to stored state.
@@ -1048,6 +1081,35 @@ pub trait ProviderAdapter: Send + Sync {
         route: &RouteDefinition,
         request: &EvidenceRequest,
     ) -> Result<Vec<u8>>;
+
+    /// Evidence this adapter fetched itself for the route's model and the
+    /// request's policy digest, kept because
+    /// [`EvidenceRequest::accept_kept_evidence`] was set, if the instance
+    /// that evidence proves is still live: listed now under the key it was
+    /// attested with. Standing in for a fresh attestation adds no assumption
+    /// where the attestation is bound to that key, since the client verifies
+    /// the evidence again all the same. Asked only of a request that accepts
+    /// it.
+    async fn remembered_evidence(
+        &self,
+        _route: &RouteDefinition,
+        _request: &EvidenceRequest,
+    ) -> Result<Option<RememberedEvidence>> {
+        Ok(None)
+    }
+
+    /// The client's policy refused the verdict on this evidence, and it will
+    /// not act on the evidence again. Returns whether the adapter can prove
+    /// another instance for the route, so the client may ask for evidence
+    /// once more at once. `false` — also what an adapter with one instance
+    /// answers — leaves the refusal final.
+    async fn reject_evidence(
+        &self,
+        _route: &RouteDefinition,
+        _evidence_digest: &str,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     async fn chat(
         &self,

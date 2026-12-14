@@ -4,6 +4,43 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### An attestation per instance (`per_instance`), and a refused instance is replaced
+
+Under the default `per_session` freshness, every request that meets no cached
+verdict attested an instance anew — one taken in turn, whether or not the
+same instance had been attested a moment before. When the policy then refused
+that instance, the request failed and stayed failed until the reference values
+covered it.
+
+A policy may now say `"freshness": {"mode": "per_instance"}`. It is for
+providers that attest each instance together with the key it holds, as Chutes
+does. Evidence the adapter kept for an instance that is still listed under
+that key stands in for a fresh attestation, however old, and the client
+verifies it again on every use: against a fresh listing, with the policy and
+reference values of the moment. What the attestation is bound to is the
+instance's key, and Chutes makes that key inside the TEE when the instance
+starts, so the same key is the same launch — the measurements the evidence
+attested. An instance that no longer holds it calls for a new attestation; an
+entry that reports a key rotation at dispatch time loses its kept copy; kept
+evidence that stops verifying is given up and attested anew. The other
+freshness modes are unchanged and never ask for kept evidence, and no route
+whose registry entry demands per-request freshness is served this way. A node
+serves under the policy its pin recorded, so the choice is the pin's:
+`confidential-inference-trust pin chutes --freshness per_instance`.
+
+Independently of the mode, when the policy refuses the instance first proved
+the adapter is told, and if it has another instance to prove, one more is
+tried at once — and one only. A refused instance is left out of later proofs
+while another is listed, and proved again once none is, so a route the policy
+covers no instance of still ends in the refusal the caller already acts on.
+
+Each request says what it took. `recovery` on the response and on the stream
+lists `policy_denied` and `key_rotation` in order, and is left out when empty.
+`policy_denied` is reported with every request the recovered verdict serves,
+not only with the one that did the work: one lost response must not hide that
+the reference values have a gap. Reference values that cover the instance
+leave nothing to recover from.
+
 ### One dispatch loop for chat, streaming and embeddings
 
 The three dispatch paths each carried their own copy of the loop that

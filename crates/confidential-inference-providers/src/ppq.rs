@@ -663,6 +663,7 @@ mod tests {
             requested_model: route.provider_model.clone(),
             policy_digest: "sha256:live-test".into(),
             nonce: None,
+            accept_kept_evidence: false,
         };
         let raw = provider.fetch_evidence(&route, &request).await.unwrap();
         let capture: PpqEhbpLiveEvidence = serde_json::from_slice(&raw).unwrap();

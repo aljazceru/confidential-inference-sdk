@@ -188,11 +188,20 @@ pub enum StaleVerdictPolicy {
 /// supplies a fresh challenge. `PerRequest` makes the nonce bindings in every
 /// evidence family actually bite, at the cost of re-fetching evidence for
 /// every call.
+///
+/// `PerInstance` is for providers that run several instances behind one
+/// model, each attested together with the key it holds. Evidence an adapter
+/// kept for an instance that still holds that key stands in for a fresh
+/// attestation, however old, and the client verifies it again on every use.
+/// The attestation is bound to the instance's key, so an instance that no
+/// longer holds it calls for a new attestation. A route whose registry entry
+/// demands per-request freshness is never served this way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FreshnessPolicy {
     PerRequest,
     PerSession,
+    PerInstance,
     AllowCachedBindingMillis { millis: Millis },
 }
 
@@ -858,6 +867,26 @@ mod tests {
             policy.digest(),
             Err(AttestationError::UnsafeInteger(value)) if value == MAX_SAFE_JSON_INT + 1
         ));
+    }
+
+    /// `PerInstance` travels as its own mode, and sets a policy apart from
+    /// `PerSession`: a digest over one does not cover the other.
+    #[test]
+    fn per_instance_is_its_own_mode_in_json_and_in_the_digest() {
+        let mut policy = VerificationPolicy::require_attested_e2ee();
+        policy.freshness = FreshnessPolicy::PerInstance;
+        let json = serde_json::to_string(&policy.freshness).unwrap();
+        assert_eq!(json, r#"{"mode":"per_instance"}"#);
+        assert_eq!(
+            serde_json::from_str::<FreshnessPolicy>(&json).unwrap(),
+            FreshnessPolicy::PerInstance
+        );
+        assert_ne!(
+            policy.digest().unwrap(),
+            VerificationPolicy::require_attested_e2ee()
+                .digest()
+                .unwrap()
+        );
     }
 
     #[test]
