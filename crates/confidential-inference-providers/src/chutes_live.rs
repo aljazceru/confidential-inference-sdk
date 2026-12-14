@@ -278,8 +278,9 @@ impl NoncePool {
     }
 }
 
-/// Instances the client's policy refused. A refusal is a property of the
-/// instance under a policy the client keeps for its life, so it lasts as
+/// Instances the client's policy refused, or the relay said are gone. A
+/// refusal is a property of the instance under a policy the client keeps
+/// for its life, so it lasts as
 /// long as this adapter does; the oldest fall out once a route has more than
 /// a chute could list.
 #[derive(Debug, Default)]
@@ -844,7 +845,10 @@ impl ChutesHttpProvider {
                         continue;
                     }
                     if refused || instance_gone(status) {
-                        self.instance_refused(route, request, &attested).await;
+                        // Gone for good: never chosen, never attested
+                        // again, whatever a cached listing still says.
+                        self.instance_refused(route, request, &attested, !refused)
+                            .await;
                         return Err(ProviderError::key_rotation(
                             route.route_id.clone(),
                             format!(
@@ -871,11 +875,19 @@ impl ChutesHttpProvider {
         route: &RouteDefinition,
         request: &ProviderChatRequest,
         attested: &AttestedChutesInstance,
+        gone_for_good: bool,
     ) {
         if let Ok(cell) = self.discoveries.cell(&route.route_id) {
             cell.lock().await.tokens.drop_instance(attested);
         }
         self.drop_kept_evidence(route, request);
+        if gone_for_good {
+            let _ = self.refused_instances.refuse(
+                &route.route_id,
+                &attested.instance_id,
+                &attested.e2e_public_key_base64,
+            );
+        }
     }
 }
 
@@ -3758,6 +3770,45 @@ mod discovery_tests {
             .map(|token| token.nonce.parse::<usize>().unwrap())
             .collect();
         assert_eq!(taken, (10..30).collect::<Vec<_>>(), "the newest are kept");
+    }
+
+    /// An instance the relay says is gone is not attested again, though the
+    /// listing the next attestation chooses from still shows it.
+    #[tokio::test]
+    async fn an_instance_the_relay_says_is_gone_is_not_attested_again_from_a_stale_listing() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 10), ("i-2", "instance", 10)],
+                LONG,
+            )],
+            vec![Answer::Refused(410, GONE), Answer::Chat],
+            None,
+        )
+        .await;
+        let first = attest(&provider, &route).await;
+        assert_eq!(proved_instance(&first), "i-1");
+        // The turn comes round to i-1 again on the next attestation.
+        attest(&provider, &route).await;
+        let error = provider
+            .chat(&route, chat_request(&first))
+            .await
+            .expect_err("the relay says i-1 is gone");
+        assert!(error.is_key_rotation(), "{error}");
+
+        // The listing is live and still shows i-1; the attestation goes to i-2.
+        let third = attest(&provider, &route).await;
+        assert_eq!(
+            proved_instance(&third),
+            "i-2",
+            "not the instance the relay said is gone"
+        );
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "the live listing is reused"
+        );
+        provider.chat(&route, chat_request(&third)).await.unwrap();
+        assert_eq!(relay.count("POST /e2e/invoke"), 2);
     }
 
     /// A token the relay refuses is a rotation too, and drops the same.
