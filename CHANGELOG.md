@@ -4,6 +4,39 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### The Chutes adapter keeps its tokens across listings
+
+Chutes lists a random five of a model's instances per listing call and mints
+ten one-time tokens for each it lists; its relay takes a token for its instance
+whatever later listings contain. The adapter took tokens only from the latest
+listing, replaced that listing every minute, and reported "the attested
+instance is not in it" as a key rotation. Under that sampling the report was
+a coin flip: about half of all listings cost a re-attestation (about six
+seconds), a route could serve ten requests per listing, and evidence kept for
+`per_instance` was dropped exactly when it would have been used.
+
+Now:
+
+- tokens are pooled per instance and key, each with the deadline of the
+  listing that issued it, across listings;
+- an attested instance with no live token is listed for again — four calls at
+  once, since each returns a different sample; two rounds at most, which miss
+  an instance of a ten-instance model about one time in 256. The adapter
+  attests nothing on its own account;
+- a rotation is reported only for a real refusal: the relay says the instance
+  is gone (404, 410, 426), refuses a fresh token as invalid a second time, or
+  a listing shows the instance under another key;
+- a token the relay refuses as invalid is replaced once, as Chutes' own proxy
+  does;
+- kept evidence is offered when the instance has, or one round of listings
+  issues, a live token, and dropped only on a real refusal. An instance no
+  listing shows is still reported as a rotation — the client attests another
+  — but keeps its evidence: a listing is a sample, not proof the instance is
+  gone.
+
+A dispatch still needs verified evidence for exactly that instance and a
+token Chutes issued for it. No SDK, policy or client interface changes.
+
 ### An attestation per instance (`per_instance`), and a refused instance is replaced
 
 Under the default `per_session` freshness, every request that meets no cached

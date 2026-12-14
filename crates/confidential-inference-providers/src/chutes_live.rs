@@ -18,7 +18,7 @@ use ml_kem::{
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::Sha256;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +57,15 @@ const TOKEN_EXPIRY_MARGIN: Duration = Duration::from_secs(5);
 /// declaration is a provider mistake, and unbounded it would overflow the
 /// clock arithmetic.
 const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(120);
+/// Listing calls made at once when an attested instance has no live token.
+/// Each call returns a different random few of the chute's instances — five
+/// of ten for a busy model — so four miss a given instance about one time in
+/// sixteen, and two rounds about one time in two hundred and fifty-six.
+const LISTINGS_PER_ROUND: usize = 4;
+const LISTING_ROUNDS: usize = 2;
+/// Tokens held for one instance: two listings' worth. A listing that adds
+/// its ten pushes out what an older one issued.
+const MAX_TOKENS_PER_INSTANCE: usize = 20;
 
 /// How long a discovery's tokens are used: what Chutes declares, inside
 /// those bounds.
@@ -107,17 +116,10 @@ struct KeptEvidence {
     bytes: Vec<u8>,
 }
 
-/// The instance an evidence proved, by id and key.
-fn same_instance(instance: &DiscoveredInstance, attested: &AttestedChutesInstance) -> bool {
-    instance.instance_id == attested.instance_id
-        && instance.e2e_pubkey == attested.e2e_public_key_base64
-}
-
-/// A one-time token, and the batch it was taken from.
+/// A one-time token for the attested instance it was taken for.
 #[derive(Clone, Debug)]
 struct InvocationToken {
     nonce: String,
-    generation: u64,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -145,30 +147,126 @@ struct DiscoveryBatch {
     instances: Vec<DiscoveredInstance>,
     /// Anchored when the call was made, never extended by how long it took.
     expires_at: Instant,
-    /// Tells a token refused from an older batch apart from a newer one.
-    generation: u64,
 }
 
 impl DiscoveryBatch {
     fn is_live(&self) -> bool {
         Instant::now() < self.expires_at
     }
+}
 
-    /// Consumes one token for exactly this instance and key. `None` once the
-    /// batch has expired, the instance is no longer listed, its key changed,
-    /// or it is out of tokens.
-    fn take_token(&mut self, attested: &AttestedChutesInstance) -> Option<InvocationToken> {
-        if !self.is_live() {
-            return None;
-        }
-        let instance = self
+/// One route's invocation tokens, per instance and key, each with the
+/// deadline of the listing that issued it. Chutes lists a random few of a
+/// chute's instances per call, mints ten tokens for each it lists, and its
+/// relay takes a token for its instance whatever later listings contain. So
+/// tokens are pooled across listings, and an instance the latest listing
+/// left out has lost none.
+#[derive(Debug, Default)]
+struct NoncePool {
+    by_instance: BTreeMap<(String, String), VecDeque<PooledNonce>>,
+}
+
+#[derive(Debug)]
+struct PooledNonce {
+    nonce: String,
+    expires_at: Instant,
+}
+
+impl NoncePool {
+    /// Adds a listing's tokens. Returns the instances the listing showed
+    /// under another key than the one held — same id, a new launch — whose
+    /// held tokens are dropped.
+    fn merge(&mut self, listing: &DiscoveryBatch) -> Vec<(String, String)> {
+        self.prune();
+        // A listing shows each instance it has under the key the instance
+        // holds now. A key held for one of those instances that the listing
+        // does not show belongs to a launch it supersedes: its tokens go.
+        let shown: BTreeSet<(String, String)> = listing
             .instances
-            .iter_mut()
-            .find(|instance| same_instance(instance, attested))?;
-        instance.nonces.pop_front().map(|nonce| InvocationToken {
-            nonce,
-            generation: self.generation,
+            .iter()
+            .map(|instance| (instance.instance_id.clone(), instance.e2e_pubkey.clone()))
+            .collect();
+        let rekeyed: Vec<_> = self
+            .by_instance
+            .keys()
+            .filter(|(id, _)| shown.iter().any(|(shown_id, _)| shown_id == id))
+            .filter(|key| !shown.contains(*key))
+            .cloned()
+            .collect();
+        for (id, key) in &rekeyed {
+            self.by_instance.remove(&(id.clone(), key.clone()));
+        }
+        for instance in listing
+            .instances
+            .iter()
+            .filter(|instance| instance.is_usable())
+        {
+            let held = self
+                .by_instance
+                .entry((instance.instance_id.clone(), instance.e2e_pubkey.clone()))
+                .or_default();
+            for nonce in &instance.nonces {
+                if held.iter().any(|pooled| pooled.nonce == *nonce) {
+                    continue;
+                }
+                held.push_back(PooledNonce {
+                    nonce: nonce.clone(),
+                    expires_at: listing.expires_at,
+                });
+            }
+            while held.len() > MAX_TOKENS_PER_INSTANCE {
+                held.pop_front();
+            }
+        }
+        rekeyed
+    }
+
+    /// Takes one live token for exactly this instance — same id, same key.
+    fn take(&mut self, attested: &AttestedChutesInstance) -> Option<InvocationToken> {
+        self.prune();
+        let held = self.by_instance.get_mut(&Self::key(attested))?;
+        held.pop_front().map(|pooled| InvocationToken {
+            nonce: pooled.nonce,
         })
+    }
+
+    /// How many tokens the instance has that are still live.
+    fn live(&self, attested: &AttestedChutesInstance) -> usize {
+        let now = Instant::now();
+        self.by_instance
+            .get(&Self::key(attested))
+            .map_or(0, |held| {
+                held.iter().filter(|pooled| pooled.expires_at > now).count()
+            })
+    }
+
+    /// Ends every token of the route: the relay refused one as invalid, which
+    /// vouches for none of the rest.
+    fn clear(&mut self) {
+        self.by_instance.clear();
+    }
+
+    /// Ends an instance's tokens: the relay says it is gone.
+    fn drop_instance(&mut self, attested: &AttestedChutesInstance) {
+        self.by_instance.remove(&Self::key(attested));
+    }
+
+    fn key(attested: &AttestedChutesInstance) -> (String, String) {
+        (
+            attested.instance_id.clone(),
+            attested.e2e_public_key_base64.clone(),
+        )
+    }
+
+    /// Forgets tokens whose deadline passed.
+    fn prune(&mut self) {
+        let now = Instant::now();
+        for held in self.by_instance.values_mut() {
+            while held.front().is_some_and(|pooled| pooled.expires_at <= now) {
+                held.pop_front();
+            }
+        }
+        self.by_instance.retain(|_, held| !held.is_empty());
     }
 }
 
@@ -207,21 +305,28 @@ impl RefusedInstances {
     }
 }
 
-/// One batch per chute, refreshed one request at a time: the chute's lock is
-/// held across the call, so requests that meet an expired batch wait for a
-/// single discovery instead of each making one against the provider's limit.
+/// One chute's latest listing — what the next evidence fetch chooses from —
+/// and every token its listings issued.
+#[derive(Debug, Default)]
+struct RouteListings {
+    latest: Option<DiscoveryBatch>,
+    tokens: NoncePool,
+}
+
+/// One cell per chute. A chute's lock is held across a listing call, so
+/// requests that meet an expired listing wait for one round of them instead
+/// of each making one against the provider's limit.
 #[derive(Debug, Default)]
 struct DiscoveryCache {
-    batches: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<DiscoveryBatch>>>>>,
-    next_generation: AtomicU64,
+    routes: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<RouteListings>>>>,
     /// Counts evidence fetches, to take the instances of one batch in turn.
     picks: AtomicU64,
 }
 
 impl DiscoveryCache {
-    fn cell(&self, route_id: &str) -> Result<Arc<tokio::sync::Mutex<Option<DiscoveryBatch>>>> {
+    fn cell(&self, route_id: &str) -> Result<Arc<tokio::sync::Mutex<RouteListings>>> {
         Ok(self
-            .batches
+            .routes
             .lock()
             .map_err(|_| ProviderError::Adapter("Chutes discovery cache lock is poisoned".into()))?
             .entry(route_id.to_owned())
@@ -257,26 +362,6 @@ impl DiscoveryCache {
         }
         let pick = self.picks.fetch_add(1, Ordering::Relaxed) as usize % candidates.len();
         candidates.get(pick).copied()
-    }
-
-    /// Ends the batch a refused token came from, unless a newer batch has
-    /// replaced it in the meantime.
-    async fn expire(&self, route_id: &str, generation: u64) {
-        let cell = self
-            .batches
-            .lock()
-            .map_err(|_| ProviderError::Adapter("Chutes discovery cache lock is poisoned".into()))
-            .ok()
-            .and_then(|batches| batches.get(route_id).cloned());
-        let Some(cell) = cell else {
-            return;
-        };
-        let mut cached = cell.lock().await;
-        if let Some(batch) = cached.as_mut() {
-            if batch.generation == generation {
-                batch.expires_at = Instant::now();
-            }
-        }
     }
 }
 
@@ -381,21 +466,143 @@ impl ChutesHttpProvider {
         Ok(chute_id)
     }
 
-    /// The chute's live batch, discovered again when it has expired or was
-    /// never made. One request refreshes it; the others wait for its result.
-    async fn discovery_batch(
+    /// The chute's latest listing while it is live, otherwise one call.
+    async fn listing(&self, route: &RouteDefinition, chute_id: &str) -> Result<DiscoveryBatch> {
+        let cell = self.discoveries.cell(&route.route_id)?;
+        let mut listed = cell.lock().await;
+        if let Some(live) = listed.latest.as_ref().filter(|batch| batch.is_live()) {
+            return Ok(live.clone());
+        }
+        let rekeyed = self.list_once(route, chute_id, &mut listed).await?;
+        let latest = listed.latest.clone().expect("just listed");
+        drop(listed);
+        self.forget_rekeyed(route, &rekeyed);
+        Ok(latest)
+    }
+
+    /// One listing call under the chute's lock `listed` holds: its tokens
+    /// join the pool and it becomes the latest listing.
+    async fn list_once(
         &self,
         route: &RouteDefinition,
         chute_id: &str,
-    ) -> Result<DiscoveryBatch> {
-        let cell = self.discoveries.cell(&route.route_id)?;
-        let mut cached = cell.lock().await;
-        if let Some(live) = cached.as_ref().filter(|batch| batch.is_live()) {
-            return Ok(live.clone());
+        listed: &mut RouteListings,
+    ) -> Result<Vec<(String, String)>> {
+        let batch = self.discover(route, chute_id).await?;
+        let rekeyed = listed.tokens.merge(&batch);
+        listed.latest = Some(batch);
+        Ok(rekeyed)
+    }
+
+    /// `LISTINGS_PER_ROUND` listing calls at once. Each call returns a
+    /// different random few of the chute's instances, so a round is far
+    /// likelier than one call to include a given one. A call that failed is
+    /// returned only when every one did.
+    async fn list_round(
+        &self,
+        route: &RouteDefinition,
+        chute_id: &str,
+        listed: &mut RouteListings,
+    ) -> Result<Vec<(String, String)>> {
+        let calls = (0..LISTINGS_PER_ROUND).map(|_| self.discover(route, chute_id));
+        let mut rekeyed = Vec::new();
+        let mut failure = None;
+        let mut listed_any = false;
+        for batch in futures_util::future::join_all(calls).await {
+            match batch {
+                Ok(batch) => {
+                    rekeyed.extend(listed.tokens.merge(&batch));
+                    listed.latest = Some(batch);
+                    listed_any = true;
+                }
+                Err(error) => failure = Some(error),
+            }
         }
-        let fresh = self.discover(route, chute_id).await?;
-        *cached = Some(fresh.clone());
-        Ok(fresh)
+        if !listed_any {
+            return Err(failure.expect("a failed call"));
+        }
+        Ok(rekeyed)
+    }
+
+    /// A live token for exactly the attested instance — same id, same key.
+    /// The pool is asked first; while it holds none, the chute is listed in
+    /// rounds, `LISTING_ROUNDS` at most. `Ok(None)` after that: the instance
+    /// was in none of them, which is no proof it is gone — the client
+    /// attests another.
+    async fn token_for(
+        &self,
+        route: &RouteDefinition,
+        attested: &AttestedChutesInstance,
+    ) -> Result<Option<InvocationToken>> {
+        let (token, rekeyed) = {
+            let cell = self.discoveries.cell(&route.route_id)?;
+            let mut listed = cell.lock().await;
+            let mut rekeyed = Vec::new();
+            let mut token = listed.tokens.take(attested);
+            for _ in 0..LISTING_ROUNDS {
+                if token.is_some() {
+                    break;
+                }
+                rekeyed.extend(
+                    self.list_round(route, &attested.chute_id, &mut listed)
+                        .await?,
+                );
+                token = listed.tokens.take(attested);
+            }
+            (token, rekeyed)
+        };
+        self.forget_rekeyed(route, &rekeyed);
+        Ok(token)
+    }
+
+    /// Whether the attested instance has a live token, the chute listed in
+    /// one round first when it has none. Takes nothing.
+    async fn has_token(
+        &self,
+        route: &RouteDefinition,
+        attested: &AttestedChutesInstance,
+    ) -> Result<bool> {
+        let (has, rekeyed) = {
+            let cell = self.discoveries.cell(&route.route_id)?;
+            let mut listed = cell.lock().await;
+            let mut rekeyed = Vec::new();
+            let mut has = listed.tokens.live(attested) > 0;
+            if !has {
+                rekeyed.extend(
+                    self.list_round(route, &attested.chute_id, &mut listed)
+                        .await?,
+                );
+                has = listed.tokens.live(attested) > 0;
+            }
+            (has, rekeyed)
+        };
+        self.forget_rekeyed(route, &rekeyed);
+        Ok(has)
+    }
+
+    /// Evidence fetched for an instance a listing since showed under another
+    /// key is not offered again: same id, a new launch.
+    fn forget_rekeyed(&self, route: &RouteDefinition, rekeyed: &[(String, String)]) {
+        if rekeyed.is_empty() {
+            return;
+        }
+        let Ok(mut store) = self.attested_instances.lock() else {
+            return;
+        };
+        let stale: Vec<String> = store
+            .entries_for_route(&route.route_id)
+            .filter(|(_, attested)| {
+                rekeyed.iter().any(|(id, key)| {
+                    *id == attested.instance_id && *key == attested.e2e_public_key_base64
+                })
+            })
+            .map(|(digest, _)| digest.to_owned())
+            .collect();
+        for digest in &stale {
+            if let Some(attested) = store.get_mut(&route.route_id, digest) {
+                attested.evidence = None;
+            }
+        }
     }
 
     /// One `/e2e/instances` call, kept whole. Chutes dates the tokens it
@@ -433,10 +640,6 @@ impl ChutesHttpProvider {
         Ok(DiscoveryBatch {
             instances: discovery.instances,
             expires_at: started_at + lifetime.saturating_sub(TOKEN_EXPIRY_MARGIN.min(lifetime / 2)),
-            generation: self
-                .discoveries
-                .next_generation
-                .fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -507,39 +710,8 @@ impl ChutesHttpProvider {
         }
     }
 
-    /// A live token for exactly the attested instance — same id, same key —
-    /// taken from the stored batch, never from a copy. An expired or absent
-    /// batch is replaced first by a discovery call, which attests nothing. An
-    /// instance no longer listed with the same key is a rotation; only then
-    /// does the client attest again.
+    /// The instance the request's evidence proved, with a live token for it.
     async fn take_attested_invocation(
-        &self,
-        route: &RouteDefinition,
-        request: &ProviderChatRequest,
-    ) -> Result<(AttestedChutesInstance, InvocationToken)> {
-        let taken = self.take_attested_invocation_for(route, request).await;
-        // The entry that reported a rotation is no longer good to dispatch
-        // on, so its evidence is not offered in place of an attestation
-        // either: the client would be sent back to the instance that just
-        // failed. Another instance's is, and a fresh attestation comes next.
-        if taken.as_ref().is_err_and(ProviderError::is_key_rotation) {
-            self.drop_kept_evidence(route, request);
-        }
-        taken
-    }
-
-    fn drop_kept_evidence(&self, route: &RouteDefinition, request: &ProviderChatRequest) {
-        let Some(digest) = request.verified_evidence_digest() else {
-            return;
-        };
-        if let Ok(mut store) = self.attested_instances.lock() {
-            if let Some(attested) = store.get_mut(&route.route_id, digest) {
-                attested.evidence = None;
-            }
-        }
-    }
-
-    async fn take_attested_invocation_for(
         &self,
         route: &RouteDefinition,
         request: &ProviderChatRequest,
@@ -552,28 +724,30 @@ impl ChutesHttpProvider {
             })?
             .lookup_for_request(route, request, "Chutes attested instance")?
             .clone();
-        let cell = self.discoveries.cell(&route.route_id)?;
-        let mut cached = cell.lock().await;
-        if let Some(token) = cached
-            .as_mut()
-            .and_then(|batch| batch.take_token(&attested))
-        {
-            return Ok((attested, token));
-        }
-        drop(cached);
-        self.discovery_batch(route, &attested.chute_id).await?;
-        let token = {
-            let mut cached = cell.lock().await;
-            cached
-                .as_mut()
-                .and_then(|batch| batch.take_token(&attested))
+        self.token_for(route, &attested)
+            .await?
+            .map(|token| (attested, token))
+            .ok_or_else(|| {
+                ProviderError::key_rotation(
+                    route.route_id.clone(),
+                    format!(
+                        "attested Chutes instance has no invocation token: it was in none of \
+                         {} listings, so it is gone or only left out of a sample; refetch evidence",
+                        LISTINGS_PER_ROUND * LISTING_ROUNDS
+                    ),
+                )
+            })
+    }
+
+    fn drop_kept_evidence(&self, route: &RouteDefinition, request: &ProviderChatRequest) {
+        let Some(digest) = request.verified_evidence_digest() else {
+            return;
         };
-        token.map(|token| (attested, token)).ok_or_else(|| {
-            ProviderError::key_rotation(
-                route.route_id.clone(),
-                "attested Chutes instance has no invocation nonce left in the current discovery — it is no longer listed with the same key, or its nonces are spent; refetch evidence",
-            )
-        })
+        if let Ok(mut store) = self.attested_instances.lock() {
+            if let Some(attested) = store.get_mut(&route.route_id, digest) {
+                attested.evidence = None;
+            }
+        }
     }
 
     /// Seals `body` to the attested instance and relays it to `/e2e/invoke`
@@ -607,48 +781,89 @@ impl ChutesHttpProvider {
         Ok((response, encrypted.response_decapsulation_key))
     }
 
-    /// The relay checks a token before it forwards anything, so one it refuses
-    /// cost the instance no work. Such a refusal ends the batch the token came
-    /// from — only that batch — and is reported as a rotation.
-    async fn refused_token<T>(
+    /// Sends `body` for `request` to an attested instance and returns the
+    /// relay's answer. A token the relay refuses as invalid is replaced once:
+    /// the stock is dropped and the instance listed again, as Chutes' own
+    /// proxy does. A second refusal, or an answer that says the instance is
+    /// gone, is a rotation and costs the instance its kept evidence. An
+    /// answer about access, or a fault, is neither.
+    async fn invoked(
         &self,
         route: &RouteDefinition,
         request: &ProviderChatRequest,
-        token: &InvocationToken,
-        outcome: Result<T>,
-    ) -> Result<T> {
-        match outcome {
-            Err(ProviderError::HttpStatus {
-                status,
-                ref message,
-            }) if token_refused(status, message) => {
-                self.discoveries
-                    .expire(&route.route_id, token.generation)
-                    .await;
-                self.drop_kept_evidence(route, request);
-                Err(ProviderError::key_rotation(
-                    route.route_id.clone(),
-                    format!(
-                        "Chutes refused the invocation nonce ({status}: {message}); \
-                         the discovery it came from is discarded"
-                    ),
-                ))
+        stream: bool,
+        body: Value,
+    ) -> Result<(reqwest::Response, <MlKem768 as Kem>::DecapsulationKey)> {
+        for attempt in 0..2 {
+            let (attested, token) = self.take_attested_invocation(route, request).await?;
+            let (response, decapsulation_key) = self
+                .invoke(route, &attested, &token, stream, body.clone())
+                .await?;
+            match checked_stream_response(response, "Chutes E2EE invocation").await {
+                Ok(response) => return Ok((response, decapsulation_key)),
+                Err(ProviderError::HttpStatus {
+                    status,
+                    ref message,
+                }) => {
+                    let refused = nonce_refused(status, message);
+                    if refused && attempt == 0 {
+                        self.discoveries
+                            .cell(&route.route_id)?
+                            .lock()
+                            .await
+                            .tokens
+                            .clear();
+                        continue;
+                    }
+                    if refused || instance_gone(status) {
+                        self.instance_refused(route, request, &attested).await;
+                        return Err(ProviderError::key_rotation(
+                            route.route_id.clone(),
+                            format!(
+                                "Chutes refused the invocation ({status}: {message}); \
+                                 the attested instance is gone or would not take its tokens"
+                            ),
+                        ));
+                    }
+                    return Err(ProviderError::HttpStatus {
+                        status,
+                        message: message.clone(),
+                    });
+                }
+                Err(error) => return Err(error),
             }
-            other => other,
         }
+        unreachable!("the second attempt returns")
+    }
+
+    /// The relay says the instance is gone or will not take its tokens: its
+    /// tokens and its kept evidence go.
+    async fn instance_refused(
+        &self,
+        route: &RouteDefinition,
+        request: &ProviderChatRequest,
+        attested: &AttestedChutesInstance,
+    ) {
+        if let Ok(cell) = self.discoveries.cell(&route.route_id) {
+            cell.lock().await.tokens.drop_instance(attested);
+        }
+        self.drop_kept_evidence(route, request);
     }
 }
 
 /// Whether a non-success `/e2e/invoke` status is the relay refusing the
-/// token: the instance is gone or will not serve this client (404, 410,
-/// 426), or a 403 that names the token. Chutes documents none of these for
-/// invoke; they are what the public attested clients treat as a dead
-/// session. Chutes also answers 403 for a key that may not use the instance;
-/// that is not a rotation and is passed on as it is, as Chutes' own proxy
-/// does.
-fn token_refused(status: u16, message: &str) -> bool {
+/// token as invalid, expired or already used: a 403 that names the nonce.
+/// Chutes also answers 403 for a key that may not use the instance; that is
+/// not a refused token and is passed on as it is, as Chutes' own proxy does.
+fn nonce_refused(status: u16, message: &str) -> bool {
+    status == 403 && message.to_ascii_lowercase().contains("nonce")
+}
+
+/// Whether the relay's answer says the instance is gone: 404, 410 or 426.
+/// Chutes documents none of these for invoke; they are what the public
+/// attested clients treat as a dead instance.
+fn instance_gone(status: u16) -> bool {
     matches!(status, 404 | 410 | 426)
-        || (status == 403 && message.to_ascii_lowercase().contains("nonce"))
 }
 
 #[async_trait]
@@ -676,7 +891,7 @@ impl ProviderAdapter for ChutesHttpProvider {
         let chute_id = self.chute_id(route).await?;
         let instance = self
             .discoveries
-            .next_instance(&self.discovery_batch(route, &chute_id).await?, |instance| {
+            .next_instance(&self.listing(route, &chute_id).await?, |instance| {
                 !self.refused_instances.contains(
                     &route.route_id,
                     &instance.instance_id,
@@ -748,36 +963,39 @@ impl ProviderAdapter for ChutesHttpProvider {
             return Ok(None);
         }
         ensure_chutes_route(route, &self.provider_id)?;
-        let chute_id = self.chute_id(route).await?;
-        let batch = self.discovery_batch(route, &chute_id).await?;
-        let store = self.attested_instances.lock().map_err(|_| {
-            ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
-        })?;
-        let found = store
-            .entries_for_route(&route.route_id)
-            .filter_map(|(_, attested)| attested.evidence.as_ref().map(|kept| (attested, kept)))
-            .find(|(attested, kept)| {
-                kept.request.requested_model == request.requested_model
-                    && kept.request.policy_digest == request.policy_digest
-                    // Live: listed now under the key it was attested with.
-                    // Chutes makes that key inside the TEE when the instance
-                    // starts, so the same key is the same launch — the
-                    // measurements the evidence attested.
-                    && batch
-                        .instances
-                        .iter()
-                        .any(|instance| same_instance(instance, attested))
-                    && !self.refused_instances.contains(
-                        &route.route_id,
-                        &attested.instance_id,
-                        &attested.e2e_public_key_base64,
-                    )
-            })
-            .map(|(_, kept)| RememberedEvidence {
-                request: kept.request.clone(),
-                bytes: kept.bytes.clone(),
-            });
-        Ok(found)
+        let candidates: Vec<_> = {
+            let store = self.attested_instances.lock().map_err(|_| {
+                ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
+            })?;
+            store
+                .entries_for_route(&route.route_id)
+                .filter_map(|(_, attested)| attested.evidence.as_ref().map(|kept| (attested, kept)))
+                .filter(|(attested, kept)| {
+                    kept.request.requested_model == request.requested_model
+                        && kept.request.policy_digest == request.policy_digest
+                        && !self.refused_instances.contains(
+                            &route.route_id,
+                            &attested.instance_id,
+                            &attested.e2e_public_key_base64,
+                        )
+                })
+                .map(|(attested, kept)| (attested.clone(), kept.clone()))
+                .collect()
+        };
+        // Usable now: the instance has a live token, or a listing issues
+        // one. Chutes makes the key inside the TEE when the instance starts
+        // and lists an instance under it, so a token issued for this id and
+        // key within the token lifetime is the same launch the evidence
+        // attested.
+        for (attested, kept) in candidates {
+            if self.has_token(route, &attested).await? {
+                return Ok(Some(RememberedEvidence {
+                    request: kept.request,
+                    bytes: kept.bytes,
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn reject_evidence(
@@ -808,7 +1026,7 @@ impl ProviderAdapter for ChutesHttpProvider {
         };
         self.refused_instances
             .refuse(&route.route_id, &instance_id, &key)?;
-        let batch = self.discovery_batch(route, &chute_id).await?;
+        let batch = self.listing(route, &chute_id).await?;
         Ok(batch
             .instances
             .iter()
@@ -833,18 +1051,10 @@ impl ProviderAdapter for ChutesHttpProvider {
                 "Chutes live chat requires adapter-managed E2EE".into(),
             ));
         }
-        let (attested, token) = self.take_attested_invocation(route, &request).await?;
         let (response, decapsulation_key) = self
-            .invoke(route, &attested, &token, false, request.body().clone())
+            .invoked(route, &request, false, request.body().clone())
             .await?;
-        let body = self
-            .refused_token(
-                route,
-                &request,
-                &token,
-                checked_response_bytes(response, "Chutes E2EE invocation").await,
-            )
-            .await?;
+        let body = checked_response_bytes(response, "Chutes E2EE invocation").await?;
         let plaintext = decrypt_response(&body, &decapsulation_key)?;
         serde_json::from_slice(&plaintext).map_err(Into::into)
     }
@@ -866,19 +1076,9 @@ impl ProviderAdapter for ChutesHttpProvider {
                 "Chutes live chat requires adapter-managed E2EE".into(),
             ));
         }
-        let (attested, token) = self.take_attested_invocation(route, &request).await?;
         let mut body = request.body().clone();
         body["stream"] = Value::Bool(true);
-        let (response, decapsulation_key) =
-            self.invoke(route, &attested, &token, true, body).await?;
-        let response = self
-            .refused_token(
-                route,
-                &request,
-                &token,
-                checked_stream_response(response, "Chutes E2EE stream").await,
-            )
-            .await?;
+        let (response, decapsulation_key) = self.invoked(route, &request, true, body).await?;
         Ok(chutes_stream(response, decapsulation_key))
     }
 }
@@ -1605,6 +1805,8 @@ mod discovery_tests {
     const UPGRADE: &str = r#"{"detail":"upgrade required"}"#;
     const NOT_FOUND: &str = r#"{"detail":"instance not found"}"#;
     const FAULT: &str = r#"{"detail":"upstream fault"}"#;
+    /// A gone instance whose answer happens to name the token: it is gone.
+    const GONE_NONCE: &str = r#"{"detail":"instance gone; its nonces with it"}"#;
     /// Two-second tokens are usable for a second and a half: long enough for
     /// a test to use one, short enough to wait out.
     const SHORT: u64 = 2;
@@ -1612,10 +1814,14 @@ mod discovery_tests {
     const WAIT_OUT: Duration = Duration::from_millis(1700);
 
     /// What one discovery answers: instances by id and key, each with that
-    /// many tokens, and the token lifetime Chutes declares for them.
+    /// many tokens, and the token lifetime Chutes declares for them. The last
+    /// one scripted stays and answers every later call.
+    #[derive(Clone)]
     enum Listing {
         Dated(Vec<(&'static str, &'static str, usize)>, u64),
         Gone,
+        /// The listing call itself failing.
+        Fault,
     }
 
     /// What one invoke answers.
@@ -1693,7 +1899,14 @@ mod discovery_tests {
                     if let Some(delay) = self.discovery_delay {
                         tokio::time::sleep(delay).await;
                     }
-                    let listing = self.listings.lock().unwrap().pop_front();
+                    let listing = {
+                        let mut listings = self.listings.lock().unwrap();
+                        if listings.len() > 1 {
+                            listings.pop_front()
+                        } else {
+                            listings.front().cloned()
+                        }
+                    };
                     match listing {
                         Some(Listing::Dated(instances, nonce_expires_in)) => {
                             let listed: Vec<Value> = instances
@@ -1728,6 +1941,9 @@ mod discovery_tests {
                             "application/json",
                             br#"{"detail":"not found"}"#.to_vec(),
                         ),
+                        Some(Listing::Fault) => {
+                            (500, "application/json", br#"{"detail":"fault"}"#.to_vec())
+                        }
                         None => (
                             500,
                             "application/json",
@@ -2010,18 +2226,19 @@ mod discovery_tests {
         .with_verified_evidence_digest(sha256_digest(evidence))
     }
 
-    async fn end_stored_batch(cell: &tokio::sync::Mutex<Option<DiscoveryBatch>>) {
-        cell.lock()
-            .await
-            .as_mut()
-            .expect("a stored batch")
-            .expires_at = Instant::now();
+    /// A fresh listing for the route, through the path a request takes once
+    /// the latest one has expired.
+    async fn list_again(provider: &ChutesHttpProvider, route: &RouteDefinition) {
+        let cell = provider.discoveries.cell(&route.route_id).unwrap();
+        cell.lock().await.latest = None;
+        provider.listing(route, "chute-1").await.unwrap();
     }
 
-    /// Chutes dates its tokens. Once that date passes the next request
-    /// discovers again — a cheap call — and keeps the attested instance.
+    /// Chutes dates its tokens. Once that date passes the next request lists
+    /// the chute again — one round, a cheap call — and keeps the attested
+    /// instance.
     #[tokio::test]
-    async fn an_expired_batch_is_replaced_by_a_discovery_not_an_attestation() {
+    async fn expired_tokens_are_replaced_by_a_round_of_listings_not_an_attestation() {
         let (relay, provider, route) = spawn(
             vec![one_instance(10, SHORT), one_instance(10, LONG)],
             vec![Answer::Chat, Answer::Chat],
@@ -2041,8 +2258,8 @@ mod discovery_tests {
 
         assert_eq!(
             relay.count("GET /e2e/instances/"),
-            2,
-            "discovered again once the batch expired"
+            1 + LISTINGS_PER_ROUND,
+            "one round once the tokens expired"
         );
         assert_eq!(
             relay.count("GET /instances/"),
@@ -2058,7 +2275,7 @@ mod discovery_tests {
         );
 
         // A later attestation, as the SDK makes when its evidence ages out,
-        // needs neither the model listing nor a fresh batch.
+        // needs neither the model listing nor a fresh round.
         attest(&provider, &route).await;
         assert_eq!(
             relay.count("GET /v1/models"),
@@ -2067,22 +2284,25 @@ mod discovery_tests {
         );
         assert_eq!(
             relay.count("GET /e2e/instances/"),
-            2,
-            "the live batch is reused"
+            1 + LISTINGS_PER_ROUND,
+            "the latest listing is reused"
         );
         assert_eq!(relay.count("GET /instances/"), 2);
     }
 
-    /// A token is good for the instance it was attested with. The same id
-    /// under a new key is a new attestation, not a new token.
+    /// A token is good for the instance it was attested with, whether or not
+    /// the chute's latest listing shows it: Chutes lists a random few of its
+    /// instances per call, and its relay takes a token for its instance
+    /// whatever later listings contain. So an instance a listing left out
+    /// loses nothing, and nothing is listed again on that account.
     #[tokio::test]
-    async fn an_instance_no_longer_listed_with_the_same_key_is_a_rotation() {
+    async fn an_instance_left_out_of_a_later_listing_keeps_its_tokens() {
         let (relay, provider, route) = spawn(
             vec![
-                one_instance(10, SHORT),
-                Listing::Dated(vec![("i-1", "other", 10)], LONG),
+                one_instance(10, LONG),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
             ],
-            vec![Answer::Chat],
+            vec![Answer::Chat, Answer::Chat],
             None,
         )
         .await;
@@ -2091,122 +2311,199 @@ mod discovery_tests {
             .chat(&route, chat_request(&evidence))
             .await
             .unwrap();
-        tokio::time::sleep(WAIT_OUT).await;
+        list_again(&provider, &route).await;
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2,
+            "nothing listed on the request's account"
+        );
+        assert_eq!(relay.count("GET /instances/"), 1);
+        let tokens = relay.tokens_used();
+        let issued_by = |token: &str| token.trim_start_matches("token-").parse::<usize>().unwrap();
+        assert!(
+            issued_by(&tokens[1]) < 10,
+            "a token of the listing that had the instance: {}",
+            tokens[1]
+        );
+    }
+
+    /// The same id under another key is a new launch: its tokens and its
+    /// kept evidence go, and a request for it is a rotation. The adapter
+    /// attests nothing itself.
+    #[tokio::test]
+    async fn an_instance_listed_under_another_key_is_a_rotation() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, LONG),
+                Listing::Dated(vec![("i-1", "other", 10)], LONG),
+            ],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let evidence = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        list_again(&provider, &route).await;
 
         let error = provider
             .chat(&route, chat_request(&evidence))
             .await
-            .expect_err("the attested instance is gone");
+            .expect_err("the attested instance was relaunched");
         assert!(error.is_key_rotation(), "{error}");
+        assert_eq!(
+            relay.count("POST /e2e/invoke"),
+            1,
+            "nothing was sent to the relaunched instance"
+        );
         assert_eq!(
             relay.count("GET /instances/"),
             1,
             "the adapter attests nothing itself"
         );
         assert_eq!(
-            relay.count("POST /e2e/invoke"),
-            1,
-            "nothing was sent to a rekeyed instance"
+            kept_entries(&route, &provider).await,
+            0,
+            "its kept evidence went with it"
         );
     }
 
-    /// The relay checks a token before it forwards anything. Its refusal ends
-    /// the batch, reads as a rotation, and says what the relay answered. A
-    /// 403 about access and a fault are neither.
+    /// An attested instance out of tokens is listed for in a round. One call
+    /// may leave it out; four at once do not.
     #[tokio::test]
-    async fn a_refused_token_ends_its_batch_and_reads_as_a_rotation() {
-        // (status, body, whether the token was refused, what the relay said)
-        let cases: [(u16, &'static str, bool, &str); 6] = [
-            (403, EXPIRED_TOKEN, true, "already-used nonce"),
-            (410, GONE, true, "instance gone"),
-            (426, UPGRADE, true, "upgrade required"),
-            (404, NOT_FOUND, true, "instance not found"),
-            (403, NO_ACCESS, false, "do not have access"),
-            (500, FAULT, false, "upstream fault"),
-        ];
-        for (status, body, refused, said) in cases {
-            let (relay, provider, route) = spawn(
-                vec![one_instance(10, LONG), one_instance(10, LONG)],
-                vec![Answer::Refused(status, body), Answer::Chat],
-                None,
-            )
-            .await;
-            let evidence = attest(&provider, &route).await;
-            let error = provider
-                .chat(&route, chat_request(&evidence))
-                .await
-                .expect_err("the relay did not answer a completion");
-            assert!(error.to_string().contains(said), "{status}: {error}");
-            assert_eq!(error.is_key_rotation(), refused, "{status}: {error}");
-            if refused {
-                let status = format!("({status}: ");
-                assert!(
-                    error.to_string().contains(&status),
-                    "the rotation does not say what the relay answered: {error}"
-                );
-            }
+    async fn a_round_of_listings_finds_an_instance_one_call_left_out() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, LONG),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
+                Listing::Dated(vec![("i-1", "instance", 10), ("i-2", "other", 10)], LONG),
+            ],
+            (0..11).map(|_| Answer::Chat).collect(),
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        for _ in 0..11 {
             provider
                 .chat(&route, chat_request(&evidence))
                 .await
                 .unwrap();
-            assert_eq!(
-                relay.count("GET /e2e/instances/"),
-                if refused { 2 } else { 1 },
-                "{status}: the batch is discarded only when the token was refused"
-            );
         }
+
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1 + LISTINGS_PER_ROUND,
+            "one round, with the instance in its last call"
+        );
+        assert_eq!(relay.count("GET /instances/"), 1);
     }
 
-    /// A refusal that arrives after the batch was replaced must not end the
-    /// replacement.
+    /// What the relay answers decides. A token it refuses as invalid is
+    /// replaced once — the stock is dropped and the instance listed again —
+    /// and only a second refusal is a rotation. An answer that says the
+    /// instance is gone is one at once. A 403 about access and a fault are
+    /// neither, and the next request goes through.
     #[tokio::test]
-    async fn a_late_refusal_leaves_a_newer_batch_alone() {
+    async fn what_the_relay_answers_decides_whether_the_instance_is_rotated() {
+        // (status, body, refusals scripted, listings expected, the request
+        // fails, it is a rotation)
+        let cases: [(u16, &'static str, usize, usize, bool, bool); 7] = [
+            (403, EXPIRED_TOKEN, 1, 1 + LISTINGS_PER_ROUND, false, false),
+            (403, EXPIRED_TOKEN, 2, 1 + LISTINGS_PER_ROUND, true, true),
+            (410, GONE, 1, 1, true, true),
+            (410, GONE_NONCE, 1, 1, true, true),
+            (426, UPGRADE, 1, 1, true, true),
+            (404, NOT_FOUND, 1, 1, true, true),
+            (403, NO_ACCESS, 1, 1, true, false),
+        ];
+        for (status, body, refusals, listings, fails, rotated) in cases {
+            let (relay, provider, route) = spawn(
+                vec![one_instance(10, LONG)],
+                (0..refusals)
+                    .map(|_| Answer::Refused(status, body))
+                    .chain((0..2).map(|_| Answer::Chat))
+                    .collect(),
+                None,
+            )
+            .await;
+            let evidence = attest(&provider, &route).await;
+            let first = provider.chat(&route, chat_request(&evidence)).await;
+            assert_eq!(first.is_err(), fails, "{status} ×{refusals}: {first:?}");
+            if let Err(error) = first {
+                assert_eq!(error.is_key_rotation(), rotated, "{status}: {error}");
+                if rotated {
+                    assert!(
+                        error.to_string().contains(&format!("({status}: ")),
+                        "the rotation says what the relay answered: {error}"
+                    );
+                }
+            }
+            assert_eq!(
+                relay.count("GET /e2e/instances/"),
+                listings,
+                "{status} ×{refusals}: listed again only to replace a refused token"
+            );
+            assert_eq!(
+                relay.count("GET /instances/"),
+                1,
+                "{status}: the adapter attests nothing itself"
+            );
+            provider
+                .chat(&route, chat_request(&evidence))
+                .await
+                .unwrap();
+            let tokens = relay.tokens_used();
+            for (used, token) in tokens.iter().enumerate() {
+                assert!(
+                    !tokens[..used].contains(token),
+                    "{status}: handed out twice: {token}"
+                );
+            }
+            if rotated {
+                assert_eq!(
+                    relay.count("GET /e2e/instances/"),
+                    listings + LISTINGS_PER_ROUND,
+                    "{status}: the refused instance's tokens are not used again"
+                );
+            }
+        }
+
+        // A fault is passed on as it is, and costs nothing.
         let (relay, provider, route) = spawn(
-            vec![
-                one_instance(10, LONG),
-                one_instance(10, LONG),
-                one_instance(10, LONG),
-            ],
-            vec![],
+            vec![one_instance(10, LONG)],
+            vec![Answer::Refused(500, FAULT), Answer::Chat],
             None,
         )
         .await;
-        let chute = provider.chute_id(&route).await.unwrap();
-        let cell = provider.discoveries.cell(&route.route_id).unwrap();
-        let first = provider.discovery_batch(&route, &chute).await.unwrap();
-        end_stored_batch(&cell).await;
-        let second = provider.discovery_batch(&route, &chute).await.unwrap();
-        assert_ne!(first.generation, second.generation);
-
+        let evidence = attest(&provider, &route).await;
+        let error = provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .expect_err("the relay faulted");
+        assert!(!error.is_key_rotation(), "{error}");
+        assert!(error.to_string().contains("upstream fault"), "{error}");
         provider
-            .discoveries
-            .expire(&route.route_id, first.generation)
-            .await;
-        assert!(
-            provider
-                .discovery_batch(&route, &chute)
-                .await
-                .unwrap()
-                .is_live(),
-            "a refusal of an older batch ended the newer one"
-        );
-        assert_eq!(relay.count("GET /e2e/instances/"), 2);
-
-        provider
-            .discoveries
-            .expire(&route.route_id, second.generation)
-            .await;
-        provider.discovery_batch(&route, &chute).await.unwrap();
-        assert_eq!(
-            relay.count("GET /e2e/instances/"),
-            3,
-            "its own refusal ends it"
-        );
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        assert_eq!(relay.count("GET /e2e/instances/"), 1);
     }
 
-    /// Several requests that meet one expired batch wait for one discovery.
+    /// Several requests that meet an emptied pool wait for one round.
     #[tokio::test]
-    async fn concurrent_requests_refresh_an_expired_batch_once() {
+    async fn concurrent_requests_list_an_emptied_pool_once() {
         let (relay, provider, route) = spawn(
             vec![one_instance(40, SHORT), one_instance(40, LONG)],
             (0..9).map(|_| Answer::Chat).collect(),
@@ -2233,8 +2530,8 @@ mod discovery_tests {
 
         assert_eq!(
             relay.count("GET /e2e/instances/"),
-            2,
-            "one discovery for all of them"
+            1 + LISTINGS_PER_ROUND,
+            "one round for all of them"
         );
         assert_eq!(
             relay.count("GET /instances/"),
@@ -2277,8 +2574,8 @@ mod discovery_tests {
 
         assert_eq!(
             relay.count("GET /e2e/instances/"),
-            2,
-            "the expired batch was replaced first"
+            1 + LISTINGS_PER_ROUND,
+            "the expired tokens were replaced first"
         );
         assert_eq!(
             relay.count("GET /instances/"),
@@ -2362,34 +2659,27 @@ mod discovery_tests {
         assert_eq!(relay.count("GET /e2e/instances/"), 1);
     }
 
-    /// An attested instance with no token left is reported as a rotation, and
-    /// the report says that is what happened.
+    /// An attested instance with no token left is listed for again — not
+    /// attested again, and no rotation reported.
     #[tokio::test]
-    async fn an_instance_out_of_tokens_is_a_rotation_without_an_attestation() {
+    async fn spent_tokens_are_replaced_by_a_round_of_listings_not_an_attestation() {
         let (relay, provider, route) = spawn(
             vec![one_instance(2, LONG)],
-            vec![Answer::Chat, Answer::Chat],
+            (0..5).map(|_| Answer::Chat).collect(),
             None,
         )
         .await;
         let evidence = attest(&provider, &route).await;
-        for _ in 0..2 {
+        for _ in 0..5 {
             provider
                 .chat(&route, chat_request(&evidence))
                 .await
                 .unwrap();
         }
-        let error = provider
-            .chat(&route, chat_request(&evidence))
-            .await
-            .expect_err("no token left");
-        assert!(error.is_key_rotation(), "{error}");
-        assert!(error.to_string().contains("spent"), "{error}");
-        assert_eq!(relay.count("POST /e2e/invoke"), 2);
         assert_eq!(
             relay.count("GET /e2e/instances/"),
-            1,
-            "the live batch is kept"
+            1 + LISTINGS_PER_ROUND,
+            "listed for again once its two tokens were spent"
         );
         assert_eq!(
             relay.count("GET /instances/"),
@@ -2474,7 +2764,7 @@ mod discovery_tests {
         assert_eq!(
             relay.count("GET /e2e/instances/"),
             1,
-            "the live batch says whether the instance is still listed"
+            "the pool says whether the instance has a live token"
         );
         // The kept bytes are the attested instance's: a request goes out on
         // them, and a dispatch that succeeded costs the kept copy nothing.
@@ -2606,10 +2896,10 @@ mod discovery_tests {
     /// listed under another key, it is another launch: nothing the client
     /// verified is offered.
     #[tokio::test]
-    async fn an_instance_no_longer_listed_with_the_same_key_is_not_offered_again() {
+    async fn an_instance_listed_under_another_key_is_not_offered_again() {
         let (relay, provider, route) = spawn(
             vec![
-                one_instance(10, SHORT),
+                one_instance(10, LONG),
                 Listing::Dated(vec![("i-1", "other", 10)], LONG),
             ],
             vec![],
@@ -2626,9 +2916,9 @@ mod discovery_tests {
                 .await
                 .unwrap()
                 .is_some(),
-            "while the batch that listed it lives"
+            "while it has a live token"
         );
-        tokio::time::sleep(WAIT_OUT).await;
+        list_again(&provider, &route).await;
 
         assert!(
             provider
@@ -2636,18 +2926,84 @@ mod discovery_tests {
                 .await
                 .unwrap()
                 .is_none(),
-            "the instance was rekeyed: the kept evidence is not offered"
+            "the instance was relaunched: the kept evidence is not offered"
         );
         assert_eq!(
             relay.count("GET /e2e/instances/"),
             2,
-            "seen through a fresh batch"
+            "no round: the evidence was dropped the moment the rekey was seen"
         );
         assert_eq!(
             relay.count("GET /instances/"),
             1,
             "the adapter attests nothing itself"
         );
+    }
+
+    /// Asking whether a token is there takes none: the one token the
+    /// instance has is the request's.
+    #[tokio::test]
+    async fn asking_whether_a_token_is_there_takes_none() {
+        let (relay, provider, route) =
+            spawn(vec![one_instance(1, LONG)], vec![Answer::Chat], None).await;
+        let fetched = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the instance has its one token");
+        assert_eq!(kept.bytes, fetched);
+        provider
+            .chat(&route, chat_request(&kept.bytes))
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "the request used the token that was there: nothing listed for it"
+        );
+    }
+
+    /// Kept evidence whose tokens ran out is offered again once a listing
+    /// issues the instance a token — one round, on the request's account, and
+    /// no attestation.
+    #[tokio::test]
+    async fn kept_evidence_whose_tokens_ran_out_is_offered_once_a_listing_has_the_instance() {
+        let (relay, provider, route) = spawn(
+            vec![one_instance(10, SHORT), one_instance(10, LONG)],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let fetched = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        tokio::time::sleep(WAIT_OUT).await;
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("listed again, and there the instance was");
+        assert_eq!(kept.bytes, fetched);
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1 + LISTINGS_PER_ROUND,
+            "one round, nothing before it"
+        );
+        assert_eq!(relay.count("GET /instances/"), 1);
+        // The round's tokens are the request's to use: finding that out took
+        // none.
+        provider
+            .chat(&route, chat_request(&kept.bytes))
+            .await
+            .unwrap();
+        assert_eq!(relay.count("GET /e2e/instances/"), 1 + LISTINGS_PER_ROUND);
     }
 
     /// A refusal is final for that evidence, and the adapter says whether
@@ -2872,11 +3228,18 @@ mod discovery_tests {
     /// An entry that reports a rotation is no longer good to dispatch on, so
     /// its evidence is not offered in place of an attestation either: the
     /// client would be sent straight back to the instance that just failed.
+    /// An instance no listing shows is reported as a rotation, so the client
+    /// attests another. That is no proof it is gone — a listing is a sample
+    /// — so its kept evidence stays, and is offered when a listing has it
+    /// again.
     #[tokio::test]
-    async fn the_evidence_of_an_entry_that_reported_a_rotation_is_not_offered_again() {
-        let (_relay, provider, route) = spawn(
-            vec![one_instance(2, LONG)],
-            vec![Answer::Chat, Answer::Chat],
+    async fn an_instance_no_listing_shows_is_a_rotation_that_keeps_its_evidence() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(1, LONG),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
+            ],
+            vec![Answer::Chat],
             None,
         )
         .await;
@@ -2884,35 +3247,52 @@ mod discovery_tests {
             .fetch_evidence(&route, &accepting_kept())
             .await
             .unwrap();
-        for _ in 0..2 {
-            provider
-                .chat(&route, chat_request(&evidence))
-                .await
-                .unwrap();
-        }
+        provider
+            .chat(&route, chat_request(&evidence))
+            .await
+            .unwrap();
+        list_again(&provider, &route).await;
 
         let error = provider
             .chat(&route, chat_request(&evidence))
             .await
-            .expect_err("out of tokens");
+            .expect_err("no listing has it");
         assert!(error.is_key_rotation(), "{error}");
-        assert!(
-            provider
-                .remembered_evidence(&route, &accepting_kept())
-                .await
-                .unwrap()
-                .is_none(),
-            "the evidence whose entry reported a rotation is not offered"
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            2 + LISTINGS_PER_ROUND * LISTING_ROUNDS,
+            "two rounds before the rotation"
         );
-        assert_eq!(kept_entries(&route, &provider).await, 0);
+        assert_eq!(
+            kept_entries(&route, &provider).await,
+            1,
+            "kept: no proof it is gone"
+        );
+
+        relay
+            .listings
+            .lock()
+            .unwrap()
+            .push_back(one_instance(10, LONG));
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("a listing has the instance again");
+        assert_eq!(kept.bytes, evidence);
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "no attestation in any of it"
+        );
     }
 
-    /// Only that entry's: another instance's evidence is kept, and offered.
+    /// Only that instance's: another instance's evidence is kept, and offered.
     #[tokio::test]
-    async fn only_the_entry_that_reported_a_rotation_loses_its_kept_evidence() {
-        let (_relay, provider, route) = spawn(
+    async fn only_the_instance_the_relay_refused_loses_its_kept_evidence() {
+        let (relay, provider, route) = spawn(
             vec![Listing::Dated(
-                vec![("i-1", "instance", 1), ("i-2", "other", 10)],
+                vec![("i-1", "instance", 10), ("i-2", "other", 10)],
                 LONG,
             )],
             vec![Answer::Chat],
@@ -2928,11 +3308,17 @@ mod discovery_tests {
             .await
             .unwrap();
         assert_eq!(proved_instance(&first), "i-1");
+        assert_eq!(proved_instance(&second), "i-2");
+        relay
+            .answers
+            .lock()
+            .unwrap()
+            .push_back(Answer::Refused(410, GONE));
         provider.chat(&route, chat_request(&first)).await.unwrap();
         let error = provider
             .chat(&route, chat_request(&first))
             .await
-            .expect_err("its one token is spent");
+            .expect_err("the relay says the instance is gone");
         assert!(error.is_key_rotation(), "{error}");
 
         let kept = provider
@@ -2941,6 +3327,143 @@ mod discovery_tests {
             .unwrap()
             .expect("the other instance's evidence");
         assert_eq!(kept.bytes, second);
+        assert_eq!(kept_entries(&route, &provider).await, 1);
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "the other instance's tokens were kept: nothing listed for it"
+        );
+    }
+
+    /// A listing call that fails inside a round costs the round nothing while
+    /// another succeeded, and a token is taken only when a request takes it.
+    #[tokio::test]
+    async fn a_failed_call_in_a_round_costs_the_round_nothing_and_no_token_is_taken_early() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, SHORT),
+                Listing::Fault,
+                Listing::Fault,
+                Listing::Fault,
+                one_instance(1, LONG),
+            ],
+            vec![Answer::Chat],
+            None,
+        )
+        .await;
+        let fetched = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        tokio::time::sleep(WAIT_OUT).await;
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the round's one good call had the instance");
+        assert_eq!(kept.bytes, fetched);
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1 + LISTINGS_PER_ROUND,
+            "one round: three calls failed, one had the instance with one token"
+        );
+        provider
+            .chat(&route, chat_request(&kept.bytes))
+            .await
+            .unwrap();
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1 + LISTINGS_PER_ROUND,
+            "the round's one token was the request's: looking took none"
+        );
+    }
+
+    /// One id seen under two keys holds two entries. A listing that shows the
+    /// id under one of them ends the other's — and only the other's.
+    #[tokio::test]
+    async fn only_the_superseded_key_of_an_instance_loses_its_evidence() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 10), ("i-1", "other", 10)],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        let first = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let second = provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        assert_ne!(first, second, "two keys of one id are two instances");
+        *relay.listings.lock().unwrap() =
+            vec![Listing::Dated(vec![("i-1", "instance", 10)], LONG)].into();
+        list_again(&provider, &route).await;
+
+        let kept = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("the key the listing still shows");
+        assert!(kept.bytes == first || kept.bytes == second);
+        assert_eq!(
+            kept_entries(&route, &provider).await,
+            1,
+            "the superseded key's evidence went, the listed key's stayed"
+        );
+    }
+
+    /// An attested instance as the pool sees it, and a listing of `tokens`
+    /// tokens for it numbered from `first`.
+    fn attested_instance() -> (String, AttestedChutesInstance) {
+        let (_, key) = MlKem768::generate_keypair();
+        let key = STANDARD.encode(key.to_bytes());
+        let attested = AttestedChutesInstance {
+            chute_id: "chute-1".into(),
+            instance_id: "i-1".into(),
+            e2e_public_key_base64: key.clone(),
+            evidence: None,
+        };
+        (key, attested)
+    }
+
+    fn listing_of(key: &str, first: usize, tokens: usize) -> DiscoveryBatch {
+        DiscoveryBatch {
+            instances: vec![DiscoveredInstance {
+                instance_id: "i-1".into(),
+                e2e_pubkey: key.to_owned(),
+                nonces: (first..first + tokens).map(|n| n.to_string()).collect(),
+            }],
+            expires_at: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    /// A pool holds two listings' worth per instance at most — the newest —
+    /// and a token it already holds it does not hold twice.
+    #[test]
+    fn a_pool_holds_two_listings_worth_per_instance_and_no_token_twice() {
+        let (key, attested) = attested_instance();
+        let mut pool = NoncePool::default();
+        pool.merge(&listing_of(&key, 0, 10));
+        pool.merge(&listing_of(&key, 0, 10));
+        assert_eq!(
+            pool.live(&attested),
+            10,
+            "the same listing twice holds its tokens once"
+        );
+        pool.merge(&listing_of(&key, 10, 10));
+        pool.merge(&listing_of(&key, 20, 10));
+        assert_eq!(pool.live(&attested), 20, "two listings' worth at most");
+        let taken: Vec<_> = (0..21)
+            .filter_map(|_| pool.take(&attested))
+            .map(|token| token.nonce.parse::<usize>().unwrap())
+            .collect();
+        assert_eq!(taken, (10..30).collect::<Vec<_>>(), "the newest are kept");
     }
 
     /// A token the relay refuses is a rotation too, and drops the same.
