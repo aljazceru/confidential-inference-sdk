@@ -4,6 +4,14 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### An instance the relay says is gone is not attested again
+
+After the relay answered that an instance is gone (404, 410, 426), the next
+attestation could still choose that instance out of a listing cached moments
+before, and so attest a dead instance again. The Chutes adapter now leaves such
+an instance out of later attestations and choices for its life, as it does one
+the policy refused.
+
 ### A route keeps several instances attested, and dispatch chooses among them
 
 One attested instance per route left a request with nowhere to go when Chutes
