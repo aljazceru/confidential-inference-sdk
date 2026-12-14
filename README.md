@@ -299,8 +299,11 @@ bundle's policy. The default, `per_session`, attests an instance anew whenever
 no cached verdict is left. `per_instance` lets the node attest an instance once
 and keep verifying that evidence for as long as Chutes issues the instance
 tokens under the key it was attested with: the key is made inside the TEE at
-start, so the same key is the same launch. See the `FreshnessPolicy` docs for
-what each mode assumes.
+start, so the same key is the same launch. A Chutes route also keeps three
+instances attested at once, attested together, and each request goes to one the
+adapter can dispatch on now: with a live token, not at capacity, not the one
+that just reported a rotation. See the `FreshnessPolicy` docs for what each
+mode assumes.
 
 Comma-separated `--model`/`--canonical-model` lists (equal length, no
 duplicates) pin several models into one registry, reference-values envelope,

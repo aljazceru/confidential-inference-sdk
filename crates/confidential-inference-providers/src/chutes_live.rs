@@ -63,6 +63,14 @@ const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(120);
 /// sixteen, and two rounds about one time in two hundred and fifty-six.
 const LISTINGS_PER_ROUND: usize = 4;
 const LISTING_ROUNDS: usize = 2;
+/// Instances of a route the client keeps attested at once. Three is where a
+/// listing of five-of-ten misses every attested instance about one time in
+/// twelve, and where a burst has three instances' capacity to spread over;
+/// the cold start attests them together, in the time of one.
+const ATTESTED_SET_SIZE: usize = 3;
+/// How long an instance that answered it is at capacity is left out of the
+/// choice: about the time the requests filling it take to finish.
+const AT_CAPACITY_FOR: Duration = Duration::from_secs(2);
 /// Tokens held for one instance: two listings' worth. A listing that adds
 /// its ten pushes out what an older one issued.
 const MAX_TOKENS_PER_INSTANCE: usize = 20;
@@ -311,6 +319,8 @@ impl RefusedInstances {
 struct RouteListings {
     latest: Option<DiscoveryBatch>,
     tokens: NoncePool,
+    /// Instances that answered they are at capacity, until when.
+    at_capacity: BTreeMap<(String, String), Instant>,
 }
 
 /// One cell per chute. A chute's lock is held across a listing call, so
@@ -321,6 +331,8 @@ struct DiscoveryCache {
     routes: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<RouteListings>>>>,
     /// Counts evidence fetches, to take the instances of one batch in turn.
     picks: AtomicU64,
+    /// Counts asks for kept evidence, to offer the instances in turn.
+    kept_offers: AtomicU64,
 }
 
 impl DiscoveryCache {
@@ -805,6 +817,22 @@ impl ChutesHttpProvider {
                     status,
                     ref message,
                 }) => {
+                    // At capacity: nothing was forwarded, and another
+                    // instance of the route may take the request.
+                    if status == 429 && message.to_ascii_lowercase().contains("maximum capacity") {
+                        self.discoveries
+                            .cell(&route.route_id)?
+                            .lock()
+                            .await
+                            .at_capacity
+                            .insert(NoncePool::key(&attested), Instant::now() + AT_CAPACITY_FOR);
+                        return Err(ProviderError::AtCapacity {
+                            route_id: route.route_id.clone(),
+                            message: format!(
+                                "Chutes E2EE invocation ({status}: {message}); the instance is at capacity"
+                            ),
+                        });
+                    }
                     let refused = nonce_refused(status, message);
                     if refused && attempt == 0 {
                         self.discoveries
@@ -870,6 +898,10 @@ fn instance_gone(status: u16) -> bool {
 impl ProviderAdapter for ChutesHttpProvider {
     fn provider_id(&self) -> &str {
         &self.provider_id
+    }
+
+    fn attested_set_size(&self) -> usize {
+        ATTESTED_SET_SIZE
     }
 
     fn routes(&self) -> Vec<RouteDefinition> {
@@ -987,15 +1019,73 @@ impl ProviderAdapter for ChutesHttpProvider {
         // and lists an instance under it, so a token issued for this id and
         // key within the token lifetime is the same launch the evidence
         // attested.
-        for (attested, kept) in candidates {
-            if self.has_token(route, &attested).await? {
+        // The instances are offered in turn, so the client asking for
+        // several at once gets several, not one several times.
+        let turn = self.discoveries.kept_offers.fetch_add(1, Ordering::Relaxed);
+        for offset in 0..candidates.len() {
+            let (attested, kept) = &candidates[(turn as usize + offset) % candidates.len()];
+            if self.has_token(route, attested).await? {
                 return Ok(Some(RememberedEvidence {
-                    request: kept.request,
-                    bytes: kept.bytes,
+                    request: kept.request.clone(),
+                    bytes: kept.bytes.clone(),
                 }));
             }
         }
         Ok(None)
+    }
+
+    /// The evidence the client would dispatch on now: of the instances it
+    /// verified, one that is not refused, that has a live token — the chute
+    /// is listed in one round for the first without — and that did not just
+    /// answer it is at capacity; among those, the one with most tokens left.
+    async fn choose_evidence(
+        &self,
+        route: &RouteDefinition,
+        evidence_digests: &[String],
+    ) -> Result<Option<String>> {
+        ensure_chutes_route(route, &self.provider_id)?;
+        let candidates: Vec<(String, AttestedChutesInstance)> = {
+            let store = self.attested_instances.lock().map_err(|_| {
+                ProviderError::Adapter("Chutes attested-instance state lock is poisoned".into())
+            })?;
+            evidence_digests
+                .iter()
+                .filter_map(|digest| {
+                    store
+                        .get(&route.route_id, digest)
+                        .filter(|attested| {
+                            !self.refused_instances.contains(
+                                &route.route_id,
+                                &attested.instance_id,
+                                &attested.e2e_public_key_base64,
+                            )
+                        })
+                        .map(|attested| (digest.clone(), attested.clone()))
+                })
+                .collect()
+        };
+        let mut usable = Vec::new();
+        for (digest, attested) in &candidates {
+            if self.has_token(route, attested).await? {
+                usable.push((digest.clone(), attested.clone()));
+            }
+        }
+        let cell = self.discoveries.cell(&route.route_id)?;
+        let listed = cell.lock().await;
+        let now = Instant::now();
+        if usable.is_empty() {
+            return Ok(None);
+        }
+        Ok(usable
+            .iter()
+            .min_by_key(|(_, attested)| {
+                let at_capacity = listed
+                    .at_capacity
+                    .get(&NoncePool::key(attested))
+                    .is_some_and(|until| *until > now);
+                (at_capacity, usize::MAX - listed.tokens.live(attested))
+            })
+            .map(|(digest, _)| digest.clone()))
     }
 
     async fn reject_evidence(
@@ -1805,6 +1895,10 @@ mod discovery_tests {
     const UPGRADE: &str = r#"{"detail":"upgrade required"}"#;
     const NOT_FOUND: &str = r#"{"detail":"instance not found"}"#;
     const FAULT: &str = r#"{"detail":"upstream fault"}"#;
+    /// The instance has more requests in flight than it takes.
+    const CAPACITY: &str = r#"{"detail":"Instance is at maximum capacity, try again later"}"#;
+    /// A 429 about the client, not one instance.
+    const RATE_LIMITED: &str = r#"{"detail":"Rate limit exceeded"}"#;
     /// A gone instance whose answer happens to name the token: it is gone.
     const GONE_NONCE: &str = r#"{"detail":"instance gone; its nonces with it"}"#;
     /// Two-second tokens are usable for a second and a half: long enough for
@@ -2419,7 +2513,7 @@ mod discovery_tests {
     async fn what_the_relay_answers_decides_whether_the_instance_is_rotated() {
         // (status, body, refusals scripted, listings expected, the request
         // fails, it is a rotation)
-        let cases: [(u16, &'static str, usize, usize, bool, bool); 7] = [
+        let cases: [(u16, &'static str, usize, usize, bool, bool); 9] = [
             (403, EXPIRED_TOKEN, 1, 1 + LISTINGS_PER_ROUND, false, false),
             (403, EXPIRED_TOKEN, 2, 1 + LISTINGS_PER_ROUND, true, true),
             (410, GONE, 1, 1, true, true),
@@ -2427,6 +2521,8 @@ mod discovery_tests {
             (426, UPGRADE, 1, 1, true, true),
             (404, NOT_FOUND, 1, 1, true, true),
             (403, NO_ACCESS, 1, 1, true, false),
+            (429, CAPACITY, 1, 1, true, false),
+            (429, RATE_LIMITED, 1, 1, true, false),
         ];
         for (status, body, refusals, listings, fails, rotated) in cases {
             let (relay, provider, route) = spawn(
@@ -2443,6 +2539,11 @@ mod discovery_tests {
             assert_eq!(first.is_err(), fails, "{status} ×{refusals}: {first:?}");
             if let Err(error) = first {
                 assert_eq!(error.is_key_rotation(), rotated, "{status}: {error}");
+                assert_eq!(
+                    error.is_at_capacity(),
+                    std::ptr::eq(body, CAPACITY),
+                    "{status}: only the capacity answer is AtCapacity"
+                );
                 if rotated {
                     assert!(
                         error.to_string().contains(&format!("({status}: ")),
@@ -3415,6 +3516,199 @@ mod discovery_tests {
             kept_entries(&route, &provider).await,
             1,
             "the superseded key's evidence went, the listed key's stayed"
+        );
+    }
+
+    /// Three instances of one listing are three evidences. The one chosen
+    /// has the most tokens left; one the policy refused, or one that just
+    /// answered it is at capacity, is not chosen while another is.
+    #[tokio::test]
+    async fn the_evidence_with_the_most_tokens_left_is_chosen_and_a_refused_or_busy_one_is_not() {
+        let (relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![
+                    ("i-1", "instance", 10),
+                    ("i-2", "instance", 10),
+                    ("i-3", "instance", 10),
+                ],
+                LONG,
+            )],
+            (0..9).map(|_| Answer::Chat).collect(),
+            None,
+        )
+        .await;
+        let mut evidences = Vec::new();
+        for _ in 0..3 {
+            evidences.push(attest(&provider, &route).await);
+        }
+        let proved: Vec<String> = evidences
+            .iter()
+            .map(|evidence| proved_instance(evidence).to_owned())
+            .collect();
+        assert_eq!(
+            proved,
+            ["i-1", "i-2", "i-3"],
+            "one attestation per instance, taken in turn"
+        );
+        assert_eq!(
+            provider.attested_set_size(),
+            3,
+            "three instances kept attested"
+        );
+        let digests: Vec<String> = evidences
+            .iter()
+            .map(|evidence| sha256_digest(evidence))
+            .collect();
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &digests)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(digests[0].as_str()),
+            "all equal: the first"
+        );
+        for _ in 0..6 {
+            provider
+                .chat(&route, chat_request(&evidences[0]))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &digests)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(digests[1].as_str()),
+            "the first has fewer tokens left"
+        );
+
+        // An instance the policy refused is out, with or without tokens.
+        provider.reject_evidence(&route, &digests[1]).await.unwrap();
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &digests[1..2])
+                .await
+                .unwrap(),
+            None
+        );
+
+        // One that answered it is at capacity is passed over while another
+        // has a token, and the client is told it processed nothing.
+        relay
+            .answers
+            .lock()
+            .unwrap()
+            .push_front(Answer::Refused(429, CAPACITY));
+        let error = provider
+            .chat(&route, chat_request(&evidences[2]))
+            .await
+            .expect_err("at capacity");
+        assert!(error.is_at_capacity(), "{error}");
+        assert!(!error.is_key_rotation(), "{error}");
+        assert_eq!(
+            error.chat_dispatch_outcome(),
+            crate::provider::DispatchOutcome::Rejected { status: 429 },
+            "nothing reached the instance"
+        );
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &digests[2..3])
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(digests[2].as_str()),
+            "alone, it is still the one to choose"
+        );
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &[digests[2].clone(), digests[0].clone()])
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(digests[0].as_str()),
+            "passed over while another has a token, though it has more"
+        );
+        assert_eq!(
+            relay.count("GET /e2e/instances/"),
+            1,
+            "no listing on the choice's account"
+        );
+    }
+
+    /// Kept evidence is offered a different instance each time it is asked,
+    /// so a client attesting a set gets a set.
+    #[tokio::test]
+    async fn kept_evidence_is_offered_in_turn() {
+        let (_relay, provider, route) = spawn(
+            vec![Listing::Dated(
+                vec![("i-1", "instance", 10), ("i-2", "instance", 10)],
+                LONG,
+            )],
+            vec![],
+            None,
+        )
+        .await;
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        provider
+            .fetch_evidence(&route, &accepting_kept())
+            .await
+            .unwrap();
+        let first = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("one");
+        let second = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("another");
+        assert_ne!(
+            first.bytes, second.bytes,
+            "another instance's, the second time"
+        );
+        let third = provider
+            .remembered_evidence(&route, &accepting_kept())
+            .await
+            .unwrap()
+            .expect("round again");
+        assert_eq!(third.bytes, first.bytes, "two kept: the turn comes round");
+    }
+
+    /// Nothing to choose from once no listing has the instance: the client
+    /// attests again. Nothing is sent on that account.
+    #[tokio::test]
+    async fn no_evidence_is_chosen_once_no_listing_has_the_instance() {
+        let (relay, provider, route) = spawn(
+            vec![
+                one_instance(10, SHORT),
+                Listing::Dated(vec![("i-2", "other", 10)], LONG),
+            ],
+            vec![],
+            None,
+        )
+        .await;
+        let evidence = attest(&provider, &route).await;
+        tokio::time::sleep(WAIT_OUT).await;
+        list_again(&provider, &route).await;
+
+        assert_eq!(
+            provider
+                .choose_evidence(&route, &[sha256_digest(&evidence)][..])
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(relay.count("POST /e2e/invoke"), 0);
+        assert_eq!(
+            relay.count("GET /instances/"),
+            1,
+            "the adapter attests nothing itself"
         );
     }
 
