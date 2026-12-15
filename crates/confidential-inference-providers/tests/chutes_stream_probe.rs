@@ -5,7 +5,7 @@
 //! ```text
 //! cargo test -p confidential-inference-providers --test chutes_stream_probe -- --ignored --nocapture
 //! ```
-//! `PUXLL_PROBE_MODEL` overrides the model; `PUXLL_PROBE_INCLUDE_USAGE=0` drops
+//! `CHUTES_PROBE_MODEL` overrides the model; `CHUTES_PROBE_INCLUDE_USAGE=0` drops
 //! `stream_options.include_usage`.
 
 use base64::Engine;
@@ -52,10 +52,10 @@ fn key_set(value: &Value) -> String {
 #[tokio::test]
 #[ignore]
 async fn chutes_stream_structure_probe() {
-    let include_usage = std::env::var("PUXLL_PROBE_INCLUDE_USAGE")
+    let include_usage = std::env::var("CHUTES_PROBE_INCLUDE_USAGE")
         .map(|value| value != "0")
         .unwrap_or(true);
-    let model = std::env::var("PUXLL_PROBE_MODEL")
+    let model = std::env::var("CHUTES_PROBE_MODEL")
         .unwrap_or_else(|_| "google/gemma-4-31B-turbo-TEE".to_owned());
     let api_key = std::fs::read_to_string(KEY_FILE)
         .expect("key file")
