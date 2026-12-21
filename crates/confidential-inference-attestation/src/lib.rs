@@ -34,16 +34,17 @@ pub mod fuzzing;
 
 pub use canonical::{canonical_digest, canonical_json, sha256_digest, MAX_SAFE_JSON_INT};
 pub use e2ee::{
-    chutes_expected_report_data_prefix, chutes_provider_nonce,
+    chutes_bound_report_data_prefix, chutes_expected_report_data_prefix, chutes_provider_nonce,
     verify_chutes_e2ee_report_data_binding, verify_chutes_live_report_data_binding,
     ChutesE2eeReportDataBinding, ChutesLiveReportDataBinding,
 };
 pub use error::{AttestationError, Result};
 pub use evidence::{
-    parse_dstack_workload_images, ArtifactDigest, ChannelBindingEvidence, ChutesE2eeEvidence,
-    ChutesLiveEvidence, DstackEvidence, EvidenceHardware, FixtureEvidence, NearLiveEvidence,
-    NvidiaGpuAttestationEvidence, PpqEhbpLiveEvidence, RedpillAciLiveEvidence,
-    TinfoilLiveCaptureEvidence, TinfoilTlsEvidence, WorkloadImage,
+    parse_dstack_workload_images, ArtifactDigest, ChannelBindingEvidence, ChutesAttestedBinding,
+    ChutesAttestedWorkload, ChutesE2eeEvidence, ChutesLiveEvidence, DstackEvidence,
+    EvidenceHardware, FixtureEvidence, NearLiveEvidence, NvidiaGpuAttestationEvidence,
+    PpqEhbpLiveEvidence, RedpillAciLiveEvidence, TinfoilLiveCaptureEvidence, TinfoilTlsEvidence,
+    WorkloadImage,
 };
 pub use gpu::{
     nras_token_key_id, verify_nvidia_nras_jwt_with_jwks_json, FailClosedGpuAttestationVerifier,

@@ -2,6 +2,7 @@ use crate::{
     AttestationError, ChannelBindingKind, CpuTeeKind, DstackTcbInfo, GpuTeeKind, Result,
     TdxQuoteMeasurements,
 };
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -399,10 +400,57 @@ pub struct ChutesLiveEvidence {
     pub certificate_der_base64: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_attestation: Option<NvidiaGpuAttestationEvidence>,
+    /// The provider's signed evidence body, as returned next to the quote. A
+    /// quote may bind the GPU and switch evidence and the workload it was
+    /// taken for; those inputs are carried only here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attested_body_base64: Option<String>,
 }
 
 impl ChutesLiveEvidence {
     pub const SCHEMA: &'static str = "confidential-inference.chutes-live-evidence.v1";
+
+    /// What the signed body says the quote bound beyond the challenge and the
+    /// E2EE key. `None` when the body carries no GPU and switch evidence — an
+    /// older enclave — or cannot be read, in which case only the plain
+    /// challenge binding is possible.
+    pub fn attested_binding(&self) -> Option<ChutesAttestedBinding> {
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(self.attested_body_base64.as_deref()?)
+            .ok()?;
+        let body: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let evidence = body.get("evidence")?;
+        Some(ChutesAttestedBinding {
+            gpu_evidence: evidence.get("gpu_evidence")?.as_str()?.to_owned(),
+            nvswitch_evidence: evidence.get("nvswitch_evidence")?.as_str()?.to_owned(),
+            workload: match evidence.get("workload") {
+                Some(workload) => Some(ChutesAttestedWorkload {
+                    image_digest: workload.get("image_digest")?.as_str()?.to_owned(),
+                    chute_id: workload.get("chute_id")?.as_str()?.to_owned(),
+                    config_id: workload.get("config_id")?.as_str()?.to_owned(),
+                }),
+                None => None,
+            },
+        })
+    }
+}
+
+/// The GPU and switch evidence, and the workload, a quote may bind beyond the
+/// challenge and the E2EE key — as the signed body states them, so the bytes
+/// hashed are the enclave's own. Built by hand from that body, never a wire
+/// type of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChutesAttestedBinding {
+    pub gpu_evidence: String,
+    pub nvswitch_evidence: String,
+    pub workload: Option<ChutesAttestedWorkload>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChutesAttestedWorkload {
+    pub image_digest: String,
+    pub chute_id: String,
+    pub config_id: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,4 +564,70 @@ pub struct DstackEvidence {
 
 impl DstackEvidence {
     pub const SCHEMA: &'static str = "confidential-inference.dstack-evidence.v1";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn capture_with_body(body: &serde_json::Value) -> ChutesLiveEvidence {
+        ChutesLiveEvidence {
+            schema: ChutesLiveEvidence::SCHEMA.into(),
+            provider: "chutes".into(),
+            route_id: "chutes:model:live".into(),
+            evidence_family: "chutes_live_e2ee".into(),
+            requested_model: "model".into(),
+            policy_digest: "sha256:test".into(),
+            request_nonce: "11".repeat(32),
+            evidence_endpoint: "https://api.chutes.ai/instances/i/evidence".into(),
+            chute_id: "chute".into(),
+            instance_id: "instance".into(),
+            e2e_public_key_base64: "key".into(),
+            quote_base64: String::new(),
+            certificate_der_base64: String::new(),
+            gpu_attestation: None,
+            attested_body_base64: Some(
+                base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(body).unwrap()),
+            ),
+        }
+    }
+
+    #[test]
+    fn a_signed_body_yields_the_binding_it_states() {
+        let body = serde_json::json!({
+            "evidence": {
+                "quote": "quote",
+                "gpu_evidence": "{\"arch\":\"HOPPER\"}",
+                "nvswitch_evidence": "switch",
+                "workload": {
+                    "image_digest": "sha256:abab",
+                    "chute_id": "chute-1",
+                    "config_id": "config-1",
+                },
+            }
+        });
+
+        let binding = capture_with_body(&body).attested_binding().unwrap();
+        assert_eq!(binding.gpu_evidence, "{\"arch\":\"HOPPER\"}");
+        assert_eq!(binding.nvswitch_evidence, "switch");
+        let workload = binding.workload.unwrap();
+        assert_eq!(workload.image_digest, "sha256:abab");
+        assert_eq!(workload.chute_id, "chute-1");
+        assert_eq!(workload.config_id, "config-1");
+    }
+
+    #[test]
+    fn an_older_body_and_an_unreadable_one_bind_nothing() {
+        // An older enclave states nvtrust evidence instead of GPU and switch
+        // evidence; a body that cannot be read states nothing either.
+        let older = serde_json::json!({"evidence": {"nvtrust_evidence": "x", "tdx_quote": "y"}});
+        assert!(capture_with_body(&older).attested_binding().is_none());
+        assert!(capture_with_body(&serde_json::json!({}))
+            .attested_binding()
+            .is_none());
+
+        let mut unreadable = capture_with_body(&older);
+        unreadable.attested_body_base64 = Some("not base64".into());
+        assert!(unreadable.attested_binding().is_none());
+    }
 }

@@ -323,11 +323,13 @@ pub fn verify_chutes_live_evidence_with_attestation_verifiers(
     let certificate_expires_at =
         validate_live_certificate(&certificate_der, &verified_quote.issued_at, "Chutes")?;
 
+    let attested = capture.attested_binding();
     let report_data_binding = verify_chutes_live_report_data_binding(
         &verified_quote.report_data,
         &capture.request_nonce,
         &capture.e2e_public_key_base64,
         &certificate_spki,
+        attested.as_ref(),
     );
     let freshness_matches = freshness_nonce_matches_policy(
         &request.policy,
@@ -4809,6 +4811,7 @@ mod tests {
             quote_base64: base64::engine::general_purpose::STANDARD.encode([7_u8; 48]),
             certificate_der_base64: base64::engine::general_purpose::STANDARD.encode(cert_der),
             gpu_attestation: None,
+            attested_body_base64: None,
         };
         let request = VerificationRequest {
             route,
