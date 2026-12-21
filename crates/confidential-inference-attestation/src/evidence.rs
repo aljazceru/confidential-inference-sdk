@@ -437,16 +437,16 @@ impl ChutesLiveEvidence {
 
 /// The GPU and switch evidence, and the workload, a quote may bind beyond the
 /// challenge and the E2EE key — as the signed body states them, so the bytes
-/// hashed are the enclave's own.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// hashed are the enclave's own. Built by hand from that body, never a wire
+/// type of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChutesAttestedBinding {
     pub gpu_evidence: String,
     pub nvswitch_evidence: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<ChutesAttestedWorkload>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChutesAttestedWorkload {
     pub image_digest: String,
     pub chute_id: String,
