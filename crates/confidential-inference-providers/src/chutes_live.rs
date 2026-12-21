@@ -2069,6 +2069,7 @@ mod discovery_tests {
                     let body = serde_json::json!({
                         "quote": "cXVvdGU=", "gpu_evidence": [], "certificate": "Y2VydA==",
                         "instance_id": id,
+                        "attested_body": "eyJldmlkZW5jZSI6eyJxdW90ZSI6ImNYVnZkR1U9IiwiZ3B1X2V2aWRlbmNlIjoiZ3B1IiwibnZzd2l0Y2hfZXZpZGVuY2UiOiJzd2l0Y2giLCJ3b3JrbG9hZCI6eyJpbWFnZV9kaWdlc3QiOiJzaGEyNTY6YWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYmFiYWJhYiIsImNodXRlX2lkIjoiY2h1dGUtMSIsImNvbmZpZ19pZCI6ImNvbmZpZy0xIn19fQ==",
                     });
                     (200, "application/json", body.to_string().into_bytes())
                 }
@@ -2743,6 +2744,10 @@ mod discovery_tests {
         for _ in 0..4 {
             let evidence: ChutesLiveEvidence =
                 serde_json::from_slice(&attest(&provider, &route).await).unwrap();
+            assert!(
+                evidence.attested_body_base64.is_some(),
+                "the signed body travels with the capture"
+            );
             proved.push(evidence.instance_id);
         }
         assert_eq!(
