@@ -357,11 +357,13 @@ async fn verified_chutes_measurement(
         .verify_tdx_quote(&quote)?;
     let certificate = STANDARD.decode(&evidence.certificate_der_base64)?;
     let certificate_spki = certificate_spki_sha256_hex(&certificate)?;
+    let attested = evidence.attested_binding();
     if verify_chutes_live_report_data_binding(
         &verified_quote.report_data,
         &evidence.request_nonce,
         &evidence.e2e_public_key_base64,
         &certificate_spki,
+        attested.as_ref(),
     ) != ChutesLiveReportDataBinding::Verified
     {
         return Err("quote report data is not bound to the nonce, E2EE key and certificate".into());

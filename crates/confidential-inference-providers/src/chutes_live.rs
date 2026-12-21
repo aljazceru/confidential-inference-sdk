@@ -974,6 +974,7 @@ impl ProviderAdapter for ChutesHttpProvider {
             quote_base64: evidence.quote,
             certificate_der_base64: evidence.certificate,
             gpu_attestation,
+            attested_body_base64: evidence.attested_body,
         };
         let serialized = serde_json::to_vec(&capture)?;
         self.attested_instances
@@ -1587,6 +1588,10 @@ struct ChutesInstanceEvidence {
     certificate: String,
     #[serde(default)]
     instance_id: Option<String>,
+    /// The signed body, kept so a quote that binds more than the challenge can
+    /// be verified against the enclave's own inputs.
+    #[serde(default)]
+    attested_body: Option<String>,
 }
 
 #[cfg(test)]

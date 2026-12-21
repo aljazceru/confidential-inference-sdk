@@ -4,6 +4,18 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### A quote that binds the GPU evidence and the workload verifies too
+
+Chutes enclaves now bind more than the challenge and the E2EE key: `sek8s`
+computes a quote's report data as `sha256(nonce ‖ [digest ‖ sha256(chute_id) ‖
+sha256(config_id) ‖] sha256(gpu evidence) ‖ sha256(switch evidence))`, so the
+SDK's older `sha256(nonce ‖ key)` expectation refused every instance running
+that build — most of a chute's fleet. A capture now keeps the provider's signed
+evidence body, and verification accepts either derivation: the plain one for an
+older enclave, the bound one when the body carries the GPU and switch evidence
+and the workload the quote was taken for. Every accepted quote still binds the
+fresh challenge and the E2EE key requests are sealed to.
+
 ### An instance the relay says is gone is not attested again
 
 After the relay answered that an instance is gone (404, 410, 426), the next

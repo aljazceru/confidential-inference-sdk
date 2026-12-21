@@ -172,6 +172,7 @@ async fn chutes_live_adapter_captures_bound_evidence() {
             &evidence.request_nonce,
             &evidence.e2e_public_key_base64,
             &certificate_spki,
+            evidence.attested_binding().as_ref(),
         ),
         ChutesLiveReportDataBinding::Verified
     );

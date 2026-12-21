@@ -9418,6 +9418,7 @@ mod tests {
             quote_base64: base64::engine::general_purpose::STANDARD.encode(&quote),
             certificate_der_base64: String::new(),
             gpu_attestation: None,
+            attested_body_base64: None,
         })
         .unwrap();
         assert_eq!(raw_tdx_quote_bytes(&chutes).unwrap(), Some(quote.clone()));
