@@ -469,6 +469,220 @@ fn now_epoch_millis() -> u64 {
     millis.min(u128::from(u64::MAX)) as u64
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderReference {
+    pub accepted_measurements: Vec<String>,
+    pub routes: BTreeMap<String, RouteReference>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteReference {
+    pub canonical_model: String,
+    pub provider_model: String,
+    pub evidence_family: String,
+    pub channel_binding_kind: ChannelBindingKind,
+    pub trust_tier: TrustTier,
+    pub accepted_cpu_tees: Vec<CpuTeeKind>,
+    /// SEV-SNP PLATFORM_INFO protections pinned from the verified capture:
+    /// every protection set here must be set on the host, extra protections
+    /// and the SMT bit are ignored (see `snp_platform_info_accepted`). `None`
+    /// pins no profile but still requires TSME on SEV-SNP hosts; TDX routes
+    /// never set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_snp_platform_info: Option<u64>,
+    /// SHA-256 (lowercase hex) of the deployment config in the signed
+    /// Tinfoil release this route was pinned from. An enclave whose
+    /// HOST_DATA or MRCONFIGID is not zero must carry this hash there;
+    /// `None` accepts only a zero field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_tinfoil_config_sha256: Option<String>,
+    pub e2ee_public_key_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_signing_key_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_spki_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workload_images: Vec<crate::WorkloadImage>,
+    pub workload_image_digest: String,
+    pub model_artifacts: Vec<ArtifactDigest>,
+    pub valid_until: String,
+    pub valid_until_epoch_ms: u64,
+}
+
+impl RouteReference {
+    fn validate_for_activation(&self, provider_id: &str, route_id: &str) -> Result<()> {
+        let valid_until = parse_reference_values_timestamp(
+            &format!("route {provider_id}/{route_id} valid_until"),
+            &self.valid_until,
+        )?;
+        if valid_until != self.valid_until_epoch_ms {
+            return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
+                "route {provider_id}/{route_id} valid_until_epoch_ms {} does not match valid_until {}",
+                self.valid_until_epoch_ms, self.valid_until
+            )));
+        }
+        if !self.workload_images.is_empty() {
+            if self
+                .workload_images
+                .iter()
+                .any(|image| !image.is_digest_pinned())
+            {
+                return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
+                    "route {provider_id}/{route_id} contains an unpinned workload image"
+                )));
+            }
+            let mut canonical = self.workload_images.clone();
+            canonical.sort();
+            canonical.dedup();
+            if canonical != self.workload_images {
+                return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
+                    "route {provider_id}/{route_id} workload_images are not sorted and unique"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_not_weakened_by(&self, route_id: &str, candidate: &RouteReference) -> Result<()> {
+        fail_if_changed(
+            route_id,
+            "canonical_model",
+            &self.canonical_model,
+            &candidate.canonical_model,
+        )?;
+        fail_if_changed(
+            route_id,
+            "provider_model",
+            &self.provider_model,
+            &candidate.provider_model,
+        )?;
+        fail_if_changed(
+            route_id,
+            "evidence_family",
+            &self.evidence_family,
+            &candidate.evidence_family,
+        )?;
+        fail_if_changed(
+            route_id,
+            "channel_binding_kind",
+            &self.channel_binding_kind,
+            &candidate.channel_binding_kind,
+        )?;
+        fail_if_changed(
+            route_id,
+            "trust_tier",
+            &self.trust_tier,
+            &candidate.trust_tier,
+        )?;
+        fail_if_changed(
+            route_id,
+            "e2ee_public_key_digest",
+            &self.e2ee_public_key_digest,
+            &candidate.e2ee_public_key_digest,
+        )?;
+        match (
+            &self.response_signing_key_digest,
+            &candidate.response_signing_key_digest,
+        ) {
+            (Some(current), Some(candidate)) => {
+                fail_if_changed(route_id, "response_signing_key_digest", current, candidate)?;
+            }
+            (Some(current), None) => {
+                return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+                    "{route_id} removed required response_signing_key_digest value {current:?}"
+                )));
+            }
+            (None, _) => {}
+        }
+        match (&self.tls_spki_sha256, &candidate.tls_spki_sha256) {
+            (Some(current), Some(candidate)) => {
+                fail_if_changed(route_id, "tls_spki_sha256", current, candidate)?;
+            }
+            (Some(current), None) => {
+                return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+                    "{route_id} removed required tls_spki_sha256 value {current:?}"
+                )));
+            }
+            (None, _) => {}
+        }
+        if !self.workload_images.is_empty() {
+            fail_if_changed(
+                route_id,
+                "workload_images",
+                &self.workload_images,
+                &candidate.workload_images,
+            )?;
+        }
+        fail_if_changed(
+            route_id,
+            "workload_image_digest",
+            &self.workload_image_digest,
+            &candidate.workload_image_digest,
+        )?;
+
+        fail_if_new_values(
+            route_id,
+            "accepted_cpu_tees",
+            &self.accepted_cpu_tees,
+            &candidate.accepted_cpu_tees,
+        )?;
+
+        fail_if_missing_values(
+            route_id,
+            "model_artifacts",
+            &self.model_artifacts,
+            &candidate.model_artifacts,
+        )
+    }
+}
+
+fn fail_if_changed<T>(scope: &str, field: &str, current: &T, candidate: &T) -> Result<()>
+where
+    T: PartialEq + std::fmt::Debug,
+{
+    if current == candidate {
+        Ok(())
+    } else {
+        Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+            "{scope} changed {field} from {current:?} to {candidate:?}"
+        )))
+    }
+}
+
+fn fail_if_new_values<T>(scope: &str, field: &str, current: &[T], candidate: &[T]) -> Result<()>
+where
+    T: PartialEq + std::fmt::Debug,
+{
+    if let Some(new_value) = candidate.iter().find(|candidate_value| {
+        !current
+            .iter()
+            .any(|current_value| current_value == *candidate_value)
+    }) {
+        return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+            "{scope} added unreviewed {field} value {new_value:?}"
+        )));
+    }
+
+    Ok(())
+}
+
+fn fail_if_missing_values<T>(scope: &str, field: &str, current: &[T], candidate: &[T]) -> Result<()>
+where
+    T: PartialEq + std::fmt::Debug,
+{
+    if let Some(missing_value) = current.iter().find(|current_value| {
+        !candidate
+            .iter()
+            .any(|candidate_value| candidate_value == *current_value)
+    }) {
+        return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+            "{scope} removed required {field} value {missing_value:?}"
+        )));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,218 +1350,4 @@ mod tests {
         // Equal strings are Equal.
         assert_eq!(compare_artifact_versions("a1b2", "a1b2"), Ordering::Equal);
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderReference {
-    pub accepted_measurements: Vec<String>,
-    pub routes: BTreeMap<String, RouteReference>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RouteReference {
-    pub canonical_model: String,
-    pub provider_model: String,
-    pub evidence_family: String,
-    pub channel_binding_kind: ChannelBindingKind,
-    pub trust_tier: TrustTier,
-    pub accepted_cpu_tees: Vec<CpuTeeKind>,
-    /// SEV-SNP PLATFORM_INFO protections pinned from the verified capture:
-    /// every protection set here must be set on the host, extra protections
-    /// and the SMT bit are ignored (see `snp_platform_info_accepted`). `None`
-    /// pins no profile but still requires TSME on SEV-SNP hosts; TDX routes
-    /// never set it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_snp_platform_info: Option<u64>,
-    /// SHA-256 (lowercase hex) of the deployment config in the signed
-    /// Tinfoil release this route was pinned from. An enclave whose
-    /// HOST_DATA or MRCONFIGID is not zero must carry this hash there;
-    /// `None` accepts only a zero field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_tinfoil_config_sha256: Option<String>,
-    pub e2ee_public_key_digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_signing_key_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tls_spki_sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub workload_images: Vec<crate::WorkloadImage>,
-    pub workload_image_digest: String,
-    pub model_artifacts: Vec<ArtifactDigest>,
-    pub valid_until: String,
-    pub valid_until_epoch_ms: u64,
-}
-
-impl RouteReference {
-    fn validate_for_activation(&self, provider_id: &str, route_id: &str) -> Result<()> {
-        let valid_until = parse_reference_values_timestamp(
-            &format!("route {provider_id}/{route_id} valid_until"),
-            &self.valid_until,
-        )?;
-        if valid_until != self.valid_until_epoch_ms {
-            return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
-                "route {provider_id}/{route_id} valid_until_epoch_ms {} does not match valid_until {}",
-                self.valid_until_epoch_ms, self.valid_until
-            )));
-        }
-        if !self.workload_images.is_empty() {
-            if self
-                .workload_images
-                .iter()
-                .any(|image| !image.is_digest_pinned())
-            {
-                return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
-                    "route {provider_id}/{route_id} contains an unpinned workload image"
-                )));
-            }
-            let mut canonical = self.workload_images.clone();
-            canonical.sort();
-            canonical.dedup();
-            if canonical != self.workload_images {
-                return Err(AttestationError::InvalidReferenceValuesUpdate(format!(
-                    "route {provider_id}/{route_id} workload_images are not sorted and unique"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn verify_not_weakened_by(&self, route_id: &str, candidate: &RouteReference) -> Result<()> {
-        fail_if_changed(
-            route_id,
-            "canonical_model",
-            &self.canonical_model,
-            &candidate.canonical_model,
-        )?;
-        fail_if_changed(
-            route_id,
-            "provider_model",
-            &self.provider_model,
-            &candidate.provider_model,
-        )?;
-        fail_if_changed(
-            route_id,
-            "evidence_family",
-            &self.evidence_family,
-            &candidate.evidence_family,
-        )?;
-        fail_if_changed(
-            route_id,
-            "channel_binding_kind",
-            &self.channel_binding_kind,
-            &candidate.channel_binding_kind,
-        )?;
-        fail_if_changed(
-            route_id,
-            "trust_tier",
-            &self.trust_tier,
-            &candidate.trust_tier,
-        )?;
-        fail_if_changed(
-            route_id,
-            "e2ee_public_key_digest",
-            &self.e2ee_public_key_digest,
-            &candidate.e2ee_public_key_digest,
-        )?;
-        match (
-            &self.response_signing_key_digest,
-            &candidate.response_signing_key_digest,
-        ) {
-            (Some(current), Some(candidate)) => {
-                fail_if_changed(route_id, "response_signing_key_digest", current, candidate)?;
-            }
-            (Some(current), None) => {
-                return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
-                    "{route_id} removed required response_signing_key_digest value {current:?}"
-                )));
-            }
-            (None, _) => {}
-        }
-        match (&self.tls_spki_sha256, &candidate.tls_spki_sha256) {
-            (Some(current), Some(candidate)) => {
-                fail_if_changed(route_id, "tls_spki_sha256", current, candidate)?;
-            }
-            (Some(current), None) => {
-                return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
-                    "{route_id} removed required tls_spki_sha256 value {current:?}"
-                )));
-            }
-            (None, _) => {}
-        }
-        if !self.workload_images.is_empty() {
-            fail_if_changed(
-                route_id,
-                "workload_images",
-                &self.workload_images,
-                &candidate.workload_images,
-            )?;
-        }
-        fail_if_changed(
-            route_id,
-            "workload_image_digest",
-            &self.workload_image_digest,
-            &candidate.workload_image_digest,
-        )?;
-
-        fail_if_new_values(
-            route_id,
-            "accepted_cpu_tees",
-            &self.accepted_cpu_tees,
-            &candidate.accepted_cpu_tees,
-        )?;
-
-        fail_if_missing_values(
-            route_id,
-            "model_artifacts",
-            &self.model_artifacts,
-            &candidate.model_artifacts,
-        )
-    }
-}
-
-fn fail_if_changed<T>(scope: &str, field: &str, current: &T, candidate: &T) -> Result<()>
-where
-    T: PartialEq + std::fmt::Debug,
-{
-    if current == candidate {
-        Ok(())
-    } else {
-        Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
-            "{scope} changed {field} from {current:?} to {candidate:?}"
-        )))
-    }
-}
-
-fn fail_if_new_values<T>(scope: &str, field: &str, current: &[T], candidate: &[T]) -> Result<()>
-where
-    T: PartialEq + std::fmt::Debug,
-{
-    if let Some(new_value) = candidate.iter().find(|candidate_value| {
-        !current
-            .iter()
-            .any(|current_value| current_value == *candidate_value)
-    }) {
-        return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
-            "{scope} added unreviewed {field} value {new_value:?}"
-        )));
-    }
-
-    Ok(())
-}
-
-fn fail_if_missing_values<T>(scope: &str, field: &str, current: &[T], candidate: &[T]) -> Result<()>
-where
-    T: PartialEq + std::fmt::Debug,
-{
-    if let Some(missing_value) = current.iter().find(|current_value| {
-        !candidate
-            .iter()
-            .any(|candidate_value| candidate_value == *current_value)
-    }) {
-        return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
-            "{scope} removed required {field} value {missing_value:?}"
-        )));
-    }
-
-    Ok(())
 }
