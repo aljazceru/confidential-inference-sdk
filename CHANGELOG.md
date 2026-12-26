@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### SEV-SNP platform checks cover PPQ, older pins and mixed fleets
+
+- The `snp_platform_info` check now runs on every Tinfoil and PPQ SEV-SNP
+  quote. Before, it ran only when a Tinfoil route had a pinned value; `pin ppq`
+  recorded none and PPQ evidence was never checked, so a host with memory
+  encryption (TSME) off passed.
+- The check compares protections instead of the exact value: every protection
+  the pinned host had (TSME, ECC, RAPL disabled, ciphertext hiding, alias check)
+  must be present. SMT is ignored, so a pin taken from a Tinfoil host with SMT
+  on also verifies one with SMT off.
+- Reference values without a platform value require TSME. Existing pins keep
+  working against hosts that have it on; a host without it must be pinned again.
+- `pin ppq` records the platform value, and both pin commands refuse two
+  captures that differ in a protection.
+- A custom `TinfoilQuoteVerifier` must set `snp_platform_info` on SEV-SNP
+  quotes; a quote without it fails the check.
+
+### Privatemode attestations are checked against AMD's revocation list
+
+`PrivatemodeAttestationRequest` has a new required field, `amd_crl`: AMD's
+Genoa CRL, which `SevSnpVcekResolver::resolve_crl` fetches. A Coordinator
+attestation is refused when the CRL is missing, not signed by the pinned ARK,
+outside its validity window, or revokes the pinned ASK or ARK. The CRL embedded
+in the attestation document is not used.
+
 ### A quote that binds the GPU evidence and the workload verifies too
 
 Chutes enclaves now bind more than the challenge and the E2EE key: `sek8s`
@@ -648,15 +673,16 @@ Chutes.
   data). Reserved/TIO bits remain enforced structurally. The verified report's
   PLATFORM_INFO is exposed as `VerifiedTinfoilQuote::snp_platform_info`, pinned
   into `RouteReference::accepted_snp_platform_info` by the live reference-values
-  generator, and matched at verification time as the `snp_platform_info` check
-  (present only when a value is pinned). `pin tinfoil`'s two-capture consistency
-  check also compares the platform profile. See issue #67.
+  generator, and matched at verification time as the `snp_platform_info` check.
+  `pin tinfoil`'s two-capture consistency check also compares the platform
+  profile. See issue #67.
 
 ### Added
 
 - Privatemode Coordinator attestation verifier
   (`verify_privatemode_attestation[_at]`). It takes the Contrast attestation
-  document, the verifier's nonce and a pinned manifest digest, and requires:
+  document, the verifier's nonce, a pinned manifest digest and AMD's Genoa CRL,
+  and requires:
   a raw SEV-SNP document whose embedded ARK and ASK are the pinned Genoa
   certificates and whose report signature and VCEK bindings verify; the active
   manifest to be the pinned one; `report_data` to bind the nonce, the manifest
