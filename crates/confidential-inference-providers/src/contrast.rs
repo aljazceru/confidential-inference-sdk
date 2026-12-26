@@ -170,9 +170,9 @@ pub fn verify_privatemode_contrast_active_evidence(
 /// the pause image in `image_guest_pull` storage sources and
 /// `pause_container_image` by tag, without a digest, and that reference is
 /// not examined. "Images verified" therefore means every workload container
-/// image is digest-pinned, not every image the policy admits. The model path comparison is still between two
-/// caller-supplied values: the attestation proves the deployment, not which
-/// model a local proxy session reaches.
+/// image is digest-pinned, not every image the policy admits. The model path
+/// comparison is still between two caller-supplied values: the attestation
+/// proves the deployment, not which model a local proxy session reaches.
 pub fn verify_privatemode_contrast_attested_evidence(
     attestation: &VerifiedPrivatemodeAttestation,
     local_proxy_model_path: Option<&str>,
@@ -462,7 +462,8 @@ mod tests {
     use super::*;
 
     // The real Coordinator attestation under fixtures/evidence/privatemode,
-    // verified at its capture time.
+    // verified at a fixed instant inside both the VCEK and the AMD CRL
+    // windows; the CRL's thisUpdate postdates the capture.
     fn verified_attestation() -> VerifiedPrivatemodeAttestation {
         use base64::Engine;
         let document =
@@ -483,8 +484,9 @@ mod tests {
                 attestation_document: document,
                 nonce: &nonce,
                 expected_manifest_sha256: &sha256_hex(&manifest),
+                amd_crl: include_bytes!("../../../fixtures/evidence/sev-snp/genoa-crl.der"),
             },
-            1_789_717_200_000,
+            1_796_083_200_000,
         )
         .unwrap()
     }

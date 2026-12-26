@@ -5,15 +5,16 @@
 //! `sevsnp.Attestation` protobuf, with the VCEK/ASK/ARK chain embedded), the
 //! manifest history, the policy documents, and the coordinator's root and mesh
 //! CA certificates. This module verifies that document offline against a
-//! caller-pinned manifest digest and the caller's nonce. It performs no network
-//! access: fetching the document, pinning the manifest, and checking the
-//! `/secret` channel are the caller's job.
+//! caller-pinned manifest digest, the caller's nonce, and the AMD KDS CRL the
+//! caller fetched from AMD. It performs no network access: fetching the
+//! document and the CRL, pinning the manifest, and checking the `/secret`
+//! channel are the caller's job.
 
 use crate::sev_snp::{
     ensure_vcek_validity, hex, le_u32, tcb_at_least, validate_report_version,
     verify_amd_bulletin_tcb, verify_amd_vcek_extensions, verify_genoa_certificate_chain,
-    verify_report_reserved_fields, verify_report_signature, CHIP_ID, GENOA_ARK_DER_B64,
-    GENOA_ASK_DER_B64, MEASUREMENT, REPORTED_TCB, REPORT_DATA, REPORT_LEN,
+    verify_genoa_crl_at, verify_report_reserved_fields, verify_report_signature, CHIP_ID,
+    GENOA_ARK_DER_B64, GENOA_ASK_DER_B64, MEASUREMENT, REPORTED_TCB, REPORT_DATA, REPORT_LEN,
 };
 use crate::{AttestationError, Result};
 use base64::Engine;
@@ -67,6 +68,13 @@ pub struct PrivatemodeAttestationRequest<'a> {
     pub nonce: &'a [u8],
     /// SHA-256 (hex, optional `sha256:` prefix) of the manifest the caller pinned.
     pub expected_manifest_sha256: &'a str,
+    /// AMD's DER-encoded Genoa CRL from
+    /// `https://kdsintf.amd.com/vcek/v1/Genoa/crl`, fetched by the caller (in
+    /// this SDK, `SevSnpVcekResolver::resolve_crl("Genoa")` in the providers
+    /// crate). It must come from AMD, not from the attestation document: the
+    /// document embeds a CRL too, but a coordinator could serve an older list
+    /// that is still inside its validity window.
+    pub amd_crl: &'a [u8],
 }
 
 /// The facts established by a successful coordinator attestation.
@@ -224,7 +232,7 @@ pub fn verify_privatemode_attestation_at(
     )?;
     let attestation = parse_attestation(&raw_attestation)?;
     let report = attestation.report.as_slice();
-    let vcek_expires_at_epoch_ms = verify_hardware(&attestation, now_epoch_ms)?;
+    let vcek_expires_at_epoch_ms = verify_hardware(&attestation, request.amd_crl, now_epoch_ms)?;
 
     // Manifest commitment: the last manifest in the history is the active one
     // and must be the one the caller pinned, byte for byte.
@@ -455,7 +463,9 @@ fn parse_attestation(raw: &[u8]) -> Result<ParsedAttestation> {
     let fields = wire_fields(raw)?;
     let report = rebuild_report(bytes_field(&fields, 1, "sevsnp.Attestation.report")?)?;
     // The chain's `extras` map (field 7) carries an AMD CRL on the hosted
-    // coordinator. Revocation is out of scope here, so it is not read.
+    // coordinator. It is not read: the coordinator could serve an older list
+    // still inside its validity window, so revocation is checked against the
+    // caller-fetched `amd_crl` instead.
     let chain = wire_fields(bytes_field(
         &fields,
         2,
@@ -570,9 +580,13 @@ fn rebuild_report(message: &[u8]) -> Result<Vec<u8>> {
 // Hardware authentication
 // ---------------------------------------------------------------------------
 
-/// Authenticate the report against the pinned AMD Genoa chain. Returns the
-/// VCEK's notAfter in Unix milliseconds.
-fn verify_hardware(attestation: &ParsedAttestation, now_epoch_ms: u64) -> Result<u64> {
+/// Authenticate the report against the pinned AMD Genoa chain and the
+/// caller-fetched CRL. Returns the VCEK's notAfter in Unix milliseconds.
+fn verify_hardware(
+    attestation: &ParsedAttestation,
+    amd_crl: &[u8],
+    now_epoch_ms: u64,
+) -> Result<u64> {
     let report = attestation.report.as_slice();
 
     // Trust anchor: a self-contained chain proves nothing unless its root is
@@ -614,6 +628,9 @@ fn verify_hardware(attestation: &ParsedAttestation, now_epoch_ms: u64) -> Result
             )));
         }
     }
+    // Checked last so a bad clock still reports the certificates' own
+    // validity errors before the CRL's.
+    verify_genoa_crl_at(amd_crl, now_epoch_ms)?;
     Ok(vcek_not_after_ms)
 }
 
@@ -1149,7 +1166,11 @@ mod tests {
         include_bytes!("../../../fixtures/evidence/privatemode/attestation-document.json");
     const REQUEST: &[u8] =
         include_bytes!("../../../fixtures/evidence/privatemode/attest-request.json");
-    const CAPTURED_AT_MS: u64 = 1_789_717_200_000; // 2026-09-18T07:40:00Z
+    const AMD_CRL: &[u8] = include_bytes!("../../../fixtures/evidence/sev-snp/genoa-crl.der");
+    // The CRL's thisUpdate postdates the capture, so tests verify at one fixed
+    // instant inside both the VCEK and the CRL windows.
+    const VERIFIED_AT_MS: u64 = 1_796_083_200_000; // 2026-12-01T00:00:00Z
+    const CRL_NEXT_UPDATE_MS: u64 = 1_799_456_400_000;
     const MANIFEST_SHA256: &str =
         "f53011576c782d61912c884158a781ae5b55f3a49948e577c6292befc2535ab7";
     const MEASUREMENT_HEX: &str = "ea6a66550b8b0117ba8dd0a88b6f409e669b5ac80a5cf340647ac956353dfd3c9c740898cb9119c329da8c8641ecd47a";
@@ -1189,13 +1210,14 @@ mod tests {
                 attestation_document: document,
                 nonce,
                 expected_manifest_sha256,
+                amd_crl: AMD_CRL,
             },
             now_epoch_ms,
         )
     }
 
     /// Re-encode a (mutated) document and verify it with the captured nonce at
-    /// capture time against `expected_manifest_sha256`.
+    /// `VERIFIED_AT_MS` against `expected_manifest_sha256`.
     fn verify_document(
         document: &Value,
         expected_manifest_sha256: &str,
@@ -1204,7 +1226,7 @@ mod tests {
             &serde_json::to_vec(document).unwrap(),
             &nonce(),
             expected_manifest_sha256,
-            CAPTURED_AT_MS,
+            VERIFIED_AT_MS,
         )
     }
 
@@ -1329,7 +1351,7 @@ mod tests {
 
     #[test]
     fn real_capture_verifies_and_returns_pinned_identity() {
-        let verified = verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, CAPTURED_AT_MS).unwrap();
+        let verified = verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, VERIFIED_AT_MS).unwrap();
         assert_eq!(verified.manifest_sha256(), MANIFEST_SHA256);
         assert_eq!(hex(&sha256(verified.manifest())), MANIFEST_SHA256);
         assert_eq!(verified.manifest_history_len(), 1);
@@ -1363,7 +1385,7 @@ mod tests {
     #[test]
     fn expected_manifest_digest_accepts_prefix_and_uppercase() {
         let prefixed = format!("sha256:{}", MANIFEST_SHA256.to_ascii_uppercase());
-        assert!(verify_bytes(DOCUMENT, &nonce(), &prefixed, CAPTURED_AT_MS).is_ok());
+        assert!(verify_bytes(DOCUMENT, &nonce(), &prefixed, VERIFIED_AT_MS).is_ok());
     }
 
     #[test]
@@ -1394,12 +1416,12 @@ mod tests {
         let mut wrong = nonce();
         wrong[0] ^= 1;
         assert_rejected(
-            verify_bytes(DOCUMENT, &wrong, MANIFEST_SHA256, CAPTURED_AT_MS),
+            verify_bytes(DOCUMENT, &wrong, MANIFEST_SHA256, VERIFIED_AT_MS),
             REPORT_DATA_UNBOUND,
         );
         for bad_len in [&nonce()[..31], &[nonce(), vec![0]].concat()[..], &[]] {
             assert_rejected(
-                verify_bytes(DOCUMENT, bad_len, MANIFEST_SHA256, CAPTURED_AT_MS),
+                verify_bytes(DOCUMENT, bad_len, MANIFEST_SHA256, VERIFIED_AT_MS),
                 "nonce must be 32 bytes",
             );
         }
@@ -1409,12 +1431,12 @@ mod tests {
     fn wrong_expected_manifest_digest_fails() {
         let wrong = format!("0{}", &MANIFEST_SHA256[1..]);
         assert_rejected(
-            verify_bytes(DOCUMENT, &nonce(), &wrong, CAPTURED_AT_MS),
+            verify_bytes(DOCUMENT, &nonce(), &wrong, VERIFIED_AT_MS),
             "does not match the pinned manifest digest",
         );
         for malformed in ["", "sha256:", &MANIFEST_SHA256[..63], "sha512:00", "zz"] {
             assert_rejected(
-                verify_bytes(DOCUMENT, &nonce(), malformed, CAPTURED_AT_MS),
+                verify_bytes(DOCUMENT, &nonce(), malformed, VERIFIED_AT_MS),
                 "expected manifest digest must be 64 hexadecimal characters",
             );
         }
@@ -1522,15 +1544,50 @@ mod tests {
     fn vcek_validity_is_enforced_by_the_clock() {
         let (not_before, not_after) =
             crate::certificate_validity_epoch_millis(&captured_attestation().vcek_der).unwrap();
-        assert!((not_before..not_after).contains(&CAPTURED_AT_MS));
-        assert!(verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, not_before).is_ok());
-        assert!(verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, not_after - 1).is_ok());
+        assert!((not_before..not_after).contains(&VERIFIED_AT_MS));
+        // Just inside the VCEK window the next check to fail is the CRL's:
+        // both boundary instants are outside the fixture CRL's window, which
+        // proves the VCEK check passed.
+        for inside in [not_before, not_after - 1] {
+            assert_rejected(
+                verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, inside),
+                "AMD KDS CRL is outside its validity period",
+            );
+        }
         for outside in [0, not_before - 1, not_after, u64::MAX] {
             assert_rejected(
                 verify_bytes(DOCUMENT, &nonce(), MANIFEST_SHA256, outside),
                 "Genoa VCEK is outside its validity period",
             );
         }
+    }
+
+    #[test]
+    fn amd_crl_is_a_required_verified_input() {
+        let nonce = nonce();
+        let verify = |amd_crl: &[u8], now_epoch_ms: u64| {
+            verify_privatemode_attestation_at(
+                &PrivatemodeAttestationRequest {
+                    attestation_document: DOCUMENT,
+                    nonce: &nonce,
+                    expected_manifest_sha256: MANIFEST_SHA256,
+                    amd_crl,
+                },
+                now_epoch_ms,
+            )
+        };
+        assert_rejected(verify(b"", VERIFIED_AT_MS), "AMD KDS CRL is not a DER CRL");
+        let mut tampered = AMD_CRL.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert_rejected(
+            verify(&tampered, VERIFIED_AT_MS),
+            "AMD KDS CRL signature is invalid",
+        );
+        assert_rejected(
+            verify(AMD_CRL, CRL_NEXT_UPDATE_MS),
+            "AMD KDS CRL is outside its validity period",
+        );
     }
 
     // -- report_data binding -------------------------------------------------
@@ -2194,7 +2251,7 @@ mod tests {
             &DOCUMENT[..DOCUMENT.len() / 2],
         ] {
             assert_rejected(
-                verify_bytes(bytes, &nonce(), MANIFEST_SHA256, CAPTURED_AT_MS),
+                verify_bytes(bytes, &nonce(), MANIFEST_SHA256, VERIFIED_AT_MS),
                 not_json,
             );
         }
@@ -2236,7 +2293,7 @@ mod tests {
     fn oversized_inputs_are_rejected() {
         let padded = [DOCUMENT, &vec![b' '; MAX_DOCUMENT_BYTES][..]].concat();
         assert_rejected(
-            verify_bytes(&padded, &nonce(), MANIFEST_SHA256, CAPTURED_AT_MS),
+            verify_bytes(&padded, &nonce(), MANIFEST_SHA256, VERIFIED_AT_MS),
             "document exceeds the size limit",
         );
 
