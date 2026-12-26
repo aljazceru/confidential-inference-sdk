@@ -9,15 +9,15 @@ use base64::{
 };
 use confidential_inference_attestation::{
     canonical_json, certificate_spki_sha256_hex, chutes_live_tee_measurement,
-    format_utc_timestamp_millis, parse_tinfoil_live_capture, tinfoil_launch_config_accepted,
-    verify_chutes_live_report_data_binding, verify_tinfoil_quote_with_vcek_and_crl,
-    verify_tinfoil_release_measurement, verify_tinfoil_sigstore_release, AliasConfidence,
-    ArtifactSignature, BoundDataRequirement, ChannelBindingKind, ChutesLiveEvidence,
-    ChutesLiveReportDataBinding, FreshnessClass, FreshnessPolicy, GpuAttestationVerifier,
-    GpuTeeKind, ModelBindingRequirement, NvidiaGpuAttestationVerificationRequest,
-    ReferenceValuesEnvelope, ReferenceValuesPayload, ResponseIntegrityRequirement,
-    TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier, TinfoilSignedRelease, TrustTier,
-    TrustedSigningKey, VerificationPolicy, VerifiedTinfoilQuote,
+    format_utc_timestamp_millis, parse_tinfoil_live_capture, snp_platform_protections,
+    tinfoil_launch_config_accepted, verify_chutes_live_report_data_binding,
+    verify_tinfoil_quote_with_vcek_and_crl, verify_tinfoil_release_measurement,
+    verify_tinfoil_sigstore_release, AliasConfidence, ArtifactSignature, BoundDataRequirement,
+    ChannelBindingKind, ChutesLiveEvidence, ChutesLiveReportDataBinding, FreshnessClass,
+    FreshnessPolicy, GpuAttestationVerifier, GpuTeeKind, ModelBindingRequirement,
+    NvidiaGpuAttestationVerificationRequest, ReferenceValuesEnvelope, ReferenceValuesPayload,
+    ResponseIntegrityRequirement, TinfoilQuoteVerificationRequest, TinfoilQuoteVerifier,
+    TinfoilSignedRelease, TrustTier, TrustedSigningKey, VerificationPolicy, VerifiedTinfoilQuote,
 };
 use confidential_inference_providers::{
     generate_chutes_live_reference_values_for_routes,
@@ -908,7 +908,8 @@ fn tinfoil_profile_matches(
         && first.attested_model == second.attested_model
         && first.workload_image_digest == second.workload_image_digest
         && first.model_artifacts == second.model_artifacts
-        && first.snp_platform_info == second.snp_platform_info
+        && first.snp_platform_info.map(snp_platform_protections)
+            == second.snp_platform_info.map(snp_platform_protections)
         && first_spki.eq_ignore_ascii_case(second_spki)
 }
 
@@ -1385,14 +1386,16 @@ mod tinfoil_pin_tests {
             "abcd"
         ));
         assert!(!tinfoil_profile_matches(&first, &first, "abcd", "efgh"));
-        let mut different_platform = first.clone();
-        different_platform.snp_platform_info = Some(1);
-        assert!(!tinfoil_profile_matches(
-            &first,
-            &different_platform,
-            "abcd",
-            "abcd"
-        ));
+        let mut smt_off = first.clone();
+        smt_off.snp_platform_info = Some(0x26);
+        let mut smt_on = first.clone();
+        smt_on.snp_platform_info = Some(0x27);
+        // SMT is a host option, not a protection: the fleet may differ on it.
+        assert!(tinfoil_profile_matches(&smt_off, &smt_on, "abcd", "abcd"));
+        let mut no_tsme = first.clone();
+        no_tsme.snp_platform_info = Some(0x24);
+        assert!(!tinfoil_profile_matches(&smt_off, &no_tsme, "abcd", "abcd"));
+        assert!(!tinfoil_profile_matches(&first, &smt_off, "abcd", "abcd"));
     }
 
     #[test]

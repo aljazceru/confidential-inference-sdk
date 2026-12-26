@@ -341,8 +341,8 @@ fn verify_report_policy(report: &[u8]) -> Result<u64> {
         ));
     }
     // SMT/TSME are platform-generation facts that vary across a provider's
-    // fleet; the expected platform profile is pinned in reference values and
-    // matched there (see `snp_platform_info`), not hardcoded here.
+    // fleet; the pinned protections are matched against this value by
+    // `snp_platform_info_accepted`, not hardcoded here.
     let platform = u64::from_le_bytes(report[64..72].try_into().unwrap());
     if platform & (3 << 6) != 0 || platform >> 8 != 0 {
         return Err(invalid("SEV-SNP platform has reserved or TIO bits set"));
@@ -381,6 +381,32 @@ fn verify_report_policy(report: &[u8]) -> Result<u64> {
         ));
     }
     Ok(platform)
+}
+
+/// PLATFORM_INFO bits 1-5 are host protections: TSME, ECC, RAPL disabled,
+/// ciphertext-hiding DRAM, and alias check complete. SMT (bit 0) is not one:
+/// the guest policy already permits it, so it varies within one fleet.
+const SNP_PLATFORM_PROTECTIONS: u64 = 0x3E;
+/// PLATFORM_INFO bit 1: transparent SME (memory encryption) is enabled.
+const SNP_PLATFORM_TSME: u64 = 1 << 1;
+
+/// The host protections a SEV-SNP PLATFORM_INFO value reports.
+pub fn snp_platform_protections(platform_info: u64) -> u64 {
+    platform_info & SNP_PLATFORM_PROTECTIONS
+}
+
+/// Whether a reported PLATFORM_INFO satisfies the pinned profile. A pinned
+/// value is a floor: every protection it sets must be set on the host, extra
+/// protections pass, and SMT is ignored either way. With nothing pinned the
+/// host must still have TSME on.
+pub fn snp_platform_info_accepted(observed: Option<u64>, pinned: Option<u64>) -> bool {
+    let Some(observed) = observed else {
+        return false;
+    };
+    match pinned {
+        Some(pinned) => snp_platform_protections(pinned) & !observed == 0,
+        None => observed & SNP_PLATFORM_TSME != 0,
+    }
 }
 
 /// AMD-published minimum TCB for one CPU variant on the Genoa trust chain.
@@ -1086,6 +1112,37 @@ mod tests {
             let mut report = compliant_report();
             report[64..72].copy_from_slice(&platform.to_le_bytes());
             assert_eq!(verify_report_policy(&report).unwrap(), platform);
+        }
+    }
+
+    #[test]
+    fn platform_info_acceptance_compares_protection_bits() {
+        for (observed, pinned, accepted) in [
+            // SMT (bit 0) differs inside one fleet and is ignored both ways.
+            (Some(0x26), Some(0x27), true),
+            (Some(0x27), Some(0x26), true),
+            // Each protection bit that is pinned but absent refuses.
+            (Some(0x3C), Some(0x3E), false),
+            (Some(0x3A), Some(0x3E), false),
+            (Some(0x36), Some(0x3E), false),
+            (Some(0x2E), Some(0x3E), false),
+            (Some(0x1E), Some(0x3E), false),
+            // More protections than the pin requires still passes.
+            (Some(0x3E), Some(0x26), true),
+            // A pin without TSME accepts a host without TSME.
+            (Some(0x24), Some(0x24), true),
+            // Unpinned keeps the old floor: TSME on, nothing else required.
+            (Some(0x26), None, true),
+            (Some(0x24), None, false),
+            // Nothing reported fails with and without a pin.
+            (None, Some(0x26), false),
+            (None, None, false),
+        ] {
+            assert_eq!(
+                snp_platform_info_accepted(observed, pinned),
+                accepted,
+                "observed {observed:?} pinned {pinned:?}"
+            );
         }
     }
 

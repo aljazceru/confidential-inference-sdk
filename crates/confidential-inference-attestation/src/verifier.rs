@@ -163,6 +163,9 @@ struct VerifiedProviderLiveEvidence {
     evidence_digest: String,
     signing_public_key: Option<String>,
     e2ee_capability: Option<String>,
+    /// SEV-SNP PLATFORM_INFO reported by the quote verifier (PPQ); `None`
+    /// for TDX quotes and for providers whose evidence has no such field.
+    snp_platform_info: Option<u64>,
     /// HOST_DATA or MRCONFIGID of a Tinfoil-built enclave (PPQ); `None` for
     /// the other providers, whose evidence has no such contract.
     launch_config_id: Option<String>,
@@ -187,6 +190,29 @@ fn push_tinfoil_launch_config_check(
             "quote verifier did not report the enclave's HOST_DATA/MRCONFIGID"
         } else {
             "enclave HOST_DATA/MRCONFIGID is neither zero nor the pinned release's config hash"
+        },
+    );
+}
+
+/// Record the `snp_platform_info` check for a SEV-SNP host.
+fn push_snp_platform_info_check(
+    checks: &mut BTreeMap<String, CheckResult>,
+    errors: &mut Vec<VerdictError>,
+    snp_platform_info: Option<u64>,
+    route_reference: &crate::RouteReference,
+) {
+    let pinned = route_reference.accepted_snp_platform_info;
+    push_check(
+        checks,
+        errors,
+        "snp_platform_info",
+        crate::snp_platform_info_accepted(snp_platform_info, pinned),
+        if snp_platform_info.is_none() {
+            "quote verifier did not report the SEV-SNP platform info"
+        } else if pinned.is_some() {
+            "SEV-SNP host is missing a platform protection the pin requires"
+        } else {
+            "SEV-SNP host has TSME off and no platform profile is pinned"
         },
     );
 }
@@ -275,6 +301,7 @@ fn verify_redpill_live_evidence(
         evidence_digest,
         signing_public_key: Some(verified.live_tls_spki_sha256),
         e2ee_capability: None,
+        snp_platform_info: None,
         launch_config_id: None,
     };
     verify_provider_live_evidence(request, evidence, gpu_verifier)
@@ -397,7 +424,9 @@ pub fn verify_chutes_live_evidence_with_attestation_verifiers(
         expires_at_epoch_ms,
         evidence_digest,
         signing_public_key: Some(sha256_digest(&e2e_public_key)),
-        e2ee_capability: Some("chutes-ml-kem-768-e2ee".into()),        launch_config_id: None,
+        e2ee_capability: Some("chutes-ml-kem-768-e2ee".into()),
+        snp_platform_info: None,
+        launch_config_id: None,
     };
 
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
@@ -577,7 +606,9 @@ pub fn verify_near_live_evidence_with_attestation_verifiers(
         expires_at_epoch_ms,
         evidence_digest,
         signing_public_key: Some(format!("ecdsa:{}", report.signing_address)),
-        e2ee_capability: None,        launch_config_id: None,
+        e2ee_capability: None,
+        snp_platform_info: None,
+        launch_config_id: None,
     };
 
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
@@ -628,6 +659,7 @@ pub fn verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
         evidence_digest,
         signing_public_key: None,
         e2ee_capability: Some("ehbp".into()),
+        snp_platform_info: verified.snp_platform_info,
         launch_config_id: verified.launch_config_id,
     };
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
@@ -687,6 +719,16 @@ fn verify_provider_live_evidence(
             &mut checks,
             &mut errors,
             evidence.launch_config_id.as_deref(),
+            route_reference,
+        );
+    }
+    if route_reference.accepted_snp_platform_info.is_some()
+        || evidence.hardware.cpu == CpuTeeKind::SevSnp
+    {
+        push_snp_platform_info_check(
+            &mut checks,
+            &mut errors,
+            evidence.snp_platform_info,
             route_reference,
         );
     }
@@ -2307,13 +2349,14 @@ fn verify_tinfoil_verified_evidence(
         }
     };
 
-    if let Some(expected) = route_reference.accepted_snp_platform_info {
-        push_check(
+    if route_reference.accepted_snp_platform_info.is_some()
+        || (evidence.cpu_quote_verified && evidence.hardware.cpu == CpuTeeKind::SevSnp)
+    {
+        push_snp_platform_info_check(
             &mut checks,
             &mut errors,
-            "snp_platform_info",
-            evidence.snp_platform_info == Some(expected),
-            "SEV-SNP platform info does not match the pinned reference values",
+            evidence.snp_platform_info,
+            route_reference,
         );
     }
 
@@ -3690,6 +3733,7 @@ mod tests {
     struct PpqQuote {
         report_data: String,
         launch_config_id: Option<String>,
+        snp_platform_info: Option<u64>,
     }
 
     impl TinfoilQuoteVerifier for PpqQuote {
@@ -3711,12 +3755,14 @@ mod tests {
                 parse_utc_timestamp_millis("2027-01-01T00:00:00Z").unwrap(),
             );
             quote.launch_config_id = self.launch_config_id.clone();
+            quote.snp_platform_info = self.snp_platform_info;
             Ok(quote)
         }
     }
 
-    #[test]
-    fn ppq_live_evidence_carries_the_launch_config_field_into_the_verdict() {
+    /// A `ppq_ehbp` request carrying the captured bundle, and the report_data
+    /// the quote must bind (enclave TLS SPKI + HPKE key).
+    fn ppq_capture_request() -> (VerificationRequest, String) {
         let mut request = request_with_evidence(b"");
         request.route.evidence_family = "ppq_ehbp".into();
         request
@@ -3750,12 +3796,19 @@ mod tests {
                 .collect::<String>()
         );
         request.raw_evidence = serde_json::to_vec(&capture).unwrap();
+        (request, report_data)
+    }
+
+    #[test]
+    fn ppq_live_evidence_carries_the_launch_config_field_into_the_verdict() {
+        let (request, report_data) = ppq_capture_request();
         let check = |launch_config_id: Option<String>| {
             let verdict = verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
                 request.clone(),
                 &PpqQuote {
                     report_data: report_data.clone(),
                     launch_config_id,
+                    snp_platform_info: Some(0x27),
                 },
                 &FailClosedGpuAttestationVerifier,
             )
@@ -3775,6 +3828,41 @@ mod tests {
         let (state, message) = check(None);
         assert_eq!(state, CheckResult::Failed);
         assert!(message.unwrap().contains("did not report"));
+    }
+
+    #[test]
+    fn ppq_live_evidence_enforces_snp_platform_info() {
+        let (request, report_data) = ppq_capture_request();
+        let check = |snp_platform_info: Option<u64>, pinned: Option<u64>| {
+            let mut request = request.clone();
+            request
+                .reference_values
+                .providers
+                .get_mut(&request.route.provider)
+                .unwrap()
+                .routes
+                .get_mut(&request.route.route_id)
+                .unwrap()
+                .accepted_snp_platform_info = pinned;
+            let verdict = verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
+                request,
+                &PpqQuote {
+                    report_data: report_data.clone(),
+                    launch_config_id: Some("00".repeat(32)),
+                    snp_platform_info,
+                },
+                &FailClosedGpuAttestationVerifier,
+            )
+            .unwrap();
+            verdict.check("snp_platform_info").cloned()
+        };
+
+        // A pinned protection the host lacks refuses, as does TSME off with
+        // nothing pinned; SMT is ignored and extra protections pass.
+        assert_eq!(check(Some(0x24), Some(0x26)), Some(CheckResult::Failed));
+        assert_eq!(check(Some(0x24), None), Some(CheckResult::Failed));
+        assert_eq!(check(Some(0x26), Some(0x27)), Some(CheckResult::Verified));
+        assert_eq!(check(Some(0x27), None), Some(CheckResult::Verified));
     }
 
     #[test]
@@ -3817,6 +3905,7 @@ mod tests {
             evidence_digest: sha256_digest(b"ppq"),
             signing_public_key: None,
             e2ee_capability: Some("ehbp".into()),
+            snp_platform_info: Some(0x27),
             launch_config_id: Some("00".repeat(32)),
         };
         let verdict = verify_provider_live_evidence(
@@ -4538,7 +4627,7 @@ mod tests {
             )),
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
-        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request.raw_evidence = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
 
         let error = verify_tinfoil_tls_evidence(request).unwrap_err();
 
@@ -4556,7 +4645,7 @@ mod tests {
             )),
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
-        let raw_capture = live_tinfoil_capture_json(&request);
+        let raw_capture = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
         request.raw_evidence = raw_capture.clone();
         let verifier = StaticTinfoilQuoteVerifier {
             quote: verified_tinfoil_quote(format!(
@@ -4601,7 +4690,7 @@ mod tests {
             )),
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
-        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request.raw_evidence = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
         let verifier = StaticTinfoilQuoteVerifier {
             quote: verified_tinfoil_quote(format!("{}{}", "00".repeat(32), "11".repeat(32))),
         };
@@ -4628,7 +4717,7 @@ mod tests {
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
         request.policy.model_binding_requirement = ModelBindingRequirement::Required;
-        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request.raw_evidence = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
         let verifier = StaticTinfoilQuoteVerifier {
             quote: verified_tinfoil_quote(format!(
                 "{}{}",
@@ -4654,7 +4743,7 @@ mod tests {
             )),
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
-        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request.raw_evidence = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
         let mut quote = verified_tinfoil_quote(format!(
             "{}{}",
             crate::tls::TEST_SPKI_SHA256,
@@ -4680,11 +4769,14 @@ mod tests {
             request: &TinfoilQuoteVerificationRequest<'_>,
         ) -> Result<VerifiedTinfoilQuote> {
             assert_eq!(
-                request.attestation_format,
-                crate::TinfoilAttestationFormat::TdxGuestV2
+                request.attestation_format.cpu_kind(),
+                self.quote.hardware.cpu
             );
             assert!(request.quote_bytes.iter().all(|byte| *byte == 7));
-            assert_eq!(request.quote_bytes.len(), 48);
+            assert_eq!(
+                request.quote_bytes.len(),
+                test_quote_len(request.attestation_format)
+            );
             assert_eq!(request.live_tls_spki_sha256, crate::tls::TEST_SPKI_SHA256);
             assert!(!request.live_tls_leaf_certificate_der.is_empty());
             assert_eq!(request.capture.provider, "tinfoil-fixture");
@@ -5072,10 +5164,20 @@ mod tests {
         quote
     }
 
-    fn live_tinfoil_capture_json(request: &VerificationRequest) -> Vec<u8> {
+    /// The parser fixes the length of a SEV-SNP report; a TDX quote only has
+    /// a minimum.
+    fn test_quote_len(format: crate::TinfoilAttestationFormat) -> usize {
+        match format {
+            crate::TinfoilAttestationFormat::SevSnpGuestV2 => 1184,
+            crate::TinfoilAttestationFormat::TdxGuestV2 => 48,
+        }
+    }
+
+    fn live_tinfoil_capture_json(request: &VerificationRequest, format: &str) -> Vec<u8> {
+        let quote_len = test_quote_len(crate::TinfoilAttestationFormat::parse(format).unwrap());
         let attestation_doc = TinfoilAttestationDoc {
-            format: TINFOIL_TDX_GUEST_V2_FORMAT.into(),
-            body: gzip_base64(&[7_u8; 48]),
+            format: format.into(),
+            body: gzip_base64(&vec![7_u8; quote_len]),
         };
         let capture = TinfoilLiveCaptureEvidence {
             schema: TinfoilLiveCaptureEvidence::SCHEMA.into(),
@@ -5109,7 +5211,7 @@ mod tests {
             )),
             Some(format!("sha256:{}", crate::tls::TEST_SPKI_SHA256)),
         );
-        request.raw_evidence = live_tinfoil_capture_json(&request);
+        request.raw_evidence = live_tinfoil_capture_json(&request, TINFOIL_TDX_GUEST_V2_FORMAT);
         request
     }
 
@@ -5123,6 +5225,34 @@ mod tests {
         StaticTinfoilQuoteVerifier { quote }
     }
 
+    fn static_snp_verifier_with_platform(
+        snp_platform_info: Option<u64>,
+    ) -> StaticTinfoilQuoteVerifier {
+        let mut verifier = static_verifier_with_platform(snp_platform_info);
+        verifier.quote.attestation_format = crate::TinfoilAttestationFormat::SevSnpGuestV2
+            .as_str()
+            .into();
+        verifier.quote.hardware.cpu = CpuTeeKind::SevSnp;
+        verifier.quote.launch_config_id = Some("00".repeat(32));
+        verifier
+    }
+
+    fn snp_live_tinfoil_capture_request() -> VerificationRequest {
+        let mut request = live_tinfoil_capture_request();
+        request.raw_evidence =
+            live_tinfoil_capture_json(&request, crate::TINFOIL_SEV_SNP_GUEST_V2_FORMAT);
+        request
+            .reference_values
+            .providers
+            .get_mut(&request.route.provider)
+            .unwrap()
+            .routes
+            .get_mut(&request.route.route_id)
+            .unwrap()
+            .accepted_cpu_tees = vec![CpuTeeKind::SevSnp];
+        request
+    }
+
     #[test]
     fn live_tinfoil_capture_without_pinned_platform_has_no_platform_check() {
         let request = live_tinfoil_capture_request();
@@ -5132,6 +5262,33 @@ mod tests {
 
         assert_eq!(verdict.check("snp_platform_info"), None);
         assert_eq!(verdict.status, VerificationStatus::Verified);
+    }
+
+    #[test]
+    fn live_snp_capture_requires_tsme_without_a_pinned_platform() {
+        let request = snp_live_tinfoil_capture_request();
+
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(
+            request.clone(),
+            &static_snp_verifier_with_platform(Some(0x26)),
+        )
+        .unwrap();
+        assert_eq!(
+            verdict.check("snp_platform_info"),
+            Some(&CheckResult::Verified)
+        );
+        assert_eq!(verdict.status, VerificationStatus::Verified);
+
+        let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(
+            request,
+            &static_snp_verifier_with_platform(Some(0x25)),
+        )
+        .unwrap();
+        assert_eq!(
+            verdict.check("snp_platform_info"),
+            Some(&CheckResult::Failed)
+        );
+        assert_eq!(verdict.status, VerificationStatus::Failed);
     }
 
     #[test]
@@ -5212,7 +5369,7 @@ mod tests {
     #[test]
     fn live_tinfoil_capture_fails_on_snp_platform_info_mismatch() {
         let mut request = live_tinfoil_capture_request();
-        let verifier = static_verifier_with_platform(Some(0x26));
+        let verifier = static_verifier_with_platform(Some(0x24));
         let route_reference = request
             .reference_values
             .providers
@@ -5221,7 +5378,7 @@ mod tests {
             .routes
             .get_mut(&request.route.route_id)
             .unwrap();
-        route_reference.accepted_snp_platform_info = Some(0x27);
+        route_reference.accepted_snp_platform_info = Some(0x26);
 
         let verdict = verify_tinfoil_tls_evidence_with_quote_verifier(request, &verifier).unwrap();
 
