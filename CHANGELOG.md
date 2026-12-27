@@ -4,6 +4,15 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Signed updates cannot weaken the platform or Tinfoil config pin
+
+The non-weakening gate for reference-value updates ignored two route fields.
+It now refuses an update that drops a pinned SEV-SNP platform protection,
+removes the platform value, or pins a value without TSME on a route that had
+none. It also refuses a new or different `accepted_tinfoil_config_sha256`.
+Adding protections and removing the config hash stay allowed: both are
+stricter.
+
 ### SEV-SNP platform checks cover PPQ, older pins and mixed fleets
 
 - The `snp_platform_info` check now runs on every Tinfoil and PPQ SEV-SNP

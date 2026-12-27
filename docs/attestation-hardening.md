@@ -202,6 +202,11 @@ PPQ SEV-SNP quote, compares the rest with the value the route was pinned from:
 `pin tinfoil` and `pin ppq` record the value and refuse to pin when their two
 captures differ in a protection.
 
+A signed reference-values update cannot drop a pinned protection or remove the
+value, and a value added to an unpinned route must include TSME. The same gate
+refuses a new or different `accepted_tinfoil_config_sha256`, which would let
+another deployment config through.
+
 ## Tinfoil release deployment configuration
 
 A Tinfoil router measurement fixes the router image, not the model enclaves it
