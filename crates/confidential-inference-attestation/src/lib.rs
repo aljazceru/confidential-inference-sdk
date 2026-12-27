@@ -72,7 +72,8 @@ pub use reference_values::{
     ReferenceValuesPayload, ReferenceValuesPin, RouteReference,
 };
 pub use sev_snp::{
-    verify_genoa_crl_at, verify_genoa_crl_window_at, verify_tinfoil_quote_with_vcek,
+    snp_platform_info_accepted, snp_platform_protections, verify_genoa_crl_at,
+    verify_genoa_crl_window_at, verify_tinfoil_quote_with_vcek,
     verify_tinfoil_quote_with_vcek_and_crl, verify_tinfoil_quote_with_vcek_and_crl_at,
     verify_tinfoil_quote_with_vcek_at, SevSnpTinfoilQuoteVerifier,
 };

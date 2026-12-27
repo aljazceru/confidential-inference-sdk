@@ -45,6 +45,14 @@ fn require_latest_release(observed: &str, latest: &str) -> Result<String, Box<dy
     Ok(observed)
 }
 
+fn ppq_captures_agree(first: &VerifiedTinfoilQuote, second: &VerifiedTinfoilQuote) -> bool {
+    first.attestation_format == second.attestation_format
+        && first.hardware == second.hardware
+        && first.tee_measurement == second.tee_measurement
+        && first.snp_platform_info.map(snp_platform_protections)
+            == second.snp_platform_info.map(snp_platform_protections)
+}
+
 async fn verified_capture(
     provider: &PpqPrivateHttpProvider,
     route: &RouteDefinition,
@@ -177,10 +185,7 @@ pub async fn pin(
     if first_digest != second_digest {
         return Err("PPQ captures have different release digests".into());
     }
-    if first.attestation_format != second.attestation_format
-        || first.hardware != second.hardware
-        || first.tee_measurement != second.tee_measurement
-    {
+    if !ppq_captures_agree(&first, &second) {
         return Err("the two verified PPQ captures disagree".into());
     }
     tracing::info!(models = models.len(), captures = 2, "PPQ captures verified");
@@ -192,7 +197,7 @@ pub async fn pin(
         route_references.insert(
             route.route_id.clone(),
             RouteReference {
-                accepted_snp_platform_info: None,
+                accepted_snp_platform_info: first.snp_platform_info,
                 // Equal digests mean both captures name the same release.
                 accepted_tinfoil_config_sha256: Some(release_config_sha256.clone()),
                 canonical_model: canonical_model.clone(),
@@ -303,5 +308,40 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("old") && error.contains("new"));
+    }
+
+    fn verified(measurement: &str) -> VerifiedTinfoilQuote {
+        VerifiedTinfoilQuote::from_verified_quote(
+            TinfoilAttestationFormat::TdxGuestV2,
+            confidential_inference_attestation::EvidenceHardware {
+                cpu: confidential_inference_attestation::CpuTeeKind::Tdx,
+                gpu: None,
+            },
+            measurement,
+            "00",
+            "2026-01-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+            1,
+        )
+    }
+
+    #[test]
+    fn ppq_captures_must_agree_on_measurement_and_platform_protections() {
+        let first = verified("sev-snp:measurement:one");
+        assert!(ppq_captures_agree(&first, &first));
+        assert!(!ppq_captures_agree(
+            &first,
+            &verified("sev-snp:measurement:two")
+        ));
+        let mut smt_off = first.clone();
+        smt_off.snp_platform_info = Some(0x26);
+        let mut smt_on = first.clone();
+        smt_on.snp_platform_info = Some(0x27);
+        // SMT is a host option, not a protection: the fleet may differ on it.
+        assert!(ppq_captures_agree(&smt_off, &smt_on));
+        let mut no_tsme = first.clone();
+        no_tsme.snp_platform_info = Some(0x24);
+        assert!(!ppq_captures_agree(&smt_off, &no_tsme));
+        assert!(!ppq_captures_agree(&first, &smt_off));
     }
 }

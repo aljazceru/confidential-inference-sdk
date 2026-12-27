@@ -1619,8 +1619,10 @@ mod tests {
             provider: "chutes".into(),
             provider_model: "m".into(),
             evidence_family: "chutes_live_e2ee".into(),
-            api_base_url: "https://llm.chutes.ai/v1".into(),
-            evidence_endpoint: "https://api.chutes.ai/instances/i/evidence".into(),
+            // Nothing listens here: a request that gets past the nonce
+            // precondition fails with a transport error, a different variant.
+            api_base_url: "https://127.0.0.1:1/v1".into(),
+            evidence_endpoint: "https://127.0.0.1:1/instances/i/evidence".into(),
             adapter_version: "chutes-live-v1".into(),
             freshness_class: FreshnessClass::PerSession,
             channel_binding_kind: ChannelBindingKind::AttestedAppE2ee,
@@ -1638,13 +1640,7 @@ mod tests {
             "chutes",
             vec![route.clone()],
             "test-key".to_string(),
-            // A client that cannot reach anything: if the request got past
-            // the nonce precondition it would fail with a transport error,
-            // which is a different variant and fails this test.
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_millis(50))
-                .build()
-                .unwrap(),
+            reqwest::Client::new(),
             None,
         );
         let request = EvidenceRequest {

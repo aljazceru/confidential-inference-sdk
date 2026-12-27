@@ -185,6 +185,23 @@ patch levels per variant, and later bulletins (AMD-SB-3037, -3038, -3054,
 -3058, -3059) publish higher SNP SPLs. The table is compiled in, so adopting a
 new bulletin needs a release.
 
+## SEV-SNP platform configuration
+
+A report's PLATFORM_INFO says how the host is configured. Reserved and TIO bits
+must be clear. The `snp_platform_info` check, which runs on every Tinfoil and
+PPQ SEV-SNP quote, compares the rest with the value the route was pinned from:
+
+- Every protection the pinned host had must be present: TSME (bit 1), ECC (2),
+  RAPL disabled (3), DRAM ciphertext hiding (4) and the completed memory alias
+  check (5). A host with more protections than the pinned one is accepted.
+- SMT (bit 0) is not compared. Hosts of one fleet differ in it, and the guest
+  policy the verifier requires already permits SMT.
+- A route whose reference values carry no platform value requires TSME.
+- A quote verifier that reports no platform value fails the check.
+
+`pin tinfoil` and `pin ppq` record the value and refuse to pin when their two
+captures differ in a protection.
+
 ## Tinfoil release deployment configuration
 
 A Tinfoil router measurement fixes the router image, not the model enclaves it
@@ -266,13 +283,17 @@ signature has been verified.
 
 `verify_privatemode_attestation` verifies the Contrast attestation document
 Privatemode returns from `POST /privatemode/v1/attest`. The caller supplies the
-decoded document, the 32-byte nonce it sent, and the SHA-256 of the manifest it
-pinned. Verification fails unless:
+decoded document, the 32-byte nonce it sent, the SHA-256 of the manifest it
+pinned, and AMD's Genoa CRL. Verification fails unless:
 
 - `attestation_type` is the raw SEV-SNP OID; TDX documents are refused;
 - the embedded ARK and ASK are byte-identical to the pinned Genoa
   certificates, the VCEK chains to them and is within its validity period, the
   report signature verifies, and the VCEK's chip id and TCB match the report;
+- the CRL passes the checks in "SEV-SNP certificate revocation" at the time of
+  verification. The caller fetches it from AMD (`SevSnpVcekResolver::resolve_crl`).
+  The document embeds a CRL too, but it is not read: a Coordinator could serve
+  an older list that is still inside its validity window;
 - the last manifest in the document is the pinned one;
 - `report_data` is `SHA-256(nonce ‖ transition digest ‖ SHA-256(root_ca) ‖
   SHA-256(mesh_ca))`, zero-padded, over the document's manifest history and CA
@@ -294,25 +315,27 @@ pinned. Verification fails unless:
 - every served policy document hashes to a `Policies` key of a manifest in
   the attested history (a Coordinator serves the policies of superseded
   manifests too), and the report's `host_data` is the policy the active
-  manifest gives the `coordinator` role. All Contrast pods share one launch measurement, so this
-  is what distinguishes the Coordinator from a workload pod.
+  manifest gives the `coordinator` role. All Contrast pods share one launch
+  measurement, so this is what distinguishes the Coordinator from a workload
+  pod.
 
-Limits: the verifier makes no network requests and does not fetch the
-attestation; it does not check AMD's CRL; it accepts only an exact measurement
-match, not Contrast's multi-vCPU launch-digest variants; and it does not
-verify the `/privatemode/v1/secret` channel, whose key exchange happens in
-Privatemode's closed-source client. A verified attestation proves the
-deployment, not that a given proxy session reaches it.
+Limits: the verifier makes no network requests and fetches neither the
+attestation nor the CRL; it accepts only an exact measurement match, not
+Contrast's multi-vCPU launch-digest variants; and it does not verify the
+`/privatemode/v1/secret` channel, whose key exchange happens in Privatemode's
+closed-source client. A verified attestation proves the deployment, not that a
+given proxy session reaches it.
 
 `verify_privatemode_contrast_attested_evidence` evaluates a deployment from
 the verified attestation. Its image check reads the policies of the active
 manifest only and requires every one of them to be in the attestation; a
 document that omits one is refused, because the images of that pod could not
 be checked. `verify_privatemode_contrast_active_evidence` still
-trusts a caller-supplied `coordinator_attestation_verified` flag. The image check covers the container
-images each policy names in its CRI image-name annotations. It does not cover
-the pause image, which Privatemode's policies let the guest pull by tag
-(`image_guest_pull` sources and `pause_container_image` carry no digest).
+trusts a caller-supplied `coordinator_attestation_verified` flag. The image
+check covers the container images each policy names in its CRI image-name
+annotations. It does not cover the pause image, which Privatemode's policies
+let the guest pull by tag (`image_guest_pull` sources and
+`pause_container_image` carry no digest).
 
 ## PPQ bundle liveness
 
@@ -402,7 +425,9 @@ unless the CRL:
 - has a `nextUpdate` and is inside its `thisUpdate`..`nextUpdate` window;
 - revokes neither the pinned ASK nor the ARK.
 
-A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD.
+A PPQ bundle supplies its own VCEK, but the CRL always comes from AMD. The
+Privatemode verifier makes no network requests, so its caller passes the CRL
+in; it applies the same checks and cannot be called without one.
 
 `AmdKdsSevSnpVcekResolver` asks KDS at most once an hour while it holds a
 verified CRL. If KDS is unreachable or returns something that does not verify,

@@ -93,8 +93,9 @@ pub struct VerifiedTinfoilQuote {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub model_artifacts: Vec<ArtifactDigest>,
     /// SNP report PLATFORM_INFO observed at verification (`None` on TDX).
-    /// Platform configuration varies across a provider's fleet; the expected
-    /// profile is pinned in reference values (upstream issue #67), never
+    /// Platform configuration varies across a provider's fleet; the required
+    /// protections are pinned in reference values and matched by
+    /// [`crate::snp_platform_info_accepted`] (upstream issue #67), never
     /// hardcoded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snp_platform_info: Option<u64>,
