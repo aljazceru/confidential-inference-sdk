@@ -627,6 +627,28 @@ impl RouteReference {
             &candidate.accepted_cpu_tees,
         )?;
 
+        // The candidate pin must demand at least what the current one does,
+        // so it is judged like a host reporting that value.
+        if candidate.accepted_snp_platform_info != self.accepted_snp_platform_info
+            && !crate::snp_platform_info_accepted(
+                candidate.accepted_snp_platform_info,
+                self.accepted_snp_platform_info,
+            )
+        {
+            return Err(AttestationError::WeakeningReferenceValuesUpdate(format!(
+                "{route_id} weakened accepted_snp_platform_info from {:?} to {:?}",
+                self.accepted_snp_platform_info, candidate.accepted_snp_platform_info
+            )));
+        }
+        // Without a hash only a zero launch field is accepted, so a new hash
+        // widens the pin and removing one narrows it.
+        fail_if_new_values(
+            route_id,
+            "accepted_tinfoil_config_sha256",
+            self.accepted_tinfoil_config_sha256.as_slice(),
+            candidate.accepted_tinfoil_config_sha256.as_slice(),
+        )?;
+
         fail_if_missing_values(
             route_id,
             "model_artifacts",
@@ -1194,6 +1216,75 @@ mod tests {
             AttestationError::WeakeningReferenceValuesUpdate(message)
                 if message.contains("workload_images")
         ));
+    }
+
+    fn assert_route_update(
+        field: &str,
+        accepted: bool,
+        set_current: impl FnOnce(&mut RouteReference),
+        set_candidate: impl FnOnce(&mut RouteReference),
+    ) {
+        fn route(payload: &mut ReferenceValuesPayload) -> &mut RouteReference {
+            let provider = payload.providers.get_mut("demo").unwrap();
+            provider.routes.get_mut(ROUTE_ID).unwrap()
+        }
+        let mut current = demo_payload();
+        set_current(route(&mut current));
+        let mut candidate = next_version(&current);
+        set_candidate(route(&mut candidate));
+        match current.verify_update_to(&candidate) {
+            Ok(()) => assert!(accepted, "weaker {field} was accepted"),
+            Err(AttestationError::WeakeningReferenceValuesUpdate(message)) => {
+                assert!(!accepted && message.contains(field), "{message}");
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    #[test]
+    fn reference_values_update_cannot_weaken_snp_platform_info() {
+        for (current, candidate, accepted) in [
+            (Some(0x26), Some(0x26), true),
+            // SMT is not a protection; more protections are stricter.
+            (Some(0x26), Some(0x27), true),
+            (Some(0x27), Some(0x26), true),
+            (Some(0x26), Some(0x2E), true),
+            // A dropped protection (TSME, alias check) or a dropped pin.
+            (Some(0x26), Some(0x24), false),
+            (Some(0x26), Some(0x06), false),
+            (Some(0x26), None, false),
+            // An unpinned route requires TSME, so a new pin must too.
+            (None, None, true),
+            (None, Some(0x26), true),
+            (None, Some(0x24), false),
+            // Unchanged stays valid even without TSME.
+            (Some(0x24), Some(0x24), true),
+        ] {
+            assert_route_update(
+                "accepted_snp_platform_info",
+                accepted,
+                |route| route.accepted_snp_platform_info = current,
+                |route| route.accepted_snp_platform_info = candidate,
+            );
+        }
+    }
+
+    #[test]
+    fn reference_values_update_cannot_accept_another_tinfoil_config() {
+        let hash = |byte: &str| Some(byte.repeat(32));
+        for (current, candidate, accepted) in [
+            (hash("ab"), hash("ab"), true),
+            (hash("ab"), hash("cd"), false),
+            (None, hash("ab"), false),
+            (hash("ab"), None, true),
+        ] {
+            assert_route_update(
+                "accepted_tinfoil_config_sha256",
+                accepted,
+                |route| route.accepted_tinfoil_config_sha256 = current,
+                |route| route.accepted_tinfoil_config_sha256 = candidate,
+            );
+        }
     }
 
     #[test]
