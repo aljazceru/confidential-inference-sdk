@@ -4,6 +4,23 @@ All notable changes to this project are documented in this file.
 
 ## Unreleased
 
+### Morse AWS Nitro Enclaves provider
+
+- Added the `morse` provider and `morse_nitro_hpke` evidence family. Each
+  `GET /v1/attestation` document must chain to the AWS Nitro root, carry
+  non-debug PCR0/1/2 values pinned in signed reference values, and bind the
+  HPKE key in `user_data` (`morse-proxy-hpke-v1|prod|` or
+  `morse-proxy-hpke-v2|prod|`).
+- Chat requests are sealed to the attested keys; a missing pin, stale
+  document, stand-in document, or mixed fleet fails closed.
+- Offline fixtures include a public 2026-12-29 attestation capture and a
+  fail-closed corpus.
+
+### ml-kem 0.3.8
+
+- Raised `ml-kem` to 0.3.8 and refreshed the DCAP QVL audit lockfile digest.
+  The Chutes ML-KEM-768 path is unchanged.
+
 ### Signed updates cannot weaken the platform or Tinfoil config pin
 
 The non-weakening gate for reference-value updates ignored two route fields.

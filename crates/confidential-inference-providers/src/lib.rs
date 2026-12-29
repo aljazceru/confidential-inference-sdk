@@ -7,6 +7,8 @@ mod demo;
 mod dstack;
 mod ehbp;
 mod http;
+mod morse;
+mod morse_seal;
 mod near;
 mod nvidia;
 mod phase2_fixtures;
@@ -48,6 +50,7 @@ pub use http::{
     ConfidentialHttpProvider, DstackHttpProvider, OpenAiHttpProvider, PhalaHttpProvider,
     TinfoilHttpProvider,
 };
+pub use morse::MorseHttpProvider;
 pub use near::NearHttpProvider;
 #[allow(deprecated)]
 pub use nvidia::{

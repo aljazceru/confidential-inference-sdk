@@ -1,6 +1,6 @@
 # Confidential Inference SDK
 
-[![CI](https://github.com/enclava-labs/confidential-inference-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/enclava-labs/confidential-inference-sdk/actions/workflows/ci.yml)
+[![CI](https://github.com/aljazceru/confidential-inference-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/aljazceru/confidential-inference-sdk/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A fail-closed Rust SDK for sending OpenAI-compatible inference requests only
@@ -8,7 +8,7 @@ after the selected route satisfies an explicit attestation policy.
 
 ## Supported providers
 
-**Tinfoil · Chutes · PPQ · RedPill · NEAR · Venice · Phala · Privatemode**
+**Tinfoil · Chutes · PPQ · RedPill · NEAR · Morse · Venice · Phala · Privatemode**
 
 | Provider | SDK integration | Current scope |
 | --- | --- | --- |
@@ -17,11 +17,12 @@ after the selected route satisfies an explicit attestation policy.
 | **PPQ** (private) | Dedicated EHBP adapter (HPKE X25519/HKDF-SHA256/AES-256-GCM) to a Tinfoil enclave: SEV-SNP/TDX quote verification, report-data binding of the enclave TLS SPKI and HPKE key, attestation-document/HPKE certificate SANs | Live adapter and verifier path, streaming and non-streaming; `pin ppq` checks the SNP measurement against the Sigstore-signed release; the bundle is session evidence (no request nonce) and model binding is unsupported; evidence fetch also needs HTTPS egress to the bundle's enclave domain |
 | **RedPill** | Dedicated ACI gateway adapter (`tee.redpill.ai`): gateway TDX quote with a nonce-bound keyset and TLS SPKI, content-addressed model-instance session with its own TDX quote and NVIDIA CC evidence through NRAS, dstack event-log replay (compose-hash, app-id, KMS key-provider), dispatch over the pinned gateway SPKI constrained to the verified session, signed receipt check | Adapter and verifier implemented, streaming and non-streaming (stream completion is deferred to the signed receipt); `pin redpill` currently refuses RedPill's deployment because its measured composes let the host provision root SSH keys (see [GA-22](docs/ga-readiness.md)). The older `chutes_e2ee` fixture profile stays claims-only |
 | **NEAR** | Model-direct adapter, TDX nonce/signing-address/TLS/model binding, DCAP verification, and NVIDIA CC verification through NRAS | Verifier implemented (streaming and non-streaming chat over the pinned channel); the model-direct endpoint is unreachable and the gateway shape has no per-instance binding (see [GA-08](docs/ga-readiness.md)) |
+| **Morse** | Dedicated OpenAI-compatible adapter to `https://inference.trymorse.ai/v1`: AWS Nitro COSE_Sign1 verification against the pinned Nitro root, PCR measurement pins, HPKE `user_data` binding, and request/response sealing to the attested X25519 or X-Wing key | Live adapter and verifier path, streaming and non-streaming; documents are session evidence (no request nonce) and expire after 30 minutes; production callers pin accepted PCR measurements in signed reference values |
 | **Venice** | OpenAI-compatible HTTP execution, dstack evidence normalization, and SDK-managed app-E2EE | Fixture / adapter-shape only — no live adapter yet |
 | **Phala** | OpenAI-compatible HTTP execution, dstack evidence normalization, and SDK-managed app-E2EE | Fixture / adapter-shape only — `dstack_app_e2ee` evidence is claims-only, so a CPU-TEE requirement fails closed |
 | **Privatemode** | Contrast manifest, initdata, image-pin, coordinator-attestation, and model-path verification | Verification component; the caller supplies live transport |
 
-Tinfoil, Chutes, PPQ, RedPill, and NEAR have provider-specific HTTP
+Tinfoil, Chutes, PPQ, RedPill, NEAR, and Morse have provider-specific HTTP
 integrations. The Tinfoil, RedPill, and NEAR adapters connect through a TLS
 layer pinned to the leaf SPKI bound into the verified quote: an SPKI mismatch
 fails the TLS handshake before any request bytes are sent. Chutes invocations
@@ -102,7 +103,7 @@ and release requirements.
 Clone the repository and run the small offline example:
 
 ```bash
-git clone https://github.com/enclava-labs/confidential-inference-sdk.git
+git clone https://github.com/aljazceru/confidential-inference-sdk.git
 cd confidential-inference-sdk
 cargo run -p confidential-inference-sdk --example offline_demo --locked
 ```
@@ -125,8 +126,8 @@ Use the `main` branch as a git dependency; commit `Cargo.lock` to pin the resolv
 
 ```toml
 [dependencies]
-confidential-inference-sdk = { version = "0.1", git = "https://github.com/enclava-labs/confidential-inference-sdk", branch = "main" }
-confidential-inference-openai = { version = "0.1", git = "https://github.com/enclava-labs/confidential-inference-sdk", branch = "main" }
+confidential-inference-sdk = { version = "0.1", git = "https://github.com/aljazceru/confidential-inference-sdk", branch = "main" }
+confidential-inference-openai = { version = "0.1", git = "https://github.com/aljazceru/confidential-inference-sdk", branch = "main" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 

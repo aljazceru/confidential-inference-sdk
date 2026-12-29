@@ -278,11 +278,11 @@ pub use confidential_inference_providers::ProviderRegistryPin;
 use confidential_inference_providers::{
     AmdKdsSevSnpVcekResolver, ChutesHttpProvider, ConfidentialHttpProvider,
     DcapTdxCollateralResolver, DemoProvider, EncryptionRequirement, EvidenceRequest,
-    ModelBindingSupport, NearHttpProvider, NvidiaNrasRemoteClient, OpenAiEndpoint,
-    OpenAiHttpProvider, PpqPrivateHttpProvider, ProviderAdapter, ProviderChatStream,
-    ProviderCompatibility, ProviderError, ProviderRegistry, ProviderResponseManageRequest,
-    RedpillHttpProvider, RegistryModel, ResponseManageOperation, RouteDefinition,
-    RouteExecutionStatus, RouteLifecycle, SevSnpVcekResolver, TinfoilHttpProvider,
+    ModelBindingSupport, MorseHttpProvider, NearHttpProvider, NvidiaNrasRemoteClient,
+    OpenAiEndpoint, OpenAiHttpProvider, PpqPrivateHttpProvider, ProviderAdapter,
+    ProviderChatStream, ProviderCompatibility, ProviderError, ProviderRegistry,
+    ProviderResponseManageRequest, RedpillHttpProvider, RegistryModel, ResponseManageOperation,
+    RouteDefinition, RouteExecutionStatus, RouteLifecycle, SevSnpVcekResolver, TinfoilHttpProvider,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -4716,6 +4716,12 @@ fn install_default_credential_adapters(
                 routes,
                 api_key.expose().to_owned(),
             )?)
+        } else if provider_id == "morse"
+            && routes
+                .iter()
+                .any(|route| route.evidence_family == "morse_nitro_hpke")
+        {
+            Arc::new(MorseHttpProvider::new(routes, api_key.expose().to_owned())?)
         } else if provider_id == "redpill"
             && routes
                 .iter()

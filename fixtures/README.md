@@ -31,6 +31,13 @@ request header, which was not recorded) and exercises the Privatemode verifier
 offline. The capture predates the CRL's validity window, so the tests verify it
 at a later time inside that window.
 
+`evidence/morse/live-attestation.json` is a public capture of Morse's
+attestation endpoint (`GET https://inference.trymorse.ai/v1/attestation`) on
+2026-12-29. Each `instances` entry is an AWS Nitro COSE_Sign1 document; the
+unsigned relay receipts were omitted. It contains no credentials and exercises
+the Nitro chain, PCR, and HPKE `user_data` checks offline at the document
+timestamp. `providers/morse-nitro-corpus.json` lists the fail-closed cases.
+
 `evidence/nvidia-nras/` holds a public NVIDIA NRAS v4 detached EAT for an
 eight-GPU host (`detached-eat.json`: the overall token and one token per GPU,
 captured 2026-10-17 by the confidentialinference.net verifier from a

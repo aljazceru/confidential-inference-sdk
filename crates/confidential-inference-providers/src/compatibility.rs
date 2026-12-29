@@ -544,7 +544,7 @@ mod tests {
     use confidential_inference_openai::ChatMessage;
 
     const COMPATIBILITY_MATRIX_DIGEST: &str =
-        "sha256:6ca7ecb290af117a9b8ec3491e2ad1481857ba859a07cffc48c83bb98a589fed";
+        "sha256:e1f538804b9aef502790f66a421a9a68123d1582199b0482d3e5b0fd7055b895";
 
     #[test]
     fn bundled_compatibility_matrix_validates() {
