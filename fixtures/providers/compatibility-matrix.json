@@ -52,6 +52,31 @@
       ],
       "token_parameter_rewrite": "preserve_max_tokens"
     },
+    "morse": {
+      "adapter_managed_encryption": true,
+      "api_base_url": "https://inference.trymorse.ai/v1",
+      "attestation_endpoint_shape": "morse_nitro_hpke",
+      "cacheability_class": "per_session_verdict",
+      "expected_trust_tier": "app-e2ee",
+      "freshness_class": "per_session",
+      "known_unsupported_modes": [],
+      "model_binding_support": "unsupported",
+      "model_id_rewrite": "use_route_provider_model",
+      "model_listing": "live_catalog",
+      "provider": "morse",
+      "request_encryption": "required",
+      "required_credentials": [
+        "bearer_token"
+      ],
+      "response_decryption": "required",
+      "route_execution_status": "executable",
+      "streaming": "supported",
+      "supported_openai_endpoints": [
+        "chat_completions",
+        "models"
+      ],
+      "token_parameter_rewrite": "preserve_max_tokens"
+    },
     "near": {
       "api_base_url": "https://gpt-oss-120b.completions.near.ai/v1",
       "attestation_endpoint_shape": "near_tdx_gpu_tls_live",

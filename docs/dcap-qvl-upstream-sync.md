@@ -188,6 +188,21 @@ This records technical review scope only. Independent human security review
 of the upstream diff remains outstanding, as for 0.7.0; no review attestation
 is claimed here.
 
+### 2026-12-29 — ml-kem 0.3.8 (no DCAP verifier change)
+
+Trigger: `Cargo.lock` content change covered by the audit manifest's
+lockfile hash.
+
+Dependabot raised `ml-kem` from 0.3.7 to 0.3.8. The lockfile also moved
+`keccak` 0.2.2 → 0.2.4 and `cpufeatures` 0.3.1 → 0.3.2, which 0.3.8 now
+depends on. Workspace tests of the Chutes ML-KEM-768 path compiled and
+passed; the `dcap_qvl_audit` gate failed only because the pinned lockfile
+digest still named the previous resolution. The same lockfile later gained
+`sha3` as a direct dependency of `confidential-inference-providers` for
+Morse X-Wing; `sha3` 0.12.0 was already resolved transitively. No `dcap-qvl`,
+`dcap-qvl-webpki`, or TDX/DCAP evidence change. `Cargo.lock` hash refreshed
+in this manifest accordingly.
+
 ### 2026-12-04 — workspace member added: `confidential-inference-trust` (no dependency change)
 
 Trigger: `Cargo.lock` content change covered by the audit manifest's

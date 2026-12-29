@@ -6,10 +6,13 @@
 //! the SDK demo while production provider verifiers are reconciled and ported.
 
 mod canonical;
+mod cbor;
 mod e2ee;
 mod error;
 mod evidence;
 mod gpu;
+mod morse;
+mod nitro;
 mod policy;
 mod ppq;
 mod privatemode;
@@ -51,6 +54,17 @@ pub use gpu::{
     GpuAttestationVerifier, NvidiaGpuAttestationVerificationRequest, NvidiaNrasJwtVerifier,
     VerifiedGpuAttestation, VerifiedNvidiaGpu, VerifiedNvidiaNrasJwt, NVIDIA_NRAS_CLAIMS_VERSION,
     NVIDIA_NRAS_ISSUER,
+};
+pub use morse::{
+    check_fresh as check_morse_freshness, morse_hpke_key_digest, parse_morse_attestation_bundle,
+    parse_morse_user_data, verify_morse_attestation_bundle,
+    verify_morse_attestation_bundle_unpinned, verify_morse_instance, verify_morse_live_evidence,
+    MorseHpkeKeys, MorseNitroLiveEvidence, ProxyAttestationView, VerifiedMorseAttestation,
+    VerifiedMorseInstance, MORSE_EVIDENCE_FAMILY, MORSE_MAX_AGE_MS,
+};
+pub use nitro::{
+    aws_nitro_root_der, verify_nitro_document, verify_nitro_document_with_root, NitroPcrs,
+    VerifiedNitroDocument, AWS_NITRO_ROOT_SHA256,
 };
 pub use policy::{
     BoundDataRequirement, ChannelBindingRequirement, CpuTeeKind, CpuTeeRequirement,
@@ -124,7 +138,8 @@ pub use verifier::{
     verify_chutes_live_evidence_with_attestation_verifiers, verify_dstack_evidence,
     verify_evidence, verify_evidence_with_attestation_verifiers,
     verify_evidence_with_gpu_attestation_verifier, verify_evidence_with_tinfoil_quote_verifier,
-    verify_fixture_evidence, verify_near_live_evidence_with_attestation_verifiers,
+    verify_fixture_evidence, verify_morse_nitro_live_evidence, verify_morse_nitro_live_evidence_at,
+    verify_near_live_evidence_with_attestation_verifiers,
     verify_ppq_ehbp_live_evidence_with_attestation_verifiers,
     verify_tinfoil_live_capture_with_quote_verifier, verify_tinfoil_tls_evidence,
     verify_tinfoil_tls_evidence_with_quote_verifier, VerificationRequest,

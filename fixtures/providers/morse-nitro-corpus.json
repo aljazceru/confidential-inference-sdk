@@ -1,0 +1,33 @@
+{
+  "schema": "confidential-inference.morse-nitro-corpus.v1",
+  "capture_path": "evidence/morse/live-attestation.json",
+  "provenance": "Public GET https://inference.trymorse.ai/v1/attestation captured on 2026-12-29. The documents are AWS Nitro COSE_Sign1 objects and contain no credentials. Unsigned relay receipts were omitted.",
+  "cases": [
+    {
+      "id": "live-valid-at-issue-time",
+      "now": "issued_at",
+      "accepted_measurements": "captured",
+      "expected": "ok"
+    },
+    {
+      "id": "stale-document",
+      "now": "issued_at_plus_31_minutes",
+      "accepted_measurements": "captured",
+      "expected_error_contains": "30 minutes"
+    },
+    {
+      "id": "unpinned-measurement",
+      "now": "issued_at",
+      "accepted_measurements": ["nitro:unpinned"],
+      "expected_error_contains": "not pinned"
+    },
+    {
+      "id": "tampered-signature",
+      "now": "issued_at",
+      "accepted_measurements": "captured",
+      "mutate": "flip_last_document_byte",
+      "note": "every listed document is mutated so the fleet has no remaining attested enclave",
+      "expected_error_contains": "signature"
+    }
+  ]
+}

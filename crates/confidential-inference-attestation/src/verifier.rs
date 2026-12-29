@@ -11,8 +11,8 @@ use crate::{
     ChutesE2eeEvidence, ChutesE2eeReportDataBinding, ChutesLiveEvidence,
     ChutesLiveReportDataBinding, ConfidentialityResult, CpuTeeKind, DstackEvidence,
     EvidenceHardware, FailClosedGpuAttestationVerifier, FailClosedTinfoilQuoteVerifier,
-    FixtureEvidence, GpuAttestationVerifier, ModelBindingResult, NearLiveEvidence,
-    NvidiaGpuAttestationEvidence, NvidiaGpuAttestationVerificationRequest,
+    FixtureEvidence, GpuAttestationVerifier, ModelBindingResult, MorseNitroLiveEvidence,
+    NearLiveEvidence, NvidiaGpuAttestationEvidence, NvidiaGpuAttestationVerificationRequest,
     ParsedTinfoilLiveCapture, PpqEhbpLiveEvidence, ReferenceValuesPayload, ResponseIntegrityResult,
     Result, RouteAttribution, RoutePartyAttribution, RoutePartyRole, SignatureMetadata,
     TcbComposeHashBinding, TinfoilLiveCaptureEvidence, TinfoilQuoteVerificationRequest,
@@ -111,6 +111,7 @@ pub fn verify_evidence_with_attestation_verifiers(
             tinfoil_quote_verifier,
             gpu_attestation_verifier,
         ),
+        "morse_nitro_hpke" => verify_morse_nitro_live_evidence(request, gpu_attestation_verifier),
         "redpill_aci_verified_tls" => {
             verify_redpill_live_evidence(request, tinfoil_quote_verifier, gpu_attestation_verifier)
         }
@@ -661,6 +662,81 @@ pub fn verify_ppq_ehbp_live_evidence_with_attestation_verifiers(
         e2ee_capability: Some("ehbp".into()),
         snp_platform_info: verified.snp_platform_info,
         launch_config_id: verified.launch_config_id,
+    };
+    verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
+}
+
+pub fn verify_morse_nitro_live_evidence(
+    request: VerificationRequest,
+    gpu_attestation_verifier: &dyn GpuAttestationVerifier,
+) -> Result<AttestationVerdict> {
+    verify_morse_nitro_live_evidence_at(request, gpu_attestation_verifier, now_epoch_millis())
+}
+
+pub fn verify_morse_nitro_live_evidence_at(
+    request: VerificationRequest,
+    gpu_attestation_verifier: &dyn GpuAttestationVerifier,
+    now_epoch_ms: u64,
+) -> Result<AttestationVerdict> {
+    let capture: MorseNitroLiveEvidence = serde_json::from_slice(&request.raw_evidence)?;
+    validate_live_capture_metadata(
+        LiveCaptureMetadata {
+            provider: &capture.provider,
+            route_id: &capture.route_id,
+            evidence_family: &capture.evidence_family,
+            requested_model: &capture.requested_model,
+            policy_digest: &capture.policy_digest,
+            evidence_endpoint: &capture.evidence_endpoint,
+        },
+        &request,
+        "Morse",
+    )?;
+    let provider_reference = request
+        .reference_values
+        .providers
+        .get(&request.route.provider)
+        .ok_or_else(|| AttestationError::MissingProviderReference {
+            provider: request.route.provider.clone(),
+        })?;
+    let verified = crate::verify_morse_live_evidence(
+        &capture,
+        &provider_reference.accepted_measurements,
+        now_epoch_ms,
+    )?;
+    let evidence_digest = canonical_digest(&(&capture, &verified.measurement))?;
+    let issued_at = format_utc_timestamp_millis(verified.issued_at_epoch_ms);
+    let evidence = VerifiedProviderLiveEvidence {
+        provider: capture.provider,
+        route_id: capture.route_id,
+        evidence_family: capture.evidence_family,
+        tee_measurement: verified.measurement,
+        hardware: EvidenceHardware {
+            cpu: CpuTeeKind::Nitro,
+            gpu: None,
+        },
+        gpu_attestation: None,
+        gpu_nonce: String::new(),
+        report_data: verified
+            .instances
+            .first()
+            .map(|instance| {
+                crate::morse_hpke_key_digest(&instance.keys, instance.xwing_public_key.as_deref())
+            })
+            .unwrap_or_default(),
+        nonce_binding_verified: None,
+        channel_binding_verified: true,
+        channel_check: "e2ee_key_binding",
+        channel_error: "Morse HPKE key is not bound to the Nitro attestation document",
+        confidentiality_result: ConfidentialityResult::EncryptedBound,
+        attested_model: None,
+        issued_at,
+        expires_at: format_utc_timestamp_millis(verified.expires_at_epoch_ms),
+        expires_at_epoch_ms: verified.expires_at_epoch_ms,
+        evidence_digest,
+        signing_public_key: None,
+        e2ee_capability: Some("morse-hpke".into()),
+        snp_platform_info: None,
+        launch_config_id: None,
     };
     verify_provider_live_evidence(request, evidence, gpu_attestation_verifier)
 }
