@@ -908,14 +908,6 @@ pub(crate) fn response_body_preview(body: &[u8]) -> String {
 }
 
 #[cfg(test)]
-fn install_default_rustls_provider() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{ProviderRegistry, SdkAppE2eeSecretKey};
@@ -1046,7 +1038,7 @@ mod tests {
     fn test_transport_with_builder(
         builder: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
     ) -> crate::AttestedHttpTransport {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = crate::tls::ring_crypto_provider();
         let mut roots = rustls::RootCertStore::empty();
         for cert in [TINFOIL_TEST_CERT_DER_BASE64, TINFOIL_ALT_CERT_DER_BASE64] {
             roots
@@ -2083,7 +2075,6 @@ mod tests {
 
     async fn spawn_tinfoil_tls_identity_rotation(
     ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
-        install_default_rustls_provider();
         let first_acceptor = TlsAcceptor::from(Arc::new(
             test_tls_server_config(TINFOIL_TEST_LEAF, TINFOIL_TEST_KEY_DER_BASE64).unwrap(),
         ));
@@ -2137,7 +2128,6 @@ mod tests {
     /// evidence digest still pins cert A after a different fetch ran.
     async fn spawn_tinfoil_fetch_fetch_chat(
     ) -> (String, tokio::task::JoinHandle<std::io::Result<()>>) {
-        install_default_rustls_provider();
         let first_acceptor = TlsAcceptor::from(Arc::new(
             test_tls_server_config(TINFOIL_TEST_LEAF, TINFOIL_TEST_KEY_DER_BASE64).unwrap(),
         ));
@@ -2207,7 +2197,6 @@ mod tests {
     async fn spawn_tinfoil_evidence_then_sse(
         frames: Vec<&str>,
     ) -> (String, tokio::task::JoinHandle<std::io::Result<String>>) {
-        install_default_rustls_provider();
         let acceptor = TlsAcceptor::from(Arc::new(
             test_tls_server_config(TINFOIL_TEST_LEAF, TINFOIL_TEST_KEY_DER_BASE64).unwrap(),
         ));
@@ -2325,7 +2314,9 @@ mod tests {
     ) -> std::io::Result<ServerConfig> {
         let cert_der = decode_test_base64(cert_base64)?;
         let key_der = decode_test_base64(key_base64)?;
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crate::tls::ring_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(std::io::Error::other)?
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(cert_der)],

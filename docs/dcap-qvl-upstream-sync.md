@@ -188,6 +188,19 @@ This records technical review scope only. Independent human security review
 of the upstream diff remains outstanding, as for 0.7.0; no review attestation
 is claimed here.
 
+### 2026-12-29 — rustls 0.23.49 (no DCAP verifier change)
+
+Trigger: `Cargo.lock` content change covered by the audit manifest's
+lockfile hash.
+
+Dependabot raised `rustls` from 0.23.46 to 0.23.49. `ServerConfig::builder()`
+in tests was migrated to `ServerConfig::builder_with_provider()`, and the
+explicit `ring` `CryptoProvider` constructor (deprecated in `rustls` 0.23.48
+for lacking PQ TLS key exchange) was centralized in `tls::ring_crypto_provider`
+to avoid introducing `aws-lc-sys`. No `dcap-qvl`, `dcap-qvl-webpki`, or
+TDX/DCAP evidence change. `Cargo.lock` hash refreshed in this manifest
+accordingly.
+
 ### 2026-12-29 — ml-kem 0.3.8 (no DCAP verifier change)
 
 Trigger: `Cargo.lock` content change covered by the audit manifest's

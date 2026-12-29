@@ -39,7 +39,7 @@
   "audited_files": [
     {
       "path": "docs/dcap-qvl-upstream-sync.md",
-      "sha256": "a63d4365dfda3dcd7a2493199dfb2f01176e2ff213335085b8a532bd04efe4c0",
+      "sha256": "501cb74b37c3c0639281819a60b73c70c14e13932394976bb6dbb4b309ae1e5e",
       "reason": "Checked-in upstream review and production release policy."
     },
     {
@@ -74,7 +74,7 @@
     },
     {
       "path": "Cargo.lock",
-      "sha256": "6b72c068071a6ccbb89c0ef922b5378fc2c092e4113721872525d048d288b017",
+      "sha256": "04be4526cbd0fa418e17cffebccdfa30011d633248704c3d67cc20f2b9286c48",
       "reason": "Exact upstream dependency resolution used by release verification."
     }
   ],

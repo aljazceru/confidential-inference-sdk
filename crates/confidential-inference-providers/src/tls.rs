@@ -25,8 +25,22 @@ pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Bound on cached SPKI-pinned inference clients per adapter.
 const MAX_PINNED_CLIENTS: usize = 8;
 
+/// Explicit ring-backed rustls `CryptoProvider`.
+///
+/// `rustls` 0.23.48 deprecated `ring::default_provider()` because `ring` lacks
+/// post-quantum TLS key exchange; its inner `Ring` provider and signature table
+/// are private, so this is the only constructor for a `ring`-backed provider.
+/// Switching to `aws-lc-rs` would pull in `aws-lc-sys` (C/CMake/NASM on Windows
+/// and an OpenSSL-licensed dependency disallowed by `deny.toml`), whereas
+/// `dcap-qvl` already depends on `ring` and the SDK performs post-quantum
+/// X-Wing E2EE directly at the application layer.
+#[allow(deprecated)]
+pub(crate) fn ring_crypto_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 fn platform_tls_config() -> ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = ring_crypto_provider();
     let verifier: Arc<dyn ServerCertVerifier> =
         match rustls_platform_verifier::Verifier::new(provider.clone()) {
             Ok(verifier) => Arc::new(verifier),
@@ -54,7 +68,7 @@ fn tls_config_with_verifier(
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap_or_else(|_| {
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            ClientConfig::builder_with_provider(ring_crypto_provider())
                 .with_protocol_versions(&[&rustls::version::TLS13])
                 .expect("TLS 1.3 is always supported by the ring provider")
         });
@@ -250,7 +264,7 @@ impl std::fmt::Debug for AttestedHttpTransport {
 
 impl Default for AttestedHttpTransport {
     fn default() -> Self {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = ring_crypto_provider();
         let verifier: Arc<dyn ServerCertVerifier> =
             match rustls_platform_verifier::Verifier::new(provider.clone()) {
                 Ok(verifier) => Arc::new(verifier),
