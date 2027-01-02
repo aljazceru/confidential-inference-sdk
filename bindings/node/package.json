@@ -6,8 +6,8 @@
   "types": "index.d.ts",
   "license": "MIT",
   "private": true,
-  "repository": "https://github.com/enclava-labs/confidential-inference-sdk",
-  "homepage": "https://github.com/enclava-labs/confidential-inference-sdk",
+  "repository": "https://github.com/aljazceru/confidential-inference-sdk",
+  "homepage": "https://github.com/aljazceru/confidential-inference-sdk",
   "engines": {
     "node": ">=22"
   },

@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Use GitHub's
-[private vulnerability reporting](https://github.com/enclava-labs/confidential-inference-sdk/security/advisories/new).
+[private vulnerability reporting](https://github.com/aljazceru/confidential-inference-sdk/security/advisories/new).
 Do not open a public issue for an undisclosed vulnerability.
 
 Include:
