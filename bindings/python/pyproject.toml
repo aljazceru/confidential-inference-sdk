@@ -17,8 +17,8 @@ classifiers = [
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/enclava-labs/confidential-inference-sdk"
-Repository = "https://github.com/enclava-labs/confidential-inference-sdk"
+Homepage = "https://github.com/aljazceru/confidential-inference-sdk"
+Repository = "https://github.com/aljazceru/confidential-inference-sdk"
 
 [tool.setuptools]
 packages = ["confidential_inference_sdk"]
